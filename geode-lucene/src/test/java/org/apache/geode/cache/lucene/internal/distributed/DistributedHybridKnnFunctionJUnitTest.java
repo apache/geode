@@ -4348,6 +4348,374 @@ public class DistributedHybridKnnFunctionJUnitTest {
     }
   }
 
+  /**
+   * Verifies Theorem 2(1) transition (ii) (v26 R1 M1) stale-AEQ write guard when a newer live
+   * OVERWRITE resides in Tier-0: {@code seq=1} is delayed in the AEQ, {@code seq=2} is already
+   * committed & evicted ({@code committedKeySequences[k] = 2}), and {@code seq=3} (live overwrite
+   * {@code v3}) sits in Tier-0. Processing delayed {@code seq=1} MUST drop it immediately without
+   * writing {@code v1} to Lucene or disturbing live {@code seq=3}; subsequent Path A processing of
+   * {@code seq=3} commits {@code v3}, refreshes Lucene, and evicts Tier-0 cleanly to {@code 0}.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void pathADelayedSeq1EventDroppedWhenSeq2CommittedAndSeq3LiveOverwriteInTier0()
+      throws Exception {
+    float[] queryVec = new float[] {1.0f, 0.0f};
+    float[] v1 = new float[] {0.20f, (float) Math.sqrt(1.0 - 0.04)};
+    float[] v2 = new float[] {0.75f, (float) Math.sqrt(1.0 - 0.75 * 0.75)};
+    float[] v3 = new float[] {0.99f, (float) Math.sqrt(1.0 - 0.99 * 0.99)};
+    float scoreV2 = VectorSimilarityScorer.score(queryVec, v2, VectorSimilarityFunction.COSINE);
+    float scoreV3 = VectorSimilarityScorer.score(queryVec, v3, VectorSimilarityFunction.COSINE);
+
+    Object[] payloadV1 = new Object[] {v1, "books"};
+    Object[] payloadV2 = new Object[] {v2, "books"};
+    Object[] payloadV3 = new Object[] {v3, "books"};
+
+    LuceneSerializer<Object[]> serializer = (idx, pair) -> {
+      Document doc = new Document();
+      doc.add(new KnnFloatVectorField(VECTOR_FIELD, (float[]) pair[0],
+          VectorSimilarityFunction.COSINE));
+      doc.add(new StringField("category", (String) pair[1], Field.Store.NO));
+      return Collections.singletonList(doc);
+    };
+
+    BucketRegion bucket0 = mock(BucketRegion.class);
+    when(bucket0.getId()).thenReturn(0);
+    when(bucket0.isDestroyed()).thenReturn(false);
+
+    Region<Object, Object> aeqRegion = mock(Region.class);
+    when(aeqRegion.getFullPath()).thenReturn(REGION_PATH);
+    when(mockIndex.getRegionPath()).thenReturn(REGION_PATH);
+    when(mockIndex.getName()).thenReturn(INDEX_NAME);
+    when(mockRepoManager.getIndex()).thenReturn(mockIndex);
+
+    Tier0VectorRegistry registry = Tier0VectorRegistry.forCache(mockCache);
+    Tier0VectorDeltaBuffer<Object> buffer = registry.getOrCreateBuffer(REGION_PATH, INDEX_NAME, 0);
+
+    try (ByteBuffersDirectory dir = new ByteBuffersDirectory();
+        IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+      java.util.concurrent.atomic.AtomicInteger repoUpdates =
+          new java.util.concurrent.atomic.AtomicInteger(0);
+      java.util.concurrent.atomic.AtomicInteger repoCommits =
+          new java.util.concurrent.atomic.AtomicInteger(0);
+      IndexRepositoryImpl repo = new IndexRepositoryImpl(
+          bucket0, writer, serializer, mockStats, bucket0, null, "lock", mockIndex) {
+        @Override
+        public void update(Object key, Object value) throws IOException {
+          repoUpdates.incrementAndGet();
+          super.update(key, value);
+        }
+
+        @Override
+        public void commit() throws IOException {
+          repoCommits.incrementAndGet();
+          super.commit();
+        }
+
+        @Override
+        public void commitAndRefreshBlocking() throws IOException {
+          repoCommits.incrementAndGet();
+          super.commitAndRefreshBlocking();
+        }
+      };
+
+      when(mockRepoManager.getRepositoriesByBucket(eq(mockContext), eq(false)))
+          .thenReturn(Map.of(0, repo));
+      when(mockRepoManager.getRepository(any(), any(), any())).thenReturn(repo);
+
+      EventID id1 = new EventID(new byte[] {5}, 1L, 1L);
+      EventID id2 = new EventID(new byte[] {5}, 1L, 2L);
+      EventID id3 = new EventID(new byte[] {5}, 1L, 3L);
+
+      // 1. seq=1 pinned (delayed AEQ event e1), seq=2 overwrites and commits via Path B ->
+      // Lucene holds v2 and committedKeySequences[k] == 2; Tier-0 is empty.
+      long seq1 = buffer.put("k-seq", v1, Map.of("category", "books"), payloadV1, id1);
+      long seq2 = buffer.put("k-seq", v2, Map.of("category", "books"), payloadV2, id2);
+      assertThat(seq1).isEqualTo(1L);
+      assertThat(seq2).isEqualTo(2L);
+
+      HybridKnnQueryContext pathBCtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .filterQuery("category:boks~1", "category")
+          .build();
+      ResultSender<TopEntriesCollector> pathBSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(pathBSender);
+      when(mockContext.getArguments()).thenReturn(pathBCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      assertThat(buffer.getTotalSize()).isEqualTo(0);
+      assertThat(buffer.getMaxCommittedSequence("k-seq")).isEqualTo(2L);
+
+      // 2. seq=3 (live overwrite v3) enters Tier-0!
+      long seq3 = buffer.put("k-seq", v3, Map.of("category", "books"), payloadV3, id3);
+      assertThat(seq3).isEqualTo(3L);
+      assertThat(buffer.getTotalSize()).isEqualTo(1);
+
+      // 3. Delayed AEQ event e1 (pinnedSeq=1 <= committed=2) arrives while seq=3 is live in Tier-0!
+      GatewaySenderEventImpl delayedEvent1 = mock(GatewaySenderEventImpl.class);
+      doReturn(aeqRegion).when(delayedEvent1).getRegion();
+      when(delayedEvent1.getKey()).thenReturn("k-seq");
+      when(delayedEvent1.getOperation()).thenReturn(Operation.CREATE);
+      when(delayedEvent1.getDeserializedValue()).thenReturn(payloadV1);
+      when(delayedEvent1.getEventId()).thenReturn(id1);
+
+      int updatesBefore = repoUpdates.get();
+      int commitsBefore = repoCommits.get();
+      LuceneEventListener aeqListener = new LuceneEventListener(mockCache, mockRepoManager);
+      assertThat(aeqListener.processEvents(List.of(delayedEvent1))).isTrue();
+
+      // e1 MUST be dropped immediately: zero Lucene writes/commits, id1 acked, live seq=3 intact!
+      assertThat(repoUpdates.get()).isEqualTo(updatesBefore);
+      assertThat(repoCommits.get()).isEqualTo(commitsBefore);
+      assertThat(registry.getStaleAeqEventsDroppedCount()).isEqualTo(1L);
+      assertThat(buffer.getPinnedEventSequence(id1)).isEqualTo(-1L);
+      assertThat(buffer.getEntry("k-seq")).isNotNull();
+      assertThat(buffer.getEntry("k-seq").getSequence()).isEqualTo(3L);
+      assertThat(buffer.getMaxCommittedSequence("k-seq")).isEqualTo(2L);
+
+      // Verify raw Lucene searcher STILL holds v2 (zero regression to v1!), while hybrid read
+      // observes live Tier-0 v3.
+      List<EntryScore<Object>> rawLuceneHits = new ArrayList<>();
+      repo.query(new KnnFloatVectorQuery(VECTOR_FIELD, queryVec, 5), 5, new IndexResultCollector() {
+        @Override
+        public String getName() {
+          return "raw";
+        }
+
+        @Override
+        public int size() {
+          return rawLuceneHits.size();
+        }
+
+        @Override
+        public void collect(Object key, float score) {
+          rawLuceneHits.add(new EntryScore<>(key, score));
+        }
+      });
+      assertThat(rawLuceneHits).singleElement()
+          .satisfies(h -> assertThat(h.getScore()).isCloseTo(scoreV2, within(1e-4f)));
+
+      HybridKnnQueryContext hybridCtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .addMetadataFilter("category", "books")
+          .build();
+      ResultSender<TopEntriesCollector> midHybridSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(midHybridSender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> midCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(midHybridSender).lastResult(midCaptor.capture());
+      List<EntryScore<Object>> midHits = midCaptor.getValue().getEntries().getHits();
+      assertThat(midHits).singleElement()
+          .satisfies(h -> assertThat(h.getScore()).isCloseTo(scoreV3, within(1e-4f)));
+
+      // 4. Subsequent Path A processing of e3 (pinnedSeq=3 > committed=2) commits v3, refreshes
+      // Lucene, advances committedKeySequences to 3, and evicts Tier-0 cleanly to 0!
+      GatewaySenderEventImpl event3 = mock(GatewaySenderEventImpl.class);
+      doReturn(aeqRegion).when(event3).getRegion();
+      when(event3.getKey()).thenReturn("k-seq");
+      when(event3.getOperation()).thenReturn(Operation.UPDATE);
+      when(event3.getDeserializedValue()).thenReturn(payloadV3);
+      when(event3.getEventId()).thenReturn(id3);
+
+      assertThat(aeqListener.processEvents(List.of(event3))).isTrue();
+      assertThat(buffer.getTotalSize()).isEqualTo(0);
+      assertThat(buffer.getMaxCommittedSequence("k-seq")).isEqualTo(3L);
+      assertThat(buffer.getPinnedEventSequence(id3)).isEqualTo(-1L);
+
+      ResultSender<TopEntriesCollector> finalSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(finalSender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> finalCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(finalSender).lastResult(finalCaptor.capture());
+      List<EntryScore<Object>> finalHits = finalCaptor.getValue().getEntries().getHits();
+      assertThat(finalHits).singleElement()
+          .satisfies(h -> assertThat(h.getScore()).isCloseTo(scoreV3, within(1e-4f)));
+    }
+  }
+
+  /**
+   * Verifies Theorem 2(1) transition (ii) (v26 R1 M1) stale-AEQ write guard when a newer live
+   * TOMBSTONE resides in Tier-0: {@code seq=1} is delayed in the AEQ, {@code seq=2} is already
+   * committed & evicted ({@code committedKeySequences[k] = 2}), and {@code seq=3} (live destroy
+   * tombstone) sits in Tier-0. Processing delayed {@code seq=1} MUST drop it immediately without
+   * resurrecting {@code v1} or disturbing the live {@code seq=3} tombstone; subsequent Path A
+   * processing of {@code seq=3} deletes {@code k} from Lucene, refreshes, and evicts Tier-0 to
+   * {@code 0}.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void pathADelayedSeq1EventDroppedWhenSeq2CommittedAndSeq3LiveTombstoneInTier0()
+      throws Exception {
+    float[] queryVec = new float[] {1.0f, 0.0f};
+    float[] v1 = new float[] {0.20f, (float) Math.sqrt(1.0 - 0.04)};
+    float[] v2 = new float[] {0.95f, (float) Math.sqrt(1.0 - 0.95 * 0.95)};
+    float scoreV2 = VectorSimilarityScorer.score(queryVec, v2, VectorSimilarityFunction.COSINE);
+
+    Object[] payloadV1 = new Object[] {v1, "books"};
+    Object[] payloadV2 = new Object[] {v2, "books"};
+
+    LuceneSerializer<Object[]> serializer = (idx, pair) -> {
+      Document doc = new Document();
+      doc.add(new KnnFloatVectorField(VECTOR_FIELD, (float[]) pair[0],
+          VectorSimilarityFunction.COSINE));
+      doc.add(new StringField("category", (String) pair[1], Field.Store.NO));
+      return Collections.singletonList(doc);
+    };
+
+    BucketRegion bucket0 = mock(BucketRegion.class);
+    when(bucket0.getId()).thenReturn(0);
+    when(bucket0.isDestroyed()).thenReturn(false);
+
+    Region<Object, Object> aeqRegion = mock(Region.class);
+    when(aeqRegion.getFullPath()).thenReturn(REGION_PATH);
+    when(mockIndex.getRegionPath()).thenReturn(REGION_PATH);
+    when(mockIndex.getName()).thenReturn(INDEX_NAME);
+    when(mockRepoManager.getIndex()).thenReturn(mockIndex);
+
+    Tier0VectorRegistry registry = Tier0VectorRegistry.forCache(mockCache);
+    Tier0VectorDeltaBuffer<Object> buffer = registry.getOrCreateBuffer(REGION_PATH, INDEX_NAME, 0);
+
+    try (ByteBuffersDirectory dir = new ByteBuffersDirectory();
+        IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+      java.util.concurrent.atomic.AtomicInteger repoUpdates =
+          new java.util.concurrent.atomic.AtomicInteger(0);
+      java.util.concurrent.atomic.AtomicInteger repoDeletes =
+          new java.util.concurrent.atomic.AtomicInteger(0);
+      IndexRepositoryImpl repo = new IndexRepositoryImpl(
+          bucket0, writer, serializer, mockStats, bucket0, null, "lock", mockIndex) {
+        @Override
+        public void update(Object key, Object value) throws IOException {
+          repoUpdates.incrementAndGet();
+          super.update(key, value);
+        }
+
+        @Override
+        public void delete(Object key) throws IOException {
+          repoDeletes.incrementAndGet();
+          super.delete(key);
+        }
+      };
+
+      when(mockRepoManager.getRepositoriesByBucket(eq(mockContext), eq(false)))
+          .thenReturn(Map.of(0, repo));
+      when(mockRepoManager.getRepository(any(), any(), any())).thenReturn(repo);
+
+      EventID id1 = new EventID(new byte[] {6}, 2L, 1L);
+      EventID id2 = new EventID(new byte[] {6}, 2L, 2L);
+      EventID id3Del = new EventID(new byte[] {6}, 2L, 3L);
+
+      // 1. seq=1 pinned (delayed), seq=2 overwrites & commits via Path B -> Lucene holds v2,
+      // committedKeySequences[k] == 2, Tier-0 is empty.
+      long seq1 = buffer.put("k-tomb", v1, Map.of("category", "books"), payloadV1, id1);
+      long seq2 = buffer.put("k-tomb", v2, Map.of("category", "books"), payloadV2, id2);
+      assertThat(seq1).isEqualTo(1L);
+      assertThat(seq2).isEqualTo(2L);
+
+      HybridKnnQueryContext pathBCtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .filterQuery("category:boks~1", "category")
+          .build();
+      ResultSender<TopEntriesCollector> pathBSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(pathBSender);
+      when(mockContext.getArguments()).thenReturn(pathBCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      assertThat(buffer.getTotalSize()).isEqualTo(0);
+      assertThat(buffer.getMaxCommittedSequence("k-tomb")).isEqualTo(2L);
+
+      // 2. seq=3 (live destroy tombstone) enters Tier-0!
+      long seq3 = buffer.destroy("k-tomb", id3Del);
+      assertThat(seq3).isEqualTo(3L);
+      assertThat(buffer.getEntry("k-tomb").isTombstone()).isTrue();
+
+      // 3. Delayed AEQ event e1 (pinnedSeq=1 <= committed=2) arrives while seq=3 tombstone is
+      // live in Tier-0 -> MUST drop e1 immediately with zero Lucene writes/deletes!
+      GatewaySenderEventImpl delayedEvent1 = mock(GatewaySenderEventImpl.class);
+      doReturn(aeqRegion).when(delayedEvent1).getRegion();
+      when(delayedEvent1.getKey()).thenReturn("k-tomb");
+      when(delayedEvent1.getOperation()).thenReturn(Operation.CREATE);
+      when(delayedEvent1.getDeserializedValue()).thenReturn(payloadV1);
+      when(delayedEvent1.getEventId()).thenReturn(id1);
+
+      int updatesBefore = repoUpdates.get();
+      int deletesBefore = repoDeletes.get();
+      LuceneEventListener aeqListener = new LuceneEventListener(mockCache, mockRepoManager);
+      assertThat(aeqListener.processEvents(List.of(delayedEvent1))).isTrue();
+
+      assertThat(repoUpdates.get()).isEqualTo(updatesBefore);
+      assertThat(repoDeletes.get()).isEqualTo(deletesBefore);
+      assertThat(registry.getStaleAeqEventsDroppedCount()).isEqualTo(1L);
+      assertThat(buffer.getPinnedEventSequence(id1)).isEqualTo(-1L);
+      assertThat(buffer.getEntry("k-tomb")).isNotNull();
+      assertThat(buffer.getEntry("k-tomb").isTombstone()).isTrue();
+      assertThat(buffer.getEntry("k-tomb").getSequence()).isEqualTo(3L);
+
+      // Raw Lucene still holds v2 (never regressed to v1), while hybrid read masks k-tomb (0 hits).
+      List<EntryScore<Object>> rawLuceneHits = new ArrayList<>();
+      repo.query(new KnnFloatVectorQuery(VECTOR_FIELD, queryVec, 5), 5, new IndexResultCollector() {
+        @Override
+        public String getName() {
+          return "raw";
+        }
+
+        @Override
+        public int size() {
+          return rawLuceneHits.size();
+        }
+
+        @Override
+        public void collect(Object key, float score) {
+          rawLuceneHits.add(new EntryScore<>(key, score));
+        }
+      });
+      assertThat(rawLuceneHits).singleElement()
+          .satisfies(h -> assertThat(h.getScore()).isCloseTo(scoreV2, within(1e-4f)));
+
+      HybridKnnQueryContext hybridCtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .addMetadataFilter("category", "books")
+          .build();
+      ResultSender<TopEntriesCollector> midSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(midSender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> midCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(midSender).lastResult(midCaptor.capture());
+      assertThat(midCaptor.getValue().getEntries().getHits()).isEmpty();
+
+      // 4. Subsequent Path A processing of e3Del (pinnedSeq=3 > committed=2) deletes k-tomb from
+      // Lucene, refreshes, advances committedKeySequences to 3, and evicts Tier-0 cleanly to 0!
+      GatewaySenderEventImpl event3Del = mock(GatewaySenderEventImpl.class);
+      doReturn(aeqRegion).when(event3Del).getRegion();
+      when(event3Del.getKey()).thenReturn("k-tomb");
+      when(event3Del.getOperation()).thenReturn(Operation.DESTROY);
+      when(event3Del.getEventId()).thenReturn(id3Del);
+
+      assertThat(aeqListener.processEvents(List.of(event3Del))).isTrue();
+      assertThat(repoDeletes.get()).isEqualTo(deletesBefore + 1);
+      assertThat(buffer.getTotalSize()).isEqualTo(0);
+      assertThat(buffer.getMaxCommittedSequence("k-tomb")).isEqualTo(3L);
+      assertThat(buffer.getPinnedEventSequence(id3Del)).isEqualTo(-1L);
+
+      // Post-eviction hybrid read returns empty (zero tombstone ghost!).
+      ResultSender<TopEntriesCollector> finalSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(finalSender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> finalCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(finalSender).lastResult(finalCaptor.capture());
+      assertThat(finalCaptor.getValue().getEntries().getHits()).isEmpty();
+    }
+  }
+
   @SuppressWarnings("unchecked")
   private List<EntryScore<Object>> executeHybridQuery(float[] query, int k, int rerankFactor) {
     ResultSender<TopEntriesCollector> localSender = mock(ResultSender.class);

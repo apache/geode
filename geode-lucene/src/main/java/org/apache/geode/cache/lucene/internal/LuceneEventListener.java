@@ -195,10 +195,35 @@ public class LuceneEventListener implements AsyncEventListener {
               continue;
             }
 
+            // Unconditional stale-AEQ regression guard (Theorem 2(1) transition (ii), evaluated
+            // while holding the canonical per-bucket flushLock): if an earlier event's pinnedSeq
+            // is already <= the monotonic committed sequence watermark (e.g., seq=1 delayed after
+            // seq=2 committed while seq=3 is live in Tier-0), drop and acknowledge the stale event
+            // immediately without indexing its older payload or disturbing live Tier-0 entries.
+            long maxCommittedSeq = buffer != null ? buffer.getMaxCommittedSequence(key) : 0L;
+            if (eventId != null && maxCommittedSeq > 0L && pinnedSeq <= maxCommittedSeq) {
+              tier0Registry.incrementStaleAeqEventsDroppedCount();
+              if (bucketAckEventIds == null) {
+                bucketAckEventIds = new ArrayList<>();
+              }
+              bucketAckEventIds.add(eventId);
+              continue;
+            }
+
             long opStartNanos = (buffer != null && trackFlushCycles) ? System.nanoTime() : 0L;
             Tier0VectorDeltaBuffer.DeltaEntry<Object> boundEntry =
                 buffer != null ? buffer.getEntry(key) : null;
             if (boundEntry != null) {
+              if (maxCommittedSeq > 0L && boundEntry.getSequence() <= maxCommittedSeq) {
+                tier0Registry.incrementStaleAeqEventsDroppedCount();
+                if (eventId != null) {
+                  if (bucketAckEventIds == null) {
+                    bucketAckEventIds = new ArrayList<>();
+                  }
+                  bucketAckEventIds.add(eventId);
+                }
+                continue;
+              }
               Object value;
               if (boundEntry.isTombstone() || boundEntry.getRegionValue() != null) {
                 // Atomically bind sequence and immutable payload from a single DeltaEntry without
@@ -211,6 +236,15 @@ public class LuceneEventListener implements AsyncEventListener {
                     (existing, incoming) -> incoming.getSequence() >= existing.getSequence()
                         ? incoming : existing);
                 value = boundEntry.isTombstone() ? null : boundEntry.getRegionValue();
+              } else if (eventId != null && pinnedSeq < boundEntry.getSequence()) {
+                // Legacy metadata-only entry without immutable regionValue: never publish an older
+                // event's payload under a newer Tier-0 sequence; wait for the newer event.
+                tier0Registry.incrementStaleAeqEventsDroppedCount();
+                if (bucketAckEventIds == null) {
+                  bucketAckEventIds = new ArrayList<>();
+                }
+                bucketAckEventIds.add(eventId);
+                continue;
               } else {
                 if (fallbackCommittedKeySeqs == null) {
                   fallbackCommittedKeySeqs = new HashMap<>();
@@ -246,7 +280,6 @@ public class LuceneEventListener implements AsyncEventListener {
               deferredUnpinned = true;
               continue;
             }
-            long maxCommittedSeq = buffer.getMaxCommittedSequence(key);
             if (eventId != null) {
               if (pinnedSeq <= maxCommittedSeq) {
                 // Delayed stale AEQ event already superseded and committed (e.g., by Path B across
