@@ -256,6 +256,24 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     }
 
     /**
+     * Opens an atomic multi-subscription {@code PENDING} frame transaction in the WAL so any crash
+     * occurring between staging two subscriptions in the same frame causes recovery to truncate
+     * the entire incomplete frame back to its opening boundary (preventing partial-frame watermark
+     * gaps).
+     */
+    default void beginPendingFrame() {}
+
+    /**
+     * Appends the checksummed {@code FRAME_COMMIT} record sealing the currently open
+     * multi-subscription {@code PENDING} frame transaction prior to
+     * {@link #forcePendingDurability()}.
+     */
+    default void commitPendingFrame() {}
+
+    /** Aborts an open un-committed frame transaction in memory when staging throws mid-frame. */
+    default void abortPendingFrame() {}
+
+    /**
      * Phase-1 batched WAL durability barrier: flushes and durably forces (e.g., via
      * {@link FileChannel#force(boolean)}) all buffered {@code PENDING} intent and received
      * watermark records for the current incoming RVV frame strictly BEFORE releasing
@@ -511,6 +529,8 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     private static final byte OP_RECEIVED_WM = 4;
     private static final byte OP_COMMITTED_WM = 5;
     private static final byte OP_COVERING_WM = 6;
+    private static final byte OP_FRAME_BEGIN = 7;
+    private static final byte OP_FRAME_COMMIT = 8;
 
     private static final byte KEY_NULL = 0;
     private static final byte KEY_STRING = 1;
@@ -521,11 +541,14 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     private final Object walLock = new Object();
     private final ByteArrayOutputStream walBuffer = new ByteArrayOutputStream(8192);
     private FileChannel channel;
+    private boolean openFrameActive;
+    private int openFramePendingRecords;
     private final AtomicLong pendingForceCount = new AtomicLong();
     private final AtomicLong appliedForceCount = new AtomicLong();
     private final AtomicLong walBytesWritten = new AtomicLong();
     private final AtomicLong recordsReplayedOnOpen = new AtomicLong();
     private final AtomicLong truncatedTailBytesOnOpen = new AtomicLong();
+    private final AtomicLong incompleteFramesTruncatedOnOpen = new AtomicLong();
     private volatile boolean closed;
 
     private FileBackedDurableDeliveryStore(Path walPath, FileChannel channel,
@@ -562,6 +585,10 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
       long fileSize = channel.size();
       long pos = 0L;
       long replayed = 0L;
+      boolean inFrame = false;
+      long frameStartPos = -1L;
+      List<byte[]> stagedFramePayloads = new ArrayList<>();
+      int stagedFramePendingCount = 0;
       ByteBuffer header = ByteBuffer.allocate(8);
       while (pos + 8L <= fileSize) {
         header.clear();
@@ -586,21 +613,74 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
         if ((int) crc.getValue() != expectedCrc) {
           break;
         }
-        try {
-          applyReplayedRecord(payload);
-        } catch (EOFException | IllegalArgumentException malformed) {
-          break;
+        byte op = payload[0];
+        if (op == OP_FRAME_BEGIN) {
+          if (inFrame) {
+            // Nested un-committed frame -> truncate back to outer frameStartPos
+            break;
+          }
+          inFrame = true;
+          frameStartPos = pos;
+          stagedFramePayloads.clear();
+          stagedFramePendingCount = 0;
+        } else if (op == OP_FRAME_COMMIT) {
+          if (!inFrame) {
+            break;
+          }
+          int expectedPending;
+          try {
+            DataInputStream commitIn = new DataInputStream(new ByteArrayInputStream(payload));
+            commitIn.readByte();
+            commitIn.readUTF();
+            expectedPending = commitIn.readInt();
+          } catch (EOFException | IllegalArgumentException malformed) {
+            break;
+          }
+          if (stagedFramePendingCount != expectedPending) {
+            break;
+          }
+          boolean frameOk = true;
+          for (byte[] stagedPayload : stagedFramePayloads) {
+            try {
+              applyReplayedRecord(stagedPayload);
+            } catch (EOFException | IllegalArgumentException malformed) {
+              frameOk = false;
+              break;
+            }
+          }
+          if (!frameOk) {
+            break;
+          }
+          stagedFramePayloads.clear();
+          stagedFramePendingCount = 0;
+          inFrame = false;
+          frameStartPos = -1L;
+        } else if (inFrame) {
+          stagedFramePayloads.add(payload);
+          if (op == OP_PENDING) {
+            stagedFramePendingCount++;
+          }
+        } else {
+          try {
+            applyReplayedRecord(payload);
+          } catch (EOFException | IllegalArgumentException malformed) {
+            break;
+          }
         }
         pos += 8L + payloadLen;
         replayed++;
       }
-      if (pos < fileSize) {
-        truncatedTailBytesOnOpen.set(fileSize - pos);
-        channel.truncate(pos);
+      long validEndPos = inFrame ? frameStartPos : pos;
+      if (inFrame) {
+        incompleteFramesTruncatedOnOpen.incrementAndGet();
+      }
+      if (validEndPos < fileSize) {
+        truncatedTailBytesOnOpen.set(fileSize - validEndPos);
+        channel.truncate(validEndPos);
         channel.force(true);
       }
-      channel.position(pos);
-      walBytesWritten.set(pos);
+      channel.position(validEndPos);
+      walBytesWritten.set(validEndPos);
       recordsReplayedOnOpen.set(replayed);
     }
 
@@ -718,7 +798,13 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
         out.writeBoolean(event.isReplayed());
         writeKey(out, event.getKey());
         out.flush();
-        bufferFramedRecord(baos.toByteArray());
+        byte[] payload = baos.toByteArray();
+        synchronized (walLock) {
+          bufferFramedRecord(payload);
+          if (openFrameActive) {
+            openFramePendingRecords++;
+          }
+        }
       } catch (IOException e) {
         throw new UncheckedIOException("Failed encoding PENDING WAL record", e);
       }
@@ -833,6 +919,43 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     @Override
     public boolean isBatchedDurabilityEnabled() {
       return true;
+    }
+
+    @Override
+    public void beginPendingFrame() {
+      synchronized (walLock) {
+        if (!closed) {
+          openFrameActive = true;
+          openFramePendingRecords = 0;
+          bufferSimpleRecord(OP_FRAME_BEGIN, ContinuousVectorEvent.HEARTBEAT_SUBSCRIPTION_ID, 0,
+              "*", 0L);
+        }
+      }
+    }
+
+    @Override
+    public void commitPendingFrame() {
+      synchronized (walLock) {
+        if (!closed && openFrameActive) {
+          int count = openFramePendingRecords;
+          openFrameActive = false;
+          openFramePendingRecords = 0;
+          bufferSimpleRecord(OP_FRAME_COMMIT, ContinuousVectorEvent.HEARTBEAT_SUBSCRIPTION_ID,
+              count, "*", 0L);
+        }
+      }
+    }
+
+    @Override
+    public void abortPendingFrame() {
+      synchronized (walLock) {
+        openFrameActive = false;
+        openFramePendingRecords = 0;
+      }
+    }
+
+    public long getIncompleteFramesTruncatedOnOpen() {
+      return incompleteFramesTruncatedOnOpen.get();
     }
 
     @Override
@@ -1418,29 +1541,10 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
       preStageHook.accept(firstNonNull, ingressSeq);
     }
 
-    // Phase 1: Stage every match in the frame and execute ONE batched PENDING WAL force strictly
-    // BEFORE releasing OrderedIngressBarrier or executing any callback.
-    List<ContinuousVectorEvent> eligible = new ArrayList<>(events.size());
-    boolean stagedAnyMatch = false;
-    for (ContinuousVectorEvent event : events) {
-      if (event == null) {
-        continue;
-      }
-      if (isStaleSessionEpoch(event.getBucketId(), sessionEpoch)) {
-        staleSessionEventsRejectedCount.incrementAndGet();
-        continue;
-      }
-      if (!event.isHeartbeat()) {
-        if (stagePendingIntent(event, sessionEpoch) == null) {
-          continue;
-        }
-        stagedAnyMatch = true;
-      }
-      eligible.add(event);
-    }
-    if (stagedAnyMatch) {
-      store.forcePendingDurability();
-    }
+    // Phase 1: Stage every match in the frame inside an atomic FRAME_BEGIN..FRAME_COMMIT WAL
+    // transaction and execute ONE batched PENDING WAL force strictly BEFORE releasing
+    // OrderedIngressBarrier or executing any callback.
+    List<ContinuousVectorEvent> eligible = stageBatchPhase1(events, sessionEpoch);
 
     synchronized (barrier) {
       if (barrier.nextExpectedSeq == ingressSeq) {
@@ -1537,28 +1641,55 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
    */
   public int processEventBatch(List<ContinuousVectorEvent> events, long sessionEpoch) {
     Objects.requireNonNull(events, "events must not be null");
+    List<ContinuousVectorEvent> eligible = stageBatchPhase1(events, sessionEpoch);
+    return executeStagedBatchPhase2(eligible, sessionEpoch);
+  }
+
+  private List<ContinuousVectorEvent> stageBatchPhase1(List<ContinuousVectorEvent> events,
+      long sessionEpoch) {
     List<ContinuousVectorEvent> eligible = new ArrayList<>(events.size());
-    boolean stagedAnyMatch = false;
+    boolean hasMatch = false;
     for (ContinuousVectorEvent event : events) {
-      if (event == null) {
-        continue;
+      if (event != null && !event.isHeartbeat()) {
+        hasMatch = true;
+        break;
       }
-      if (isStaleSessionEpoch(event.getBucketId(), sessionEpoch)) {
-        staleSessionEventsRejectedCount.incrementAndGet();
-        continue;
-      }
-      if (!event.isHeartbeat()) {
-        if (stagePendingIntent(event, sessionEpoch) == null) {
+    }
+    boolean transactionalFrame = hasMatch && store.isBatchedDurabilityEnabled();
+    if (transactionalFrame) {
+      store.beginPendingFrame();
+    }
+    boolean stagedAnyMatch = false;
+    try {
+      for (ContinuousVectorEvent event : events) {
+        if (event == null) {
           continue;
         }
-        stagedAnyMatch = true;
+        if (isStaleSessionEpoch(event.getBucketId(), sessionEpoch)) {
+          staleSessionEventsRejectedCount.incrementAndGet();
+          continue;
+        }
+        if (!event.isHeartbeat()) {
+          if (stagePendingIntent(event, sessionEpoch) == null) {
+            continue;
+          }
+          stagedAnyMatch = true;
+        }
+        eligible.add(event);
       }
-      eligible.add(event);
+      if (transactionalFrame) {
+        store.commitPendingFrame();
+      }
+      if (stagedAnyMatch) {
+        store.forcePendingDurability();
+      }
+      return eligible;
+    } catch (RuntimeException | Error t) {
+      if (transactionalFrame) {
+        store.abortPendingFrame();
+      }
+      throw t;
     }
-    if (stagedAnyMatch) {
-      store.forcePendingDurability();
-    }
-    return executeStagedBatchPhase2(eligible, sessionEpoch);
   }
 
   private int executeStagedBatchPhase2(List<ContinuousVectorEvent> eligible, long sessionEpoch) {

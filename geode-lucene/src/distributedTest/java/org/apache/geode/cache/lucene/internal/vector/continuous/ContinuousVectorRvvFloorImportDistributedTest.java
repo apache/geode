@@ -324,6 +324,253 @@ public class ContinuousVectorRvvFloorImportDistributedTest implements Serializab
     }
   }
 
+  /**
+   * R1 M2 + R2 M2 3-server {@code rf=2} DUnit test: after primary {@code P} crashes with {@code 64}
+   * replicated writes, promoted primary {@code B1} receives an unacknowledged {@code B1}-only
+   * version {@code 65} (absent on surviving backup {@code B2}). On reconnect admission of
+   * {@code S_ret} at {@code V_client=63}, synchronous cross-JVM lower-pin RPC to {@code B2}
+   * returns {@code LowerPinAck(backupFloor=60, backupContiguousEnq=64)}, so {@code B1} admits
+   * strictly with shared durable replay frontier {@code V_enq_dur = 64} (NOT {@code 65}). When
+   * {@code B1} fails strictly AFTER lower-pin ACK and strictly BEFORE dispatch, {@code B2}
+   * promotes and losslessly replays version {@code 64} (100% of {@code V_enq_dur}) plus live
+   * post-promotion writes.
+   */
+  @Test
+  public void postLowerPinAckPreDispatchPrimaryCrashReplaysSharedDurableFrontierOnSurvivingBackup()
+      throws Exception {
+    RvvClientGate clientGate = new RvvClientGate();
+    clientGate.registerSubscription("sub-main");
+    List<ContinuousVectorEvent> delivered = new CopyOnWriteArrayList<>();
+    clientGate.addListener(delivered::add);
+    receiver = new ClientEventReceiver(clientGate);
+    int receiverPort = receiver.getPort();
+
+    MemberVM locator = cluster.startLocatorVM(0);
+    int locatorPort = locator.getPort();
+    MemberVM server1 = cluster.startServerVM(1, locatorPort);
+    MemberVM server2 = cluster.startServerVM(2, locatorPort);
+    MemberVM server3 = cluster.startServerVM(3, locatorPort);
+    MemberVM[] servers = new MemberVM[] {server1, server2, server3};
+    boolean[] alive = new boolean[] {true, true, true};
+
+    try {
+      Random rng = new Random(20261228L);
+      float[] queryVec = randomUnitVector(rng, VECTOR_DIM);
+      List<VectorSubscription> subscriptions =
+          Collections.singletonList(new VectorSubscription("sub-main", queryVec, 0.90f));
+
+      for (MemberVM server : servers) {
+        server.invoke(() -> initializeServerNode(subscriptions, receiverPort));
+      }
+
+      // 64 replicated acknowledged writes across all 3 rf=2 servers (P, B1, B2)
+      server1.invoke(() -> {
+        Region<String, float[]> region = ClusterStartupRule.getCache().getRegion(REGION_NAME);
+        for (int i = 1; i <= 64; i++) {
+          region.put("dur-doc-" + i, queryVec);
+        }
+      });
+
+      int primaryIdx = -1;
+      String primaryMemberId = null;
+      for (int idx = 0; idx < servers.length; idx++) {
+        String candidate = servers[idx].invoke(() -> {
+          PartitionedRegion pr =
+              (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+          if (pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)) {
+            return pr.getDataStore().getLocalBucketById(0).getVersionMember().toString();
+          }
+          return null;
+        });
+        if (candidate != null) {
+          primaryIdx = idx;
+          primaryMemberId = candidate;
+          break;
+        }
+      }
+      assertThat(primaryIdx).isGreaterThanOrEqualTo(0);
+      final String mP = primaryMemberId;
+
+      int backupIdxA = (primaryIdx + 1) % 3;
+      int backupIdxB = (primaryIdx + 2) % 3;
+      MemberVM backupAVm = servers[backupIdxA];
+      MemberVM backupBVm = servers[backupIdxB];
+
+      await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> {
+        assertThat(backupAVm.invoke(() -> serverService.getTailSize(0, mP)))
+            .isGreaterThanOrEqualTo(64);
+        assertThat(backupBVm.invoke(() -> serverService.getTailSize(0, mP)))
+            .isGreaterThanOrEqualTo(64);
+      });
+
+      // Crash P -> B1 promotes while B2 stays promotable backup
+      alive[primaryIdx] = false;
+      cluster.crashVM(primaryIdx + 1);
+
+      await().atMost(30, TimeUnit.SECONDS).until(() -> {
+        boolean aPrim = backupAVm.invoke(() -> {
+          PartitionedRegion pr =
+              (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+          return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)
+              && serverService.getDispatcher().getTotalPromotionsHandled() >= 1L;
+        });
+        boolean bPrim = backupBVm.invoke(() -> {
+          PartitionedRegion pr =
+              (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+          return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)
+              && serverService.getDispatcher().getTotalPromotionsHandled() >= 1L;
+        });
+        return aPrim || bPrim;
+      });
+
+      boolean aIsPromoted = backupAVm.invoke(() -> {
+        PartitionedRegion pr =
+            (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+        return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0);
+      });
+      int b1Idx = aIsPromoted ? backupIdxA : backupIdxB;
+      MemberVM promotedB1 = aIsPromoted ? backupAVm : backupBVm;
+      MemberVM survivingB2 = aIsPromoted ? backupBVm : backupAVm;
+
+      // Both B1 & B2 at (V_floor=60, V_ckpt=63); inject unacked B1-only version 65 on B1!
+      promotedB1.invoke(() -> {
+        serverService.getDispatcher().acknowledgeCheckpoint(0, mP, 60L);
+        serverService.getDispatcher().recordReplicatedCheckpoint(0, mP, 63L);
+        serverService.onBucketMutation(0, mP, 65L, "dur-doc-65-b1-only", queryVec, true);
+      });
+      assertThat(promotedB1.invoke(() -> serverService.getEnqueuedHeadVersion(0, mP)))
+          .isEqualTo(65L);
+
+      // Start cross-JVM LowerPinAck RPC endpoint on B2 (returning backupFloor=60, backupEnq=64)
+      int b2PinAckPort = survivingB2.invoke(() -> {
+        serverService.getDispatcher().acknowledgeCheckpoint(0, mP, 60L);
+        serverService.getDispatcher().recordReplicatedCheckpoint(0, mP, 63L);
+        ServerSocket ss = new ServerSocket(0, 4, InetAddress.getLoopbackAddress());
+        Thread rpcThread = new Thread(() -> {
+          try (ServerSocket serverSock = ss;
+              Socket client = serverSock.accept();
+              ObjectOutputStream out = new ObjectOutputStream(client.getOutputStream())) {
+            out.flush();
+            try (ObjectInputStream in = new ObjectInputStream(client.getInputStream())) {
+              int b = in.readInt();
+              String m = in.readUTF();
+              String sub = in.readUTF();
+              long floor = in.readLong();
+              long ckpt = in.readLong();
+              try {
+                RvvMonotonicVectorDispatcher.LowerPinAck ack = serverService
+                    .applyReplicatedLowerPinWithAck(b, m, sub, floor, ckpt);
+                out.writeUTF("OK");
+                out.writeLong(ack.getBackupFloor());
+                out.writeLong(ack.getBackupContiguousEnq());
+              } catch (RvvMonotonicVectorDispatcher.ReplayFloorExceededException ex) {
+                out.writeUTF("EXCEEDED");
+                out.writeLong(ex.getBackupFloor());
+                out.writeLong(0L);
+              }
+              out.flush();
+            }
+          } catch (Exception ignored) {
+          }
+        }, "b2-lower-pin-ack-rpc");
+        rpcThread.setDaemon(true);
+        rpcThread.start();
+        return ss.getLocalPort();
+      });
+
+      // Wire B1's AckCheckpointPinReplicator over loopback TCP to B2, and abort strictly AFTER
+      // lower-pin ACK and BEFORE replay dispatch (capturing V_enq_dur=64 vs local V_enq=65)!
+      long[] observedFrontiers = promotedB1.invoke(() -> {
+        serverService.setCheckpointPinReplicator(
+            (RvvMonotonicVectorDispatcher.AckCheckpointPinReplicator) (b, m, sub, floor,
+                pinnedCkpt) -> {
+              try (Socket s = new Socket(InetAddress.getLoopbackAddress(), b2PinAckPort);
+                  ObjectOutputStream out = new ObjectOutputStream(s.getOutputStream())) {
+                out.flush();
+                try (ObjectInputStream in = new ObjectInputStream(s.getInputStream())) {
+                  out.writeInt(b);
+                  out.writeUTF(m);
+                  out.writeUTF(sub);
+                  out.writeLong(floor);
+                  out.writeLong(pinnedCkpt);
+                  out.flush();
+                  String status = in.readUTF();
+                  long bFloor = in.readLong();
+                  long bEnq = in.readLong();
+                  if ("EXCEEDED".equals(status)) {
+                    throw new RvvMonotonicVectorDispatcher.ReplayFloorExceededException(b, m,
+                        pinnedCkpt, bFloor);
+                  }
+                  return new RvvMonotonicVectorDispatcher.LowerPinAck(b, m, bFloor, bEnq);
+                }
+              } catch (IOException e) {
+                throw new RuntimeException("LowerPinAck RPC to B2 failed", e);
+              }
+            });
+        long[] frontiers = new long[2];
+        serverService.getDispatcher().setAfterLowerPinAckBeforeDispatchHookForTest(admission -> {
+          frontiers[0] = admission.getDurableReplayFrontier(mP);
+          frontiers[1] = admission.getLocalContiguousEnq(mP);
+          throw new IllegalStateException("B1 crashed after lower-pin ACK, before dispatch");
+        });
+        boolean aborted = false;
+        try {
+          serverService.admitAndReplayForReconnectWithResult("S_ret", 0,
+              Collections.singletonMap(mP, 63L));
+        } catch (IllegalStateException expected) {
+          aborted = true;
+        }
+        assertThat(aborted).isTrue();
+        return frontiers;
+      });
+      assertThat(observedFrontiers[0]).isEqualTo(64L); // V_enq_dur = 64 (excludes B1-only 65!)
+      assertThat(observedFrontiers[1]).isEqualTo(65L); // local V_enq = 65
+
+      // Now fail B1 (graceful departure preserving single surviving quorum) -> B2 promotes!
+      alive[b1Idx] = false;
+      promotedB1.invoke(() -> {
+        shutdownServerNode();
+        ClusterStartupRule.getCache().close();
+      });
+      await().atMost(30, TimeUnit.SECONDS).until(() -> survivingB2.invoke(() -> {
+        PartitionedRegion pr =
+            (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+        return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)
+            && serverService.getDispatcher().getTotalPromotionsHandled() >= 1L;
+      }));
+
+      // B2 losslessly replays version 64 (100% of V_enq_dur=64) with zero resync!
+      List<Long> replayedOnB2 = survivingB2.invoke(() -> {
+        RvvMonotonicVectorDispatcher.ReconnectAdmissionResult res =
+            serverService.admitAndReplayForReconnectWithResult("S_ret", 0,
+                Collections.singletonMap(mP, 63L));
+        assertThat(res.isAdmitted()).isTrue();
+        assertThat(res.getDurableReplayFrontier(mP)).isEqualTo(64L);
+        List<Long> versions = new ArrayList<>();
+        for (ContinuousVectorEvent ev : res.getReplayedEvents()) {
+          versions.add(ev.getRegionVersion());
+        }
+        return versions;
+      });
+      assertThat(replayedOnB2).containsExactly(64L);
+      assertThat(survivingB2.invoke(() -> serverService.isResyncRequired(0, mP))).isFalse();
+
+      // Post-promotion live write on B2 delivers cleanly
+      survivingB2.invoke(() -> {
+        Region<String, float[]> region = ClusterStartupRule.getCache().getRegion(REGION_NAME);
+        region.put("dur-post-b2-promotion-1", queryVec);
+      });
+      await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> assertThat(delivered)
+          .anyMatch(ev -> "dur-post-b2-promotion-1".equals(ev.getKey())));
+    } finally {
+      for (int idx = 0; idx < servers.length; idx++) {
+        if (alive[idx]) {
+          servers[idx].invoke(ContinuousVectorRvvFloorImportDistributedTest::shutdownServerNode);
+        }
+      }
+    }
+  }
+
   private static void initializeServerNode(List<VectorSubscription> subscriptions,
       int receiverPort) throws IOException {
     RouterConfig config = RouterConfig.builder(VECTOR_DIM)

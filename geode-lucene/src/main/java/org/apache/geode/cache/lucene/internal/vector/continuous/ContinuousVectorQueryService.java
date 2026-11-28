@@ -328,6 +328,19 @@ public class ContinuousVectorQueryService {
         targetSink, onReplayedUnderLock);
   }
 
+  public RvvMonotonicVectorDispatcher.ReconnectAdmissionResult admitAndReplayForReconnectWithResult(
+      String subscriberId, int bucketId, Map<String, Long> clientHighWaterByMember) {
+    return dispatcher.admitAndReplayForReconnectWithResult(subscriberId, bucketId,
+        clientHighWaterByMember);
+  }
+
+  public RvvMonotonicVectorDispatcher.ReconnectAdmissionResult admitAndReplayForReconnectWithResult(
+      String subscriberId, int bucketId, Map<String, Long> clientHighWaterByMember,
+      ContinuousVectorEventSink targetSink, Runnable onReplayedUnderLock) {
+    return dispatcher.admitAndReplayForReconnectWithResult(subscriberId, bucketId,
+        clientHighWaterByMember, targetSink, onReplayedUnderLock);
+  }
+
   /**
    * Advances server-side checkpoint {@code V_ckpt[bucketId, memberId]} and compaction floor
    * {@code V_floor[bucketId, memberId]} after client acknowledgment.
@@ -375,6 +388,12 @@ public class ContinuousVectorQueryService {
       long replicatedFloor, long replicatedCheckpoint) {
     dispatcher.applyReplicatedLowerPinOrThrow(bucketId, memberId, subscriberId, replicatedFloor,
         replicatedCheckpoint);
+  }
+
+  public RvvMonotonicVectorDispatcher.LowerPinAck applyReplicatedLowerPinWithAck(int bucketId,
+      String memberId, String subscriberId, long replicatedFloor, long replicatedCheckpoint) {
+    return dispatcher.applyReplicatedLowerPinWithAck(bucketId, memberId, subscriberId,
+        replicatedFloor, replicatedCheckpoint);
   }
 
   public void setCheckpointPinReplicator(

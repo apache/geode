@@ -38,6 +38,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import org.apache.logging.log4j.Logger;
@@ -130,6 +131,106 @@ public class RvvMonotonicVectorDispatcher {
   }
 
   /**
+   * Immutable acknowledgement returned by a promotable backup replica (or aggregated across all
+   * promotable backups {@code r in P(b)}) upon accepting a synchronous lower pin
+   * {@code (V_floor, V_ckpt_lowered)}. Carries BOTH {@code backupFloor} ({@code V_floor^(r)}) and
+   * {@code backupContiguousEnq} ({@code V_enq^(r)}) so the admitting primary computes the shared
+   * durable replay frontier {@code V_enq_dur = min_{r in P(b)} V_enq^(r)} guaranteed to survive
+   * post-admission primary crash.
+   */
+  public static final class LowerPinAck {
+    private final int bucketId;
+    private final String memberId;
+    private final long backupFloor;
+    private final long backupContiguousEnq;
+
+    public LowerPinAck(int bucketId, String memberId, long backupFloor, long backupContiguousEnq) {
+      this.bucketId = bucketId;
+      this.memberId = memberId;
+      this.backupFloor = backupFloor;
+      this.backupContiguousEnq = backupContiguousEnq;
+    }
+
+    public int getBucketId() {
+      return bucketId;
+    }
+
+    public String getMemberId() {
+      return memberId;
+    }
+
+    public long getBackupFloor() {
+      return backupFloor;
+    }
+
+    public long getBackupContiguousEnq() {
+      return backupContiguousEnq;
+    }
+  }
+
+  /**
+   * Result of {@link #admitAndReplayForReconnectWithResult} exposing admission status, replayed
+   * events, and the shared durable replay frontier
+   * {@code V_enq_dur = min(localContiguousEnq, min_{r in P(b)} V_enq^(r))} guaranteed to survive
+   * a post-admission primary failure prior to replay dispatch.
+   */
+  public static final class ReconnectAdmissionResult {
+    private final boolean admitted;
+    private final List<ContinuousVectorEvent> replayedEvents;
+    private final Map<String, Long> durableReplayFrontierByMember;
+    private final Map<String, Long> localContiguousEnqByMember;
+
+    public ReconnectAdmissionResult(boolean admitted, List<ContinuousVectorEvent> replayedEvents,
+        Map<String, Long> durableReplayFrontierByMember,
+        Map<String, Long> localContiguousEnqByMember) {
+      this.admitted = admitted;
+      this.replayedEvents = Collections.unmodifiableList(new ArrayList<>(replayedEvents));
+      this.durableReplayFrontierByMember =
+          Collections.unmodifiableMap(new HashMap<>(durableReplayFrontierByMember));
+      this.localContiguousEnqByMember =
+          Collections.unmodifiableMap(new HashMap<>(localContiguousEnqByMember));
+    }
+
+    public boolean isAdmitted() {
+      return admitted;
+    }
+
+    public List<ContinuousVectorEvent> getReplayedEvents() {
+      return replayedEvents;
+    }
+
+    public Map<String, Long> getDurableReplayFrontierByMember() {
+      return durableReplayFrontierByMember;
+    }
+
+    public long getDurableReplayFrontier(String memberId) {
+      return durableReplayFrontierByMember.getOrDefault(memberId, 0L);
+    }
+
+    /**
+     * Convenience accessor returning the minimum durable replay frontier across all tracked
+     * streams on this bucket (equal to {@link #getDurableReplayFrontier(String)} for single-stream
+     * buckets), or {@code 0} if not admitted or no streams are tracked.
+     */
+    public long getDurableReplayFrontier() {
+      if (!admitted || durableReplayFrontierByMember.isEmpty()) {
+        return 0L;
+      }
+      long min = Long.MAX_VALUE;
+      for (Long v : durableReplayFrontierByMember.values()) {
+        if (v != null && v < min) {
+          min = v;
+        }
+      }
+      return min == Long.MAX_VALUE ? 0L : min;
+    }
+
+    public long getLocalContiguousEnq(String memberId) {
+      return localContiguousEnqByMember.getOrDefault(memberId, 0L);
+    }
+  }
+
+  /**
    * Synchronous replication hook invoked strictly BEFORE releasing reconnect replay batches to
    * durably replicate the lower-pinned {@code (V_floor, V_ckpt_lowered)} pair and enrolled
    * subscriber ID to backup replicas. If replication throws (e.g., primary death prior to the
@@ -140,6 +241,37 @@ public class RvvMonotonicVectorDispatcher {
   public interface CheckpointPinReplicator {
     void replicateFloorAndCheckpointPin(int bucketId, String memberId, String subscriberId,
         long replayFloor, long checkpointVersion);
+
+    /**
+     * Replicates the lower pin to all promotable backups and returns the aggregated
+     * {@link LowerPinAck} carrying {@code (maxBackupFloor, minBackupContiguousEnq)} across
+     * {@code P(b)}, or {@code null} when a legacy replicator does not return backup frontiers.
+     */
+    default LowerPinAck replicateFloorAndCheckpointPinWithAck(int bucketId, String memberId,
+        String subscriberId, long replayFloor, long checkpointVersion) {
+      replicateFloorAndCheckpointPin(bucketId, memberId, subscriberId, replayFloor,
+          checkpointVersion);
+      return null;
+    }
+  }
+
+  /**
+   * Functional {@link CheckpointPinReplicator} specialization returning {@link LowerPinAck}
+   * carrying both {@code backupFloor} and {@code backupContiguousEnq} so reconnect admission
+   * computes the exact shared durable replay frontier {@code V_enq_dur}.
+   */
+  @FunctionalInterface
+  public interface AckCheckpointPinReplicator extends CheckpointPinReplicator {
+    @Override
+    default void replicateFloorAndCheckpointPin(int bucketId, String memberId, String subscriberId,
+        long replayFloor, long checkpointVersion) {
+      replicateFloorAndCheckpointPinWithAck(bucketId, memberId, subscriberId, replayFloor,
+          checkpointVersion);
+    }
+
+    @Override
+    LowerPinAck replicateFloorAndCheckpointPinWithAck(int bucketId, String memberId,
+        String subscriberId, long replayFloor, long checkpointVersion);
   }
 
   /**
@@ -561,6 +693,15 @@ public class RvvMonotonicVectorDispatcher {
         Map<String, Long> clientHighWaterByMember, boolean respectHoldbackCeiling,
         Map<String, Long> maxVersionByMemberOut,
         List<ReplayFloorViolationRecord> floorViolationsOut) {
+      return collectReplayableTailForReconnect(bucketId, clientHighWaterByMember,
+          respectHoldbackCeiling, null, maxVersionByMemberOut, floorViolationsOut);
+    }
+
+    synchronized List<TailMutation> collectReplayableTailForReconnect(int bucketId,
+        Map<String, Long> clientHighWaterByMember, boolean respectHoldbackCeiling,
+        Map<String, Long> durableFrontierCeilingByMember,
+        Map<String, Long> maxVersionByMemberOut,
+        List<ReplayFloorViolationRecord> floorViolationsOut) {
       List<TailMutation> replay = new ArrayList<>();
       Set<String> allMembers = new HashSet<>(tailByMember.keySet());
       allMembers.addAll(replayFloorByMember.keySet());
@@ -592,6 +733,11 @@ public class RvvMonotonicVectorDispatcher {
           continue;
         }
         long streamHighWater = getContiguousHeadVersion(memberId, respectHoldbackCeiling);
+        if (durableFrontierCeilingByMember != null
+            && durableFrontierCeilingByMember.containsKey(memberId)) {
+          streamHighWater =
+              Math.min(streamHighWater, durableFrontierCeilingByMember.get(memberId));
+        }
         if (lowerExclusive < streamHighWater) {
           maxVersionByMemberOut.put(memberId, streamHighWater);
           NavigableMap<Long, TailMutation> tail =
@@ -881,6 +1027,7 @@ public class RvvMonotonicVectorDispatcher {
   private volatile int maxHoldbackGap = DEFAULT_MAX_HOLDBACK_GAP;
   private volatile long maxHoldbackAgeMillis = DEFAULT_MAX_HOLDBACK_AGE_MILLIS;
   private volatile CheckpointPinReplicator checkpointPinReplicator;
+  private volatile Consumer<ReconnectAdmissionResult> afterLowerPinAckBeforeDispatchHookForTest;
   private ScheduledExecutorService idleHeartbeatScheduler;
 
   public RvvMonotonicVectorDispatcher(ChordalVoronoiRouter router) {
@@ -1218,6 +1365,16 @@ public class RvvMonotonicVectorDispatcher {
 
   public CheckpointPinReplicator getCheckpointPinReplicator() {
     return checkpointPinReplicator;
+  }
+
+  /**
+   * Test seam invoked strictly AFTER synchronous lower-pin ACK completes across backups (and
+   * {@code V_enq_dur} is computed) and strictly BEFORE any replay batch is dispatched, enabling
+   * deterministic verification of post-pin-ACK, pre-dispatch primary failure.
+   */
+  public void setAfterLowerPinAckBeforeDispatchHookForTest(
+      Consumer<ReconnectAdmissionResult> hook) {
+    this.afterLowerPinAckBeforeDispatchHookForTest = hook;
   }
 
   /**
@@ -1562,9 +1719,32 @@ public class RvvMonotonicVectorDispatcher {
   public List<ContinuousVectorEvent> admitAndReplayForReconnect(String subscriberId, int bucketId,
       Map<String, Long> clientHighWaterByMember, ContinuousVectorEventSink targetSink,
       Runnable onReplayedUnderLock) {
+    return admitAndReplayForReconnectWithResult(subscriberId, bucketId, clientHighWaterByMember,
+        targetSink, onReplayedUnderLock).getReplayedEvents();
+  }
+
+  /**
+   * Executes reconnect admission and replay, returning a {@link ReconnectAdmissionResult} exposing
+   * the shared durable replay frontier
+   * {@code V_enq_dur[b, m] = min(localContiguousEnq, min_{r in P(b)} V_enq^(r))} reported by
+   * backup {@link LowerPinAck}s (which equals {@code V_enq} for every acknowledged write while
+   * excluding any primary-only unacknowledged version not yet replicated to every eligible
+   * successor).
+   */
+  public ReconnectAdmissionResult admitAndReplayForReconnectWithResult(String subscriberId,
+      int bucketId, Map<String, Long> clientHighWaterByMember) {
+    return admitAndReplayForReconnectWithResult(subscriberId, bucketId, clientHighWaterByMember,
+        null, null);
+  }
+
+  public ReconnectAdmissionResult admitAndReplayForReconnectWithResult(String subscriberId,
+      int bucketId, Map<String, Long> clientHighWaterByMember, ContinuousVectorEventSink targetSink,
+      Runnable onReplayedUnderLock) {
     totalReconnectReplaysHandled.incrementAndGet();
     List<ContinuousVectorEvent> emitted = new ArrayList<>();
     List<ReplayFloorViolationRecord> floorViolations = new ArrayList<>();
+    Map<String, Long> durableFrontierByMember = new HashMap<>();
+    Map<String, Long> localEnqByMember = new HashMap<>();
     synchronized (subscriberRegistryLock) {
       BucketState state = bucketStates.computeIfAbsent(bucketId, ignored -> new BucketState());
       synchronized (state) {
@@ -1592,6 +1772,7 @@ public class RvvMonotonicVectorDispatcher {
         if (floorViolations.isEmpty()) {
           CheckpointPinReplicator replicator = this.checkpointPinReplicator;
           long nowMs = System.currentTimeMillis();
+          Map<String, Long> minBackupEnqByMember = null;
           if (subscriberId != null && !subscriberId.isEmpty()) {
             if (replicator != null) {
               for (String memberId : sortedMembers) {
@@ -1602,8 +1783,14 @@ public class RvvMonotonicVectorDispatcher {
                 long clientHw = (hw != null && hw > 0L) ? hw : 0L;
                 long pinnedCkpt = Math.max(floor, Math.min(prevCkpt, clientHw));
                 try {
-                  replicator.replicateFloorAndCheckpointPin(bucketId, memberId, subscriberId, floor,
-                      pinnedCkpt);
+                  LowerPinAck ack = replicator.replicateFloorAndCheckpointPinWithAck(bucketId,
+                      memberId, subscriberId, floor, pinnedCkpt);
+                  if (ack != null) {
+                    if (minBackupEnqByMember == null) {
+                      minBackupEnqByMember = new HashMap<>();
+                    }
+                    minBackupEnqByMember.put(memberId, ack.getBackupContiguousEnq());
+                  }
                 } catch (ReplayFloorExceededException backupCompacted) {
                   long effectiveFloor = importBackupFloorLocked(bucketId, state,
                       backupCompacted.getMemberId(), subscriberId, backupCompacted.getBackupFloor(),
@@ -1632,10 +1819,27 @@ public class RvvMonotonicVectorDispatcher {
             }
           }
           if (floorViolations.isEmpty()) {
+            for (String memberId : sortedMembers) {
+              long localEnq = state.getContiguousHeadVersion(memberId, enforceContiguousVersions);
+              localEnqByMember.put(memberId, localEnq);
+              long durableEnq = (minBackupEnqByMember != null
+                  && minBackupEnqByMember.containsKey(memberId))
+                      ? Math.min(localEnq, minBackupEnqByMember.get(memberId))
+                      : localEnq;
+              durableFrontierByMember.put(memberId, durableEnq);
+            }
+            Consumer<ReconnectAdmissionResult> preDispatchHook =
+                this.afterLowerPinAckBeforeDispatchHookForTest;
+            if (preDispatchHook != null) {
+              preDispatchHook.accept(new ReconnectAdmissionResult(true, Collections.emptyList(),
+                  durableFrontierByMember, localEnqByMember));
+            }
             TreeMap<String, Long> maxVersionByMember = new TreeMap<>();
             List<TailMutation> toReplay = state.collectReplayableTailForReconnect(bucketId,
                 clientHighWaterByMember != null ? clientHighWaterByMember : Collections.emptyMap(),
-                enforceContiguousVersions, maxVersionByMember, floorViolations);
+                enforceContiguousVersions,
+                minBackupEnqByMember != null ? durableFrontierByMember : null,
+                maxVersionByMember, floorViolations);
             for (TailMutation mutation : toReplay) {
               emitted.addAll(evaluateAndDispatch(state, mutation, true, targetSink));
             }
@@ -1653,8 +1857,10 @@ public class RvvMonotonicVectorDispatcher {
     }
     if (!floorViolations.isEmpty()) {
       notifyReplayFloorViolations(floorViolations);
+      return new ReconnectAdmissionResult(false, Collections.emptyList(), Collections.emptyMap(),
+          Collections.emptyMap());
     }
-    return emitted;
+    return new ReconnectAdmissionResult(true, emitted, durableFrontierByMember, localEnqByMember);
   }
 
   /**
@@ -1973,10 +2179,50 @@ public class RvvMonotonicVectorDispatcher {
    */
   public void applyReplicatedLowerPinOrThrow(int bucketId, String memberId, String subscriberId,
       long replicatedFloor, long replicatedCheckpoint) {
-    if (!applyReplicatedLowerPin(bucketId, memberId, subscriberId, replicatedFloor,
-        replicatedCheckpoint)) {
-      throw new ReplayFloorExceededException(bucketId, memberId, replicatedCheckpoint,
-          getReplayFloorVersion(bucketId, memberId));
+    applyReplicatedLowerPinWithAck(bucketId, memberId, subscriberId, replicatedFloor,
+        replicatedCheckpoint);
+  }
+
+  /**
+   * Atomically applies a synchronously replicated lower-pin on this backup replica under
+   * {@code (subscriberRegistryLock, state)}, throwing {@link ReplayFloorExceededException} if this
+   * backup already compacted past {@code replicatedCheckpoint}, and otherwise returning a
+   * {@link LowerPinAck} carrying BOTH {@code V_floor^(backup)} and {@code V_enq^(backup)} read in
+   * the same critical section.
+   */
+  public LowerPinAck applyReplicatedLowerPinWithAck(int bucketId, String memberId,
+      String subscriberId, long replicatedFloor, long replicatedCheckpoint) {
+    if (memberId == null || memberId.isEmpty()) {
+      return new LowerPinAck(bucketId, "", 0L, 0L);
+    }
+    long sanitizedFloor = Math.max(0L, replicatedFloor);
+    long sanitizedCkpt = Math.max(sanitizedFloor, replicatedCheckpoint);
+    long nowMs = System.currentTimeMillis();
+    synchronized (subscriberRegistryLock) {
+      BucketState state = bucketStates.computeIfAbsent(bucketId, ignored -> new BucketState());
+      synchronized (state) {
+        if (sanitizedFloor > 0L) {
+          state.compactToFloor(memberId, sanitizedFloor);
+        }
+        long effectiveFloor = state.getReplayFloor(memberId);
+        if (effectiveFloor > sanitizedCkpt) {
+          resyncRequiredStreams.add(new RvvStreamKey(bucketId, memberId));
+          if (subscriberId != null && !subscriberId.isEmpty()) {
+            markSubscriberResyncRequired(subscriberId, bucketId, memberId);
+          }
+          throw new ReplayFloorExceededException(bucketId, memberId, sanitizedCkpt, effectiveFloor);
+        }
+        long targetCkpt = Math.max(effectiveFloor, sanitizedCkpt);
+        if (subscriberId != null && !subscriberId.isEmpty()) {
+          registeredCheckpointSubscribers.add(subscriberId);
+          clearSubscriberResyncRequired(subscriberId, bucketId, memberId);
+          state.pinSubscriberAckForAdmission(subscriberId, memberId, targetCkpt);
+        }
+        state.pinCheckpointForAdmittedSubscriber(memberId, targetCkpt);
+        state.ensureUncoveredHeartbeatTimerInitialized(memberId, nowMs, enforceContiguousVersions);
+        long backupEnq = state.getContiguousHeadVersion(memberId, enforceContiguousVersions);
+        return new LowerPinAck(bucketId, memberId, effectiveFloor, backupEnq);
+      }
     }
   }
 

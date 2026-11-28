@@ -5544,6 +5544,374 @@ public class RvvMonotonicVectorDispatcherTest {
     }
   }
 
+  /**
+   * Proves R1 M2 + R2 M2 (Shared durable replay frontier {@code V_enq_dur = min_{r in P(b)}
+   * V_enq^(r)} across post-pin-ACK, pre-dispatch primary crash): with {@code V_client=63},
+   * acknowledged version {@code 64} on both {@code B1} and {@code B2}, and unacknowledged
+   * {@code B1}-only version {@code 65}, backup {@code B2}'s {@code LowerPinAck} returns
+   * {@code (backupFloor=60, backupContiguousEnq=64)}, so {@code B1} admits strictly with
+   * {@code durableReplayFrontier = 64} (NOT {@code 65}). When {@code B1} crashes strictly AFTER
+   * lower-pin ACK and strictly BEFORE dispatch, {@code B2} promotes and losslessly replays
+   * {@code 64} (100% of {@code V_enq_dur}) with zero resync.
+   */
+  @Test
+  public void durableReplayFrontierExcludesPrimaryOnlyUnackedVersionAcrossTwoCrashSchedule() {
+    final int bucketId = 281;
+    final String memberId = "member-durable-frontier";
+    float[] vec = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+
+    ContinuousVectorQueryService b1 = new ContinuousVectorQueryService(4);
+    ContinuousVectorQueryService b2 = new ContinuousVectorQueryService(4);
+    b1.registerSubscription("sub-main", vec, 0.90f);
+    b2.registerSubscription("sub-main", vec, 0.90f);
+
+    // Versions 1..64 replicated across both B1 and B2; version 65 is unacked B1-only!
+    for (long v = 1L; v <= 64L; v++) {
+      b1.onBucketMutation(bucketId, memberId, v, "k-" + v, vec, true);
+      b2.onBucketMutation(bucketId, memberId, v, "k-" + v, vec, false);
+    }
+    b1.onBucketMutation(bucketId, memberId, 65L, "k-65-unacked-b1-only", vec, true);
+
+    b1.acknowledgeCheckpoint(bucketId, memberId, 60L);
+    b2.acknowledgeCheckpoint(bucketId, memberId, 60L);
+    b1.getDispatcher().recordReplicatedCheckpoint(bucketId, memberId, 63L);
+    b2.getDispatcher().recordReplicatedCheckpoint(bucketId, memberId, 63L);
+
+    assertThat(b1.getEnqueuedHeadVersion(bucketId, memberId)).isEqualTo(65L);
+    assertThat(b2.getEnqueuedHeadVersion(bucketId, memberId)).isEqualTo(64L);
+
+    // Wire B1's synchronous AckCheckpointPinReplicator to B2.applyReplicatedLowerPinWithAck
+    b1.setCheckpointPinReplicator((RvvMonotonicVectorDispatcher.AckCheckpointPinReplicator) (b, m,
+        sub, floor, pinnedCkpt) -> b2.applyReplicatedLowerPinWithAck(b, m, sub, floor, pinnedCkpt));
+
+    // Crash B1 strictly AFTER lower-pin ACK (capturing V_enq_dur=64 vs local V_enq=65) and
+    // strictly BEFORE any replay batch is dispatched!
+    List<RvvMonotonicVectorDispatcher.ReconnectAdmissionResult> preDispatchSnapshot =
+        new ArrayList<>();
+    b1.getDispatcher().setAfterLowerPinAckBeforeDispatchHookForTest(admission -> {
+      preDispatchSnapshot.add(admission);
+      throw new IllegalStateException("Simulated B1 crash after lower-pin ACK, before dispatch");
+    });
+
+    List<ContinuousVectorEvent> b1Delivered = new ArrayList<>();
+    boolean b1CrashedPreDispatch = false;
+    try {
+      b1.admitAndReplayForReconnectWithResult("S_ret", bucketId,
+          Collections.singletonMap(memberId, 63L), b1Delivered::add, null);
+    } catch (IllegalStateException expected) {
+      b1CrashedPreDispatch = true;
+    }
+    assertThat(b1CrashedPreDispatch).isTrue();
+    assertThat(b1Delivered).isEmpty();
+    assertThat(preDispatchSnapshot).hasSize(1);
+    assertThat(preDispatchSnapshot.get(0).isAdmitted()).isTrue();
+    assertThat(preDispatchSnapshot.get(0).getDurableReplayFrontier()).isEqualTo(64L);
+    assertThat(preDispatchSnapshot.get(0).getDurableReplayFrontier(memberId)).isEqualTo(64L);
+    assertThat(preDispatchSnapshot.get(0).getLocalContiguousEnq(memberId)).isEqualTo(65L);
+
+    // B2 received the durable lower pin (V_ckpt=63, S_ret enrolled) prior to B1's crash
+    assertThat(b2.getDispatcher().getCheckpointVersion(bucketId, memberId)).isEqualTo(63L);
+    assertThat(b2.getDispatcher().getRegisteredCheckpointSubscribers()).contains("S_ret");
+
+    // B2 promotes and losslessly replays version 64 (100% of V_enq_dur=64) with zero resync!
+    b2.getDispatcher().onPrimaryPromotion(bucketId);
+    List<ContinuousVectorEvent> b2Replay = new ArrayList<>();
+    RvvMonotonicVectorDispatcher.ReconnectAdmissionResult b2Result =
+        b2.admitAndReplayForReconnectWithResult("S_ret", bucketId,
+            Collections.singletonMap(memberId, 63L), b2Replay::add, null);
+    assertThat(b2Result.isAdmitted()).isTrue();
+    assertThat(b2Result.getDurableReplayFrontier()).isEqualTo(64L);
+    assertThat(b2Result.getReplayedEvents())
+        .extracting(ContinuousVectorEvent::getRegionVersion)
+        .containsExactly(64L);
+    assertThat(b2.isResyncRequired(bucketId, memberId)).isFalse();
+
+    // Also verify non-crash B1 admission caps replay strictly at V_enq_dur=64 until 65 replicates
+    b1.getDispatcher().setAfterLowerPinAckBeforeDispatchHookForTest(null);
+    RvvMonotonicVectorDispatcher.ReconnectAdmissionResult b1Healthy =
+        b1.admitAndReplayForReconnectWithResult("S_ret_2", bucketId,
+            Collections.singletonMap(memberId, 63L));
+    assertThat(b1Healthy.isAdmitted()).isTrue();
+    assertThat(b1Healthy.getDurableReplayFrontier()).isEqualTo(64L);
+    assertThat(b1Healthy.getReplayedEvents())
+        .extracting(ContinuousVectorEvent::getRegionVersion)
+        .containsExactly(64L);
+
+    // Once version 65 replicates to B2, V_enq_dur advances to 65!
+    b2.onBucketMutation(bucketId, memberId, 65L, "k-65-replicated", vec, false);
+    RvvMonotonicVectorDispatcher.ReconnectAdmissionResult b1AfterRep =
+        b1.admitAndReplayForReconnectWithResult("S_ret_3", bucketId,
+            Collections.singletonMap(memberId, 63L));
+    assertThat(b1AfterRep.isAdmitted()).isTrue();
+    assertThat(b1AfterRep.getDurableReplayFrontier()).isEqualTo(65L);
+    assertThat(b1AfterRep.getReplayedEvents())
+        .extracting(ContinuousVectorEvent::getRegionVersion)
+        .containsExactly(64L, 65L);
+  }
+
+  /**
+   * Proves R1 M3 (Atomic whole-frame WAL durability): when a client crashes STRICTLY between
+   * staging subscription 1 and subscription 2 of a 3-subscription frame {@code v=10} (even if
+   * {@code OP_FRAME_BEGIN} and complete CRC32-valid {@code OP_PENDING(sub-1, v=10)} were flushed
+   * to disk prior to crash without {@code OP_FRAME_COMMIT}), {@code open(walPath)} atomically
+   * truncates the entire incomplete frame back to {@code OP_FRAME_BEGIN}, leaving {@code V_client
+   * == 9} across all 3 subscriptions. On reconnect, server RVV tail replays ALL 3 subscriptions of
+   * {@code v=10}, every subscription executes strictly once, and {@code ACK(10)} commits cleanly.
+   */
+  @Test
+  public void atomicWholeFrameWalTruncatesIncompleteMultiMatchFrameAndReplaysAllSubsToAck()
+      throws Exception {
+    final int bucketId = 282;
+    final String memberId = "member-atomic-frame";
+    float[] vec = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+    List<String> subIds = java.util.Arrays.asList("sub-1", "sub-2", "sub-3");
+
+    Path walPath = Files.createTempFile("geode-pr4-atomic-frame-", ".wal");
+    try {
+      ContinuousVectorQueryService server = new ContinuousVectorQueryService(4);
+      for (String subId : subIds) {
+        server.registerSubscription(subId, vec, 0.90f);
+      }
+
+      Set<IdempotentRvvConsumer.EventDeliveryId> externalApplied =
+          Collections.synchronizedSet(new HashSet<>());
+      AtomicInteger totalCallbacks = new AtomicInteger();
+
+      IdempotentRvvConsumer.FileBackedDurableDeliveryStore wal1 =
+          IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+      RvvClientGate gate1 = new RvvClientGate();
+      subIds.forEach(gate1::registerSubscription);
+
+      AtomicBoolean crashOnV10Sub2 = new AtomicBoolean(false);
+      IdempotentRvvConsumer consumer1 = new IdempotentRvvConsumer(gate1, wal1, (ev, id) -> {
+        totalCallbacks.incrementAndGet();
+        externalApplied.add(id);
+      }, (phase, ev, id) -> {
+        if (crashOnV10Sub2.get()
+            && phase == IdempotentRvvConsumer.CrashPhase.BEFORE_DURABLE_PENDING_STAGE
+            && ev.getRegionVersion() == 10L
+            && "sub-2".equals(id.getSubscriptionId())) {
+          // Simulate OS flushing OP_FRAME_BEGIN + complete OP_PENDING(sub-1, v=10) to disk
+          // BEFORE crash, strictly prior to sub-2 and OP_FRAME_COMMIT!
+          try {
+            wal1.flushBufferToChannelWithoutForce();
+            wal1.simulateCrashCloseWithoutFlush();
+          } catch (Exception e) {
+            throw new RuntimeException(e);
+          }
+          throw new IllegalStateException("Simulated crash strictly between sub-1 and sub-2");
+        }
+      });
+      ContinuousVectorEventSink sink1 =
+          consumer1.createOrderedSessionSink(bucketId, consumer1.getActiveSessionEpoch(bucketId));
+      server.addEventSink(sink1);
+
+      // Healthy frames v=1..9 -> 27 tuples committed, V_client=9 ACKed to server
+      for (long v = 1L; v <= 9L; v++) {
+        server.onBucketMutation(bucketId, memberId, v, "kf-" + v, vec, true);
+      }
+      assertThat(externalApplied).hasSize(27);
+      assertThat(consumer1.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 9L);
+      wal1.forceAppliedAndWatermarkDurability();
+      server.acknowledgeCheckpoint(bucketId, memberId, 9L);
+
+      // Frame v=10 crashes strictly between staging sub-1 and staging sub-2!
+      crashOnV10Sub2.set(true);
+      boolean crashedMidFrame = false;
+      try {
+        server.onBucketMutation(bucketId, memberId, 10L, "kf-10", vec, true);
+      } catch (IllegalStateException expected) {
+        crashedMidFrame = true;
+      }
+      assertThat(crashedMidFrame).isTrue();
+      assertThat(externalApplied).hasSize(27); // zero callbacks executed for v=10
+      server.removeEventSink(sink1);
+
+      // Reopen WAL on fresh consumer: ENTIRE incomplete frame v=10 (incl. sub-1!) truncated!
+      IdempotentRvvConsumer.FileBackedDurableDeliveryStore wal2 =
+          IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+      try {
+        assertThat(wal2.getIncompleteFramesTruncatedOnOpen()).isEqualTo(1L);
+        assertThat(wal2.getTruncatedTailBytesOnOpen()).isGreaterThan(0L);
+        assertThat(wal2.getPendingIntentsOrdered()).isEmpty();
+        for (String subId : subIds) {
+          assertThat(wal2.getCommittedWatermark(subId, bucketId, memberId)).isEqualTo(9L);
+        }
+
+        RvvClientGate gate2 = new RvvClientGate();
+        subIds.forEach(gate2::registerSubscription);
+        List<Long> acksAfterRestart = new CopyOnWriteArrayList<>();
+        AtomicInteger replayCallbacks = new AtomicInteger();
+        IdempotentRvvConsumer consumer2 = new IdempotentRvvConsumer(gate2, wal2, (ev, id) -> {
+          replayCallbacks.incrementAndGet();
+          totalCallbacks.incrementAndGet();
+          externalApplied.add(id);
+        });
+        consumer2.setCheckpointAckListener((b, m, hw) -> acksAfterRestart.add(hw));
+
+        assertThat(consumer2.recover()).isZero();
+        Map<String, Long> reconnectHw = consumer2.getCommittedHighWaterByMember(bucketId);
+        assertThat(reconnectHw).containsEntry(memberId, 9L);
+
+        // Reconnect: server RVV tail replays ALL 3 subscriptions of v=10 -> each executes once ->
+        // V_client advances cleanly to 10 and emits ACK(10)!
+        ContinuousVectorEventSink sink2 =
+            consumer2.createOrderedSessionSink(bucketId, consumer2.getActiveSessionEpoch(bucketId));
+        server.admitAndReplayForReconnect("sub-client", bucketId, reconnectHw, sink2, null);
+
+        assertThat(replayCallbacks.get()).isEqualTo(3);
+        assertThat(totalCallbacks.get()).isEqualTo(30);
+        assertThat(wal2.getPendingIntentsOrdered()).isEmpty();
+        for (String subId : subIds) {
+          assertThat(wal2.getCommittedWatermark(subId, bucketId, memberId)).isEqualTo(10L);
+        }
+        assertThat(consumer2.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 10L);
+        assertThat(acksAfterRestart).contains(10L);
+        server.acknowledgeCheckpoint(bucketId, memberId, 10L);
+        assertThat(server.getDispatcher().getCheckpointVersion(bucketId, memberId)).isEqualTo(10L);
+
+        Set<IdempotentRvvConsumer.EventDeliveryId> expected = new HashSet<>();
+        for (long v = 1L; v <= 10L; v++) {
+          for (String subId : subIds) {
+            expected.add(new IdempotentRvvConsumer.EventDeliveryId(subId, bucketId, memberId, v));
+          }
+        }
+        assertThat(externalApplied).isEqualTo(expected);
+      } finally {
+        wal2.close();
+      }
+    } finally {
+      Files.deleteIfExists(walPath);
+    }
+  }
+
+  /**
+   * Proves R2 M3 (Multiple blocking {@code PENDING} versions {@code {5, 7}} under {@code W_cov=8}
+   * with zero new server frames): retiring blocker {@code 5} advances {@code V_client} strictly
+   * {@code 4 -> 6} (emitting {@code ACK(6)}, still bounded by {@code lowPend - 1 = 6}), and
+   * retiring the LAST blocker {@code 7 <= 8} immediately advances {@code V_client} strictly
+   * {@code 6 -> 8} (emitting {@code ACK(8)}) with zero additional server frames — verified across
+   * BOTH normal stepwise execution AND WAL crash recovery (Window B on {@code 5} + Window A on
+   * {@code 7}).
+   */
+  @Test
+  public void multipleBlockingPendingVersionsStepwiseAdvanceWatermarkToCoveringWithZeroNewFrames()
+      throws Exception {
+    final int bucketId = 283;
+    final String memberId = "member-multi-blocker";
+
+    // --- Path 1: Normal stepwise retirement of {5, 7} under W_cov=8 with zero new frames ---
+    {
+      RvvClientGate gate = new RvvClientGate();
+      gate.registerSubscription("sub-1");
+      IdempotentRvvConsumer.InMemoryDurableDeliveryStore store =
+          new IdempotentRvvConsumer.InMemoryDurableDeliveryStore();
+      List<Long> emittedAcks = new CopyOnWriteArrayList<>();
+      IdempotentRvvConsumer consumer = new IdempotentRvvConsumer(gate, store, (ev, id) -> {
+      });
+      consumer.setCheckpointAckListener((b, m, hw) -> emittedAcks.add(hw));
+
+      for (long v = 1L; v <= 4L; v++) {
+        consumer.processEvent(new ContinuousVectorEvent("sub-1", "km-" + v, 0.99f, bucketId,
+            memberId, v, (int) v, System.currentTimeMillis(), false));
+      }
+      assertThat(emittedAcks).containsExactly(1L, 2L, 3L, 4L);
+
+      // Stage BOTH blockers {5, 7} as durable PENDING, then receive covering HB(8)
+      ContinuousVectorEvent ev5 = new ContinuousVectorEvent("sub-1", "km-5", 0.99f, bucketId,
+          memberId, 5L, 5, System.currentTimeMillis(), false);
+      ContinuousVectorEvent ev7 = new ContinuousVectorEvent("sub-1", "km-7", 0.99f, bucketId,
+          memberId, 7L, 7, System.currentTimeMillis(), false);
+      consumer.stagePendingIntent(ev5, 0L);
+      consumer.stagePendingIntent(ev7, 0L);
+      consumer.processEvent(ContinuousVectorEvent.watermarkHeartbeat(bucketId, memberId, 8L,
+          System.currentTimeMillis()));
+
+      // V_client stays pinned at min(8, 5 - 1) = 4; ALL server arrivals stop now!
+      assertThat(store.getCoveringWatermark(bucketId, memberId)).isEqualTo(8L);
+      assertThat(store.getCommittedWatermark("sub-1", bucketId, memberId)).isEqualTo(4L);
+      assertThat(emittedAcks).containsExactly(1L, 2L, 3L, 4L);
+
+      // Step 1: Retire first blocker v=5 -> V_client MUST advance strictly 4 -> 6 and emit ACK(6)
+      assertThat(consumer.processEvent(ev5)).isTrue();
+      assertThat(store.getCommittedWatermark("sub-1", bucketId, memberId)).isEqualTo(6L);
+      assertThat(gate.getHighWaterVersion("sub-1", bucketId, memberId)).isEqualTo(6L);
+      assertThat(consumer.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 6L);
+      assertThat(emittedAcks).containsExactly(1L, 2L, 3L, 4L, 6L);
+
+      // Step 2: Retire LAST blocker v=7 <= 8 -> V_client advances strictly 6 -> 8 and emits ACK(8)
+      assertThat(consumer.processEvent(ev7)).isTrue();
+      assertThat(store.getCommittedWatermark("sub-1", bucketId, memberId)).isEqualTo(8L);
+      assertThat(gate.getHighWaterVersion("sub-1", bucketId, memberId)).isEqualTo(8L);
+      assertThat(consumer.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 8L);
+      assertThat(emittedAcks).containsExactly(1L, 2L, 3L, 4L, 6L, 8L);
+    }
+
+    // --- Path 2: WAL crash recovery with mixed Window B (v=5) + Window A (v=7) under W_cov=8 ---
+    Path walPath = Files.createTempFile("geode-pr4-multi-blocker-", ".wal");
+    try {
+      IdempotentRvvConsumer.FileBackedDurableDeliveryStore wal1 =
+          IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+      RvvClientGate gate1 = new RvvClientGate();
+      gate1.registerSubscription("sub-1");
+      IdempotentRvvConsumer consumer1 = new IdempotentRvvConsumer(gate1, wal1, (ev, id) -> {
+      }, (phase, ev, id) -> {
+        if (phase == IdempotentRvvConsumer.CrashPhase.AFTER_EFFECT_BEFORE_WATERMARK_COMMIT
+            && ev.getRegionVersion() == 5L) {
+          throw new IllegalStateException("Window B crash on blocker v=5");
+        }
+      });
+      for (long v = 1L; v <= 4L; v++) {
+        consumer1.processEvent(new ContinuousVectorEvent("sub-1", "kw-" + v, 0.99f, bucketId,
+            memberId, v, (int) v, System.currentTimeMillis(), false));
+      }
+      // Blocker v=5 completes effect + APPLIED force (Window B, unretired)
+      boolean winB5 = false;
+      try {
+        consumer1.processEvent(new ContinuousVectorEvent("sub-1", "kw-5", 0.99f, bucketId, memberId,
+            5L, 5, System.currentTimeMillis(), false));
+      } catch (IllegalStateException expected) {
+        winB5 = true;
+      }
+      assertThat(winB5).isTrue();
+      // Blocker v=7 is durable PENDING only (Window A)
+      consumer1.stagePendingIntent(new ContinuousVectorEvent("sub-1", "kw-7", 0.99f, bucketId,
+          memberId, 7L, 7, System.currentTimeMillis(), false), 0L);
+      wal1.forcePendingDurability();
+      // Covering HB(8) arrives and durably persists OP_COVERING_WM(8) while V_client stays 4
+      consumer1.processEvent(ContinuousVectorEvent.watermarkHeartbeat(bucketId, memberId, 8L,
+          System.currentTimeMillis()));
+      assertThat(wal1.getCommittedWatermark("sub-1", bucketId, memberId)).isEqualTo(4L);
+      wal1.simulateCrashCloseWithoutFlush();
+
+      // Reopen WAL with ZERO further server frames -> recover() deduplicates v=5, runs v=7 once,
+      // retires both blockers, advances V_client cleanly to 8, and emits ACK(8)!
+      IdempotentRvvConsumer.FileBackedDurableDeliveryStore wal2 =
+          IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+      try {
+        RvvClientGate gate2 = new RvvClientGate();
+        gate2.registerSubscription("sub-1");
+        List<Long> executedOnRecovery = new ArrayList<>();
+        List<Long> acksOnRecovery = new CopyOnWriteArrayList<>();
+        IdempotentRvvConsumer consumer2 = new IdempotentRvvConsumer(gate2, wal2,
+            (ev, id) -> executedOnRecovery.add(ev.getRegionVersion()));
+        consumer2.setCheckpointAckListener((b, m, hw) -> acksOnRecovery.add(hw));
+
+        assertThat(consumer2.recover()).isEqualTo(2);
+        assertThat(executedOnRecovery).containsExactly(7L); // v=5 deduped (Win B), v=7 ran (Win A)
+        assertThat(wal2.getPendingIntentsOrdered()).isEmpty();
+        assertThat(wal2.getCommittedWatermark("sub-1", bucketId, memberId)).isEqualTo(8L);
+        assertThat(gate2.getHighWaterVersion("sub-1", bucketId, memberId)).isEqualTo(8L);
+        assertThat(consumer2.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 8L);
+        assertThat(acksOnRecovery).containsExactly(8L);
+      } finally {
+        wal2.close();
+      }
+    } finally {
+      Files.deleteIfExists(walPath);
+    }
+  }
+
   private static void assertDataStrictlyBeforeEqualVersionHeartbeat(
       List<ContinuousVectorEvent> wireEvents) {
     Set<String> seenHeartbeats = new HashSet<>();
