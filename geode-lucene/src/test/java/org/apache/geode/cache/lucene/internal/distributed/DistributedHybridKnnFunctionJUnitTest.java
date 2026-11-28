@@ -4716,6 +4716,237 @@ public class DistributedHybridKnnFunctionJUnitTest {
     }
   }
 
+  /**
+   * Verifies Theorem 2(1) v27 (R1 M1 + R2 M1)
+   * replication-to-{@code recordPut}/{@code recordDestroy}
+   * crash boundary across TWO promotions:
+   * <ol>
+   * <li>Old primary {@code P} commits {@code (k-ov=v1, k-del=v1, k-base=vBase)} to Lucene, then
+   * executes an overwrite ({@code k-ov: v1 -> v2}) and a destroy ({@code k-del -> tombstone}) that
+   * both replicate to backup {@code B1}, and {@code P} crashes strictly BEFORE {@code P} executes
+   * {@code recordPut}/{@code recordDestroy} (with {@code B2} initially lagging before redundancy
+   * recovery!).</li>
+   * <li>{@code B1} promotes via {@code afterPrimary}: acquires {@code B1}'s own
+   * {@code RegionEntry} monitors, adopts BOTH unpinned old-term mutations into {@code B1}'s Tier-0
+   * buffer, and linearizes them into {@code H} at {@code t_hyd} (strictly inside
+   * {@code [inv(w), +inf)}). A concurrent reader blocked on {@code B1}'s {@code hydrationLatch}
+   * wakes strictly after {@code t_hyd} and observes strictly {@code (k-ov=v2, k-base=vBase)} with
+   * {@code k-del} absent (zero stale {@code v1}, zero tombstone ghost).</li>
+   * <li>Once redundancy recovery replicates {@code B1 -> B2}, {@code B1} crashes
+   * ({@code afterSecondary}) and {@code B2} promotes ({@code afterPrimary}) while Lucene still
+   * holds stale {@code v1} for {@code k-ov} and {@code k-del}: {@code B2} serves strictly
+   * {@code (k-ov=v2, k-base=vBase)} with {@code k-del} absent on both Path A and Path B, draining
+   * Tier-0 cleanly to {@code 0}.</li>
+   * </ol>
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void primaryCrashAfterReplicationBeforeRecordPutAndDestroyAdoptsAtHydrationAndSurvivesSecondPromotion()
+      throws Exception {
+    float[] queryVec = new float[] {1.0f, 0.0f};
+    float[] v1 = new float[] {0.35f, (float) Math.sqrt(1.0 - 0.35 * 0.35)};
+    float[] vBase = new float[] {0.70f, (float) Math.sqrt(1.0 - 0.70 * 0.70)};
+    float[] v2 = new float[] {0.98f, (float) Math.sqrt(1.0 - 0.98 * 0.98)};
+    float scoreBase =
+        VectorSimilarityScorer.score(queryVec, vBase, VectorSimilarityFunction.COSINE);
+    float scoreV2 = VectorSimilarityScorer.score(queryVec, v2, VectorSimilarityFunction.COSINE);
+
+    Object[] payloadV1 = new Object[] {v1, "books"};
+    Object[] payloadBase = new Object[] {vBase, "books"};
+    Object[] payloadV2 = new Object[] {v2, "books"};
+
+    LuceneSerializer<Object[]> serializer = (idx, pair) -> {
+      Document doc = new Document();
+      doc.add(new KnnFloatVectorField(VECTOR_FIELD, (float[]) pair[0],
+          VectorSimilarityFunction.COSINE));
+      doc.add(new StringField("category", (String) pair[1], Field.Store.NO));
+      return Collections.singletonList(doc);
+    };
+
+    BucketAdvisor advisor = mock(BucketAdvisor.class);
+    when(advisor.isPrimary()).thenReturn(true);
+
+    // Backup B1 holds the interrupted unacked old-term overwrite (k-ov=v2) and destroy tombstone
+    // (k-del) that replicated before P crashed prior to P's recordPut/recordDestroy.
+    RegionEntry reB1Ov = mock(RegionEntry.class);
+    RegionEntry reB1Base = mock(RegionEntry.class);
+    RegionEntry reB1TombDel = mock(RegionEntry.class);
+    when(reB1TombDel.isTombstone()).thenReturn(true);
+    when(reB1TombDel.getKey()).thenReturn("k-del");
+    RegionMap regionMapB1 = mock(RegionMap.class);
+    when(regionMapB1.regionEntries()).thenReturn(Collections.singleton(reB1TombDel));
+
+    EntrySnapshot esB1Ov = mock(EntrySnapshot.class);
+    when(esB1Ov.getRawValue(true)).thenReturn(payloadV2);
+    EntrySnapshot esB1Base = mock(EntrySnapshot.class);
+    when(esB1Base.getRawValue(true)).thenReturn(payloadBase);
+
+    CountDownLatch b1HydrationEntered = new CountDownLatch(1);
+    CountDownLatch allowB1HydrationFinish = new CountDownLatch(1);
+
+    BucketRegion bucketB1 = mock(BucketRegion.class);
+    when(bucketB1.getId()).thenReturn(0);
+    when(bucketB1.isDestroyed()).thenReturn(false);
+    when(bucketB1.isEmpty()).thenReturn(false);
+    when(bucketB1.getBucketAdvisor()).thenReturn(advisor);
+    when(bucketB1.getRegionEntry("k-ov")).thenReturn(reB1Ov);
+    when(bucketB1.getRegionEntry("k-base")).thenReturn(reB1Base);
+    when(bucketB1.getEntry("k-ov")).thenReturn(esB1Ov);
+    when(bucketB1.getEntry("k-base")).thenReturn(esB1Base);
+    when(bucketB1.getEntry("k-del")).thenReturn(null);
+    when(bucketB1.getRegionMap()).thenReturn(regionMapB1);
+    when(bucketB1.keySet()).thenAnswer(inv -> {
+      b1HydrationEntered.countDown();
+      allowB1HydrationFinish.await(5, TimeUnit.SECONDS);
+      return Set.of("k-ov", "k-base");
+    });
+
+    // Backup B2 initially lags (still at stale v1) until redundancy recovery replicates B1 -> B2.
+    java.util.concurrent.atomic.AtomicBoolean redundancyRecoveredToB2 = new AtomicBoolean(false);
+    RegionEntry reB2Ov = mock(RegionEntry.class);
+    RegionEntry reB2Base = mock(RegionEntry.class);
+    RegionEntry reB2TombDel = mock(RegionEntry.class);
+    when(reB2TombDel.isTombstone()).thenAnswer(inv -> redundancyRecoveredToB2.get());
+    when(reB2TombDel.getKey()).thenReturn("k-del");
+    RegionMap regionMapB2 = mock(RegionMap.class);
+    when(regionMapB2.regionEntries()).thenReturn(Collections.singleton(reB2TombDel));
+
+    EntrySnapshot esB2Ov = mock(EntrySnapshot.class);
+    when(esB2Ov.getRawValue(true))
+        .thenAnswer(inv -> redundancyRecoveredToB2.get() ? payloadV2 : payloadV1);
+    EntrySnapshot esB2Base = mock(EntrySnapshot.class);
+    when(esB2Base.getRawValue(true)).thenReturn(payloadBase);
+    EntrySnapshot esB2DelV1 = mock(EntrySnapshot.class);
+    when(esB2DelV1.getRawValue(true)).thenReturn(payloadV1);
+
+    BucketRegion bucketB2 = mock(BucketRegion.class);
+    when(bucketB2.getId()).thenReturn(0);
+    when(bucketB2.isDestroyed()).thenReturn(false);
+    when(bucketB2.isEmpty()).thenReturn(false);
+    when(bucketB2.getBucketAdvisor()).thenReturn(advisor);
+    when(bucketB2.getRegionEntry("k-ov")).thenReturn(reB2Ov);
+    when(bucketB2.getRegionEntry("k-base")).thenReturn(reB2Base);
+    when(bucketB2.getEntry("k-ov")).thenReturn(esB2Ov);
+    when(bucketB2.getEntry("k-base")).thenReturn(esB2Base);
+    when(bucketB2.getEntry("k-del"))
+        .thenAnswer(inv -> redundancyRecoveredToB2.get() ? null : esB2DelV1);
+    when(bucketB2.getRegionMap()).thenReturn(regionMapB2);
+    when(bucketB2.keySet()).thenAnswer(inv -> redundancyRecoveredToB2.get()
+        ? Set.of("k-ov", "k-base")
+        : Set.of("k-ov", "k-del", "k-base"));
+
+    java.util.concurrent.atomic.AtomicReference<BucketRegion> activeBucketRef =
+        new java.util.concurrent.atomic.AtomicReference<>(bucketB1);
+    PartitionedRegionDataStore dataStore = mock(PartitionedRegionDataStore.class);
+    when(dataStore.getLocalBucketById(0)).thenAnswer(inv -> activeBucketRef.get());
+
+    PartitionedRegion pr = mock(PartitionedRegion.class);
+    when(pr.getFullPath()).thenReturn(REGION_PATH);
+    when(pr.getRegionService()).thenReturn(mockCache);
+    when(pr.getDataStore()).thenReturn(dataStore);
+    when(pr.isDestroyed()).thenReturn(false);
+
+    when(mockContext.getDataSet()).thenReturn(pr);
+    when(mockIndex.getRegionPath()).thenReturn(REGION_PATH);
+    when(mockIndex.getName()).thenReturn(INDEX_NAME);
+    when(mockRepoManager.getIndex()).thenReturn(mockIndex);
+
+    Tier0VectorBucketListener<String, Object[]> listener = new Tier0VectorBucketListener<>(
+        INDEX_NAME, pair -> (float[]) pair[0], pair -> Map.of("category", (String) pair[1]));
+    PartitionListener partitionListener = listener.createPartitionListener();
+    partitionListener.afterRegionCreate(pr);
+
+    Tier0VectorRegistry registry = Tier0VectorRegistry.forCache(mockCache);
+
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try (ByteBuffersDirectory dir = new ByteBuffersDirectory();
+        IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+      IndexRepositoryImpl repo = new IndexRepositoryImpl(
+          bucketB1, writer, serializer, mockStats, bucketB1, null, "lock", mockIndex);
+      // Pre-crash committed Lucene still holds stale v1 for k-ov and k-del, plus k-base.
+      repo.update("k-ov", payloadV1);
+      repo.update("k-del", payloadV1);
+      repo.update("k-base", payloadBase);
+      repo.commitAndRefreshBlocking();
+      when(mockRepoManager.getRepositoriesByBucket(eq(mockContext), eq(false)))
+          .thenReturn(Map.of(0, repo));
+
+      // 1. Old primary P crashed strictly after backup B1 applied overwrite (k-ov=v2) + destroy
+      // (k-del) and strictly before P's recordPut/recordDestroy. B1 promotes via afterPrimary!
+      Future<?> b1PromoFuture = pool.submit(() -> partitionListener.afterPrimary(0));
+      assertThat(b1HydrationEntered.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(registry.isHydrating(REGION_PATH, INDEX_NAME, 0)).isTrue();
+
+      // Concurrent reader blocks on B1's hydrationLatch until t_hyd!
+      HybridKnnQueryContext hybridCtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .addMetadataFilter("category", "books")
+          .build();
+      ResultSender<TopEntriesCollector> b1ReaderSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(b1ReaderSender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      Future<?> b1ReaderFuture =
+          pool.submit(() -> new DistributedHybridKnnFunction().execute(mockContext));
+      Thread.sleep(30L);
+      assertThat(b1ReaderFuture.isDone()).isFalse();
+
+      // Release B1 hydration -> linearizes both interrupted old-term writes at t_hyd!
+      allowB1HydrationFinish.countDown();
+      b1PromoFuture.get(5, TimeUnit.SECONDS);
+      b1ReaderFuture.get(5, TimeUnit.SECONDS);
+
+      ArgumentCaptor<TopEntriesCollector> b1Captor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(b1ReaderSender).lastResult(b1Captor.capture());
+      List<EntryScore<Object>> b1Hits = b1Captor.getValue().getEntries().getHits();
+      assertThat(b1Hits).extracting(EntryScore::getKey).containsExactly("k-ov", "k-base");
+      assertThat(b1Hits.get(0).getScore()).isCloseTo(scoreV2, within(1e-4f));
+      assertThat(b1Hits.get(1).getScore()).isCloseTo(scoreBase, within(1e-4f));
+
+      // 2. Redundancy recovery replicates B1 -> B2, then B1 crashes (afterSecondary) BEFORE Lucene
+      // flushes, and B2 promotes (afterPrimary)!
+      redundancyRecoveredToB2.set(true);
+      partitionListener.afterSecondary(0);
+      activeBucketRef.set(bucketB2);
+      partitionListener.afterPrimary(0);
+
+      // B2 serves strictly (k-ov=v2, k-base=vBase) with k-del absent on BOTH Path A and Path B!
+      ResultSender<TopEntriesCollector> b2PathASender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(b2PathASender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> b2PathACaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(b2PathASender).lastResult(b2PathACaptor.capture());
+      List<EntryScore<Object>> b2PathAHits = b2PathACaptor.getValue().getEntries().getHits();
+      assertThat(b2PathAHits).extracting(EntryScore::getKey).containsExactly("k-ov", "k-base");
+      assertThat(b2PathAHits.get(0).getScore()).isCloseTo(scoreV2, within(1e-4f));
+      assertThat(b2PathAHits.get(1).getScore()).isCloseTo(scoreBase, within(1e-4f));
+
+      ResultSender<TopEntriesCollector> b2PathBSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(b2PathBSender);
+      HybridKnnQueryContext fuzzyCtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .filterQuery("category:boks~1", "category")
+          .build();
+      when(mockContext.getArguments()).thenReturn(fuzzyCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      assertThat(registry.getBuffer(REGION_PATH, INDEX_NAME, 0).getTotalSize()).isEqualTo(0);
+      ArgumentCaptor<TopEntriesCollector> b2PathBCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(b2PathBSender).lastResult(b2PathBCaptor.capture());
+      List<EntryScore<Object>> b2PathBHits = b2PathBCaptor.getValue().getEntries().getHits();
+      assertThat(b2PathBHits).extracting(EntryScore::getKey).containsExactly("k-ov", "k-base");
+      assertThat(b2PathBHits.get(0).getScore()).isCloseTo(scoreV2, within(1e-4f));
+      assertThat(b2PathBHits.get(1).getScore()).isCloseTo(scoreBase, within(1e-4f));
+    } finally {
+      allowB1HydrationFinish.countDown();
+      pool.shutdownNow();
+    }
+  }
+
   @SuppressWarnings("unchecked")
   private List<EntryScore<Object>> executeHybridQuery(float[] query, int k, int rerankFactor) {
     ResultSender<TopEntriesCollector> localSender = mock(ResultSender.class);

@@ -367,9 +367,13 @@ public class Tier0VectorRegistry {
    *
    * <p>
    * Establishes the Theorem 2(1) promotion cut linearization instant {@code t_hyd} strictly before
-   * {@code latch.countDown()}: every pre-promotion replicated entry and every scan-observed
-   * concurrent new-term write {@code w_2} satisfies {@code inv(w_2) < t_scan(k_2) < t_hyd} before
-   * any post-promotion reader can acquire a snapshot or Lucene searcher cut.
+   * {@code latch.countDown()}: acknowledged old-term writes (replicated to all {@code rf} backups
+   * before primary {@code recordPut}/{@code recordDestroy} and client ACK) survive up to {@code rf}
+   * chained promotions unconditionally, while any interrupted unacknowledged old-term write already
+   * replicated to promoted backup {@code B1} before the old primary crashed enters the linearized
+   * history {@code H} at {@code t_hyd} (strictly inside {@code [inv(w), +inf)}) before any
+   * post-promotion reader can acquire a snapshot or Lucene searcher cut, and survives a subsequent
+   * promotion of {@code B2} once replication/redundancy recovery delivers it to {@code B2}.
    */
   public void completeHydration(String regionPath, String indexName, int bucketId,
       CountDownLatch latch) {

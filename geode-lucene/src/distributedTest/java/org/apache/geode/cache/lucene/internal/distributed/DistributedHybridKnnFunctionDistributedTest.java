@@ -3666,6 +3666,199 @@ public class DistributedHybridKnnFunctionDistributedTest extends JUnit4CacheTest
     }
   }
 
+  /**
+   * Real 4-VM Geode cluster ({@code rf = 2}: 3 data stores + 1 accessor) verification of Theorem
+   * 2(1) v27 (R1 M1 + R2 M1) at the replication-to-{@code recordPut}/{@code recordDestroy} crash
+   * boundary across TWO consecutive promotions:
+   * <ol>
+   * <li>Primary {@code dataStore1} commits {@code (kOv=v1, kDel=v1, kBase=vBase)} to Lucene.</li>
+   * <li>Directly on {@code dataStore1} (so both writers die with {@code dataStore1} with ZERO
+   * client retry!), launches an overwrite ({@code kOv: v1 -> v2}) and a destroy ({@code kDel ->
+   * tombstone}), both synchronously replicating to backups {@code dataStore2} and
+   * {@code dataStore3} and pausing strictly BEFORE {@code dataStore1}'s
+   * {@code recordPut}/{@code recordDestroy}.</li>
+   * <li>Kills {@code dataStore1} ({@code crashDistributedSystem}) while BOTH mutations sit
+   * unpinned on {@code dataStore1}: promoted primary {@code promoted1} adopts BOTH unpinned
+   * old-term mutations cleanly at {@code t_hyd} and serves strictly {@code (kOv=v2, kBase=vBase)}
+   * with {@code kDel} absent (zero stale {@code v1}, zero tombstone ghost).</li>
+   * <li>IMMEDIATELY kills {@code promoted1} BEFORE Lucene AEQ flush (SECOND consecutive
+   * promotion): surviving backup {@code backup2} promotes and serves strictly
+   * {@code (kOv=v2, kBase=vBase)} with {@code kDel} absent across BOTH Path A and Path B, draining
+   * Tier-0 cleanly to {@code 0}.</li>
+   * </ol>
+   */
+  @Test
+  public void primaryCrashAfterBackupReplicationBeforeRecordPutAndDestroySurvivesTwoPromotions()
+      throws Exception {
+    dataStore1.invoke(() -> initServer(2));
+    dataStore2.invoke(() -> initServer(2));
+    dataStore3.invoke(() -> initServer(2));
+    accessor.invoke(() -> initAccessor(2));
+
+    float[] query = new float[DIM];
+    query[0] = 1.0f;
+    float[] orthogonalSeed = new float[DIM];
+    orthogonalSeed[DIM - 1] = 1.0f;
+    accessor.invoke(() -> {
+      Region<String, VectorRecord> region = getCache().getRegion(REGION_NAME);
+      for (int i = 0; i < NUM_BUCKETS * 2; i++) {
+        region.put("v27-seed-" + i, new VectorRecord(orthogonalSeed, "other", "all", "all"));
+      }
+    });
+    waitForLuceneFlush(accessor);
+
+    final int targetBucketId = dataStore1.invoke(() -> {
+      PartitionedRegion pr = (PartitionedRegion) getCache().getRegion(REGION_NAME);
+      return pr.getDataStore().getAllLocalPrimaryBucketIds().iterator().next();
+    });
+
+    List<String> bucketKeys = accessor.invoke(() -> {
+      PartitionedRegion pr = (PartitionedRegion) getCache().getRegion(REGION_NAME);
+      List<String> keys = new ArrayList<>();
+      for (int i = 0; keys.size() < 3 && i < 20_000; i++) {
+        String candidate = "v27-rep-crash-" + i;
+        if (pr.getKeyInfo(candidate).getBucketId() == targetBucketId) {
+          keys.add(candidate);
+        }
+      }
+      return keys;
+    });
+    assertThat(bucketKeys).hasSize(3);
+    String kOv = bucketKeys.get(0);
+    String kDel = bucketKeys.get(1);
+    String kBase = bucketKeys.get(2);
+
+    float[] vecV1 = unitVectorWithCos0(0.35f);
+    float[] vecBase = unitVectorWithCos0(0.70f);
+    float[] vecV2 = unitVectorWithCos0(0.98f);
+    float scoreBase = VectorSimilarityScorer.score(query, vecBase, VectorSimilarityFunction.COSINE);
+    float scoreV2 = VectorSimilarityScorer.score(query, vecV2, VectorSimilarityFunction.COSINE);
+
+    accessor.invoke(() -> {
+      Region<String, VectorRecord> region = getCache().getRegion(REGION_NAME);
+      region.put(kOv, new VectorRecord(vecV1, "v27", "all", "all"));
+      region.put(kDel, new VectorRecord(vecV1, "v27", "all", "all"));
+      region.put(kBase, new VectorRecord(vecBase, "v27", "all", "all"));
+    });
+    waitForLuceneFlush(accessor);
+
+    // Arm BOTH pre-pin hooks on primary dataStore1 so the overwrite (kOv -> v2) and destroy
+    // (kDel -> tombstone) replicate synchronously to both backups (dataStore2 & dataStore3) and
+    // pause strictly BEFORE dataStore1's recordPut / recordDestroy!
+    armOneShotBeforeRecordPutHook(dataStore1, targetBucketId, kOv);
+    armOneShotBeforeRecordDestroyHook(dataStore1, targetBucketId, kDel);
+
+    // Run both mutations directly inside dataStore1 so both operations die with dataStore1 (ZERO
+    // client retry onto promoted1 — proving promoted1 & backup2 adopt strictly from replicated
+    // BucketRegion state at t_hyd!).
+    dataStore1.invokeAsync(() -> {
+      Region<String, VectorRecord> region = getCache().getRegion(REGION_NAME);
+      region.put(kOv, new VectorRecord(vecV2, "v27", "all", "all"));
+    });
+    dataStore1.invokeAsync(() -> {
+      Region<String, VectorRecord> region = getCache().getRegion(REGION_NAME);
+      region.destroy(kDel);
+    });
+
+    awaitBeforeRecordPutHookEntered(dataStore1);
+    awaitBeforeRecordDestroyHookEntered(dataStore1);
+
+    // Verify NEITHER kOv=v2 NOR kDel tombstone has reached dataStore1's Tier-0 buffer yet!
+    boolean primaryStillUnpinned = dataStore1.invoke(() -> {
+      Tier0VectorDeltaBuffer<Object> b = Tier0VectorRegistry.forCache(getCache())
+          .getBuffer("/" + REGION_NAME, INDEX_NAME, targetBucketId);
+      return b == null || (b.getEntry(kOv) == null && b.getEntry(kDel) == null);
+    });
+    assertThat(primaryStillUnpinned).isTrue();
+
+    // 1. Crash primary dataStore1 strictly at the replication-to-recordPut/recordDestroy boundary!
+    DistributedTestUtils.crashDistributedSystem(dataStore1);
+
+    GeodeAwaitility.await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+      int totalPrimary = (int) dataStore2.invoke(this::countLocalPrimaryBuckets)
+          + (int) dataStore3.invoke(this::countLocalPrimaryBuckets);
+      assertThat(totalPrimary).isEqualTo(NUM_BUCKETS);
+    });
+
+    boolean ds2IsPrimary = dataStore2.invoke(() -> {
+      PartitionedRegion pr = (PartitionedRegion) getCache().getRegion(REGION_NAME);
+      return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(targetBucketId);
+    });
+    VM promoted1 = ds2IsPrimary ? dataStore2 : dataStore3;
+    VM backup2 = ds2IsPrimary ? dataStore3 : dataStore2;
+
+    // Immediately verify promoted1 adopted BOTH unpinned old-term writes at t_hyd!
+    Map<String, Float> firstPromoPathA = accessor.invoke(() -> {
+      Region<String, VectorRecord> region = getCache().getRegion(REGION_NAME);
+      HybridKnnQueryContext ctx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, query, 10)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .addMetadataFilter("sel1", "v27")
+          .build();
+      Map<String, Float> out = new LinkedHashMap<>();
+      for (EntryScore<String> hit : DistributedHybridKnnFunction.executeOnRegion(region, ctx)
+          .getHits()) {
+        out.put(hit.getKey(), hit.getScore());
+      }
+      return out;
+    });
+    assertThat(firstPromoPathA).containsOnlyKeys(kOv, kBase);
+    assertThat(firstPromoPathA.get(kOv)).isCloseTo(scoreV2, within(1e-4f));
+    assertThat(firstPromoPathA.get(kBase)).isCloseTo(scoreBase, within(1e-4f));
+
+    // 2. IMMEDIATELY crash promoted1 BEFORE waiting for Lucene flush (SECOND consecutive
+    // promotion onto backup2!).
+    DistributedTestUtils.crashDistributedSystem(promoted1);
+    GeodeAwaitility.await().atMost(30, TimeUnit.SECONDS)
+        .untilAsserted(() -> assertThat((int) backup2.invoke(this::countLocalPrimaryBuckets))
+            .isEqualTo(NUM_BUCKETS));
+
+    // Verify BOTH Path A and Path B on backup2 observe strictly (kOv=v2, kBase=vBase) with kDel
+    // absent (zero stale v1, zero tombstone ghost), and Path B drains Tier-0 cleanly to 0!
+    Map<String, Float> secondPromoPathA = accessor.invoke(() -> {
+      Region<String, VectorRecord> region = getCache().getRegion(REGION_NAME);
+      HybridKnnQueryContext ctx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, query, 10)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .addMetadataFilter("sel1", "v27")
+          .build();
+      Map<String, Float> out = new LinkedHashMap<>();
+      for (EntryScore<String> hit : DistributedHybridKnnFunction.executeOnRegion(region, ctx)
+          .getHits()) {
+        out.put(hit.getKey(), hit.getScore());
+      }
+      return out;
+    });
+    assertThat(secondPromoPathA).containsOnlyKeys(kOv, kBase);
+    assertThat(secondPromoPathA.get(kOv)).isCloseTo(scoreV2, within(1e-4f));
+    assertThat(secondPromoPathA.get(kBase)).isCloseTo(scoreBase, within(1e-4f));
+
+    Map<String, Float> secondPromoPathB = accessor.invoke(() -> {
+      Region<String, VectorRecord> region = getCache().getRegion(REGION_NAME);
+      HybridKnnQueryContext ctx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, query, 10)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .filterQuery("sel1:v2~1", "sel1")
+          .build();
+      Map<String, Float> out = new LinkedHashMap<>();
+      for (EntryScore<String> hit : DistributedHybridKnnFunction.executeOnRegion(region, ctx)
+          .getHits()) {
+        out.put(hit.getKey(), hit.getScore());
+      }
+      return out;
+    });
+    assertThat(secondPromoPathB).containsOnlyKeys(kOv, kBase);
+    assertThat(secondPromoPathB.get(kOv)).isCloseTo(scoreV2, within(1e-4f));
+    assertThat(secondPromoPathB.get(kBase)).isCloseTo(scoreBase, within(1e-4f));
+
+    int remainingOnBackup2 = backup2.invoke(() -> {
+      Tier0VectorDeltaBuffer<Object> b = Tier0VectorRegistry.forCache(getCache())
+          .getBuffer("/" + REGION_NAME, INDEX_NAME, targetBucketId);
+      return b == null ? 0 : b.getTotalSize();
+    });
+    assertThat(remainingOnBackup2).isEqualTo(0);
+  }
+
   private void armOneShotBeforeRecordDestroyHook(VM vm, int targetBucketId, String targetKey) {
     vm.invoke(() -> {
       RECORD_DESTROY_HOOK_ENTERED = new CountDownLatch(1);
