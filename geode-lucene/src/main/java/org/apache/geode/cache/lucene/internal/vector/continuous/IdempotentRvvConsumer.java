@@ -172,6 +172,18 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     void onBoundary(CrashPhase phase, ContinuousVectorEvent event, EventDeliveryId deliveryId);
   }
 
+  /**
+   * Optional callback invoked whenever the consumer's safe committed high-water mark
+   * {@code V_client[bucketId, memberId] = min_{sub} committed[sub, bucketId, memberId]} strictly
+   * advances (whether on heartbeat receipt, {@code PENDING} retirement unblocking a deferred
+   * covering watermark, or crash recovery), enabling immediate checkpoint ACK emission without
+   * waiting for any further server frame.
+   */
+  @FunctionalInterface
+  public interface CheckpointAckListener {
+    void onWatermarkCommitted(int bucketId, String memberId, long safeClientHighWater);
+  }
+
   /** Durable client-side store holding pending WAL intents, applied ledger IDs, and watermarks. */
   public interface DurableDeliveryStore {
     void stagePendingIntent(ContinuousVectorEvent event, EventDeliveryId id);
@@ -215,6 +227,23 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     /** Returns every committed {@code (subscriptionId, bucketId, memberId) -> version} entry. */
     default Map<EventDeliveryId, Long> getCommittedWatermarkSnapshot() {
       return Collections.emptyMap();
+    }
+
+    /**
+     * Durably records the highest received covering watermark
+     * {@code highestReceivedCoveringWatermark}
+     * for {@code (bucketId, memberId)} so a covering heartbeat temporarily blocked behind an
+     * in-flight {@code PENDING} match is retained across normal retirement and WAL crash recovery
+     * without requiring any additional server frame.
+     */
+    default void persistCoveringWatermark(int bucketId, String memberId, long regionVersion) {}
+
+    /**
+     * Returns the highest received covering watermark for {@code (bucketId, memberId)}, or
+     * {@code 0} if none has been recorded.
+     */
+    default long getCoveringWatermark(int bucketId, String memberId) {
+      return 0L;
     }
 
     /**
@@ -283,6 +312,7 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
         new ConcurrentHashMap<>();
     private final ConcurrentHashMap<StreamCoords, Long> committedWatermarks =
         new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> coveringWatermarks = new ConcurrentHashMap<>();
 
     @Override
     public void stagePendingIntent(ContinuousVectorEvent event, EventDeliveryId id) {
@@ -438,6 +468,22 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
       }
       return Collections.unmodifiableMap(snapshot);
     }
+
+    @Override
+    public void persistCoveringWatermark(int bucketId, String memberId, long regionVersion) {
+      if (memberId == null || memberId.isEmpty() || regionVersion <= 0L) {
+        return;
+      }
+      coveringWatermarks.merge(bucketId + "|" + memberId, regionVersion, Math::max);
+    }
+
+    @Override
+    public long getCoveringWatermark(int bucketId, String memberId) {
+      if (memberId == null || memberId.isEmpty()) {
+        return 0L;
+      }
+      return coveringWatermarks.getOrDefault(bucketId + "|" + memberId, 0L);
+    }
   }
 
   /**
@@ -464,6 +510,7 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     private static final byte OP_RETIRED = 3;
     private static final byte OP_RECEIVED_WM = 4;
     private static final byte OP_COMMITTED_WM = 5;
+    private static final byte OP_COVERING_WM = 6;
 
     private static final byte KEY_NULL = 0;
     private static final byte KEY_STRING = 1;
@@ -478,6 +525,7 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     private final AtomicLong appliedForceCount = new AtomicLong();
     private final AtomicLong walBytesWritten = new AtomicLong();
     private final AtomicLong recordsReplayedOnOpen = new AtomicLong();
+    private final AtomicLong truncatedTailBytesOnOpen = new AtomicLong();
     private volatile boolean closed;
 
     private FileBackedDurableDeliveryStore(Path walPath, FileChannel channel,
@@ -547,7 +595,9 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
         replayed++;
       }
       if (pos < fileSize) {
+        truncatedTailBytesOnOpen.set(fileSize - pos);
         channel.truncate(pos);
+        channel.force(true);
       }
       channel.position(pos);
       walBytesWritten.set(pos);
@@ -595,6 +645,8 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
         super.persistReceivedWatermark(subId, bucketId, memberId, regionVersion);
       } else if (op == OP_COMMITTED_WM) {
         super.persistCommittedWatermark(subId, bucketId, memberId, regionVersion);
+      } else if (op == OP_COVERING_WM) {
+        super.persistCoveringWatermark(bucketId, memberId, regionVersion);
       } else {
         throw new IllegalArgumentException("Unknown WAL op: " + op);
       }
@@ -769,6 +821,16 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     }
 
     @Override
+    public void persistCoveringWatermark(int bucketId, String memberId, long regionVersion) {
+      long prev = super.getCoveringWatermark(bucketId, memberId);
+      super.persistCoveringWatermark(bucketId, memberId, regionVersion);
+      if (regionVersion > prev) {
+        bufferSimpleRecord(OP_COVERING_WM, ContinuousVectorEvent.HEARTBEAT_SUBSCRIPTION_ID,
+            bucketId, memberId, regionVersion);
+      }
+    }
+
+    @Override
     public boolean isBatchedDurabilityEnabled() {
       return true;
     }
@@ -790,6 +852,55 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     }
 
     /**
+     * Writes currently buffered unforced WAL records to the OS {@link FileChannel} WITHOUT calling
+     * {@code channel.force(true)}, modeling an OS page-cache writeback that lands complete unforced
+     * records on disk prior to a process crash.
+     */
+    public void flushBufferToChannelWithoutForce() throws IOException {
+      synchronized (walLock) {
+        if (closed) {
+          throw new IllegalStateException("WAL is closed: " + walPath);
+        }
+        byte[] bytes = walBuffer.toByteArray();
+        if (bytes.length > 0) {
+          ByteBuffer buf = ByteBuffer.wrap(bytes);
+          while (buf.hasRemaining()) {
+            channel.write(buf);
+          }
+          walBytesWritten.addAndGet(bytes.length);
+          walBuffer.reset();
+        }
+      }
+    }
+
+    /**
+     * Simulates an abrupt client crash mid-append: writes at most {@code maxBytesToWrite} bytes of
+     * the buffered unforced WAL records to {@link FileChannel} without {@code force(true)} (leaving
+     * a torn/partial trailing record at EOF) and closes the channel.
+     */
+    public void simulateCrashWithPartialUnforcedAppend(int maxBytesToWrite) throws IOException {
+      synchronized (walLock) {
+        if (!closed) {
+          try {
+            byte[] bytes = walBuffer.toByteArray();
+            int len = Math.max(0, Math.min(maxBytesToWrite, bytes.length));
+            if (len > 0) {
+              ByteBuffer buf = ByteBuffer.wrap(bytes, 0, len);
+              while (buf.hasRemaining()) {
+                channel.write(buf);
+              }
+              walBytesWritten.addAndGet(len);
+            }
+          } finally {
+            closed = true;
+            walBuffer.reset();
+            channel.close();
+          }
+        }
+      }
+    }
+
+    /**
      * Simulates an abrupt client crash ({@code SIGKILL} / power loss): drops all buffered
      * unforced WAL bytes and closes the underlying {@link FileChannel} without flushing or calling
      * {@code force(true)}.
@@ -802,6 +913,16 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
           channel.close();
         }
       }
+    }
+
+    public int getBufferedUnforcedBytes() {
+      synchronized (walLock) {
+        return walBuffer.size();
+      }
+    }
+
+    public long getTruncatedTailBytesOnOpen() {
+      return truncatedTailBytesOnOpen.get();
     }
 
     @Override
@@ -890,6 +1011,9 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
   private volatile BiConsumer<ContinuousVectorEvent, EventDeliveryId> beforeExecutionFenceHookForTest;
   private volatile BiConsumer<ContinuousVectorEvent, EventDeliveryId> afterPhase2EpochCheckHookForTest;
   private volatile BiConsumer<ContinuousVectorEvent, Long> afterHeartbeatEpochCheckHookForTest;
+  private volatile CheckpointAckListener checkpointAckListener;
+  private final ConcurrentHashMap<String, AtomicLong> lastEmittedAckByStream =
+      new ConcurrentHashMap<>();
 
   public IdempotentRvvConsumer(RvvClientGate gate, DurableDeliveryStore store,
       EffectHandler effectHandler) {
@@ -936,6 +1060,38 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
   public void setAfterHeartbeatEpochCheckHookForTest(
       BiConsumer<ContinuousVectorEvent, Long> hook) {
     this.afterHeartbeatEpochCheckHookForTest = hook;
+  }
+
+  /**
+   * Registers an optional callback notified strictly monotonically whenever the consumer's safe
+   * committed watermark {@code V_client[bucketId, memberId]} advances (on heartbeat receipt,
+   * {@code PENDING} retirement unblocking a deferred covering watermark, or crash recovery).
+   */
+  public void setCheckpointAckListener(CheckpointAckListener listener) {
+    this.checkpointAckListener = listener;
+  }
+
+  private void emitSafeClientWatermarkAckIfAdvanced(int bucketId, String memberId) {
+    CheckpointAckListener listener = this.checkpointAckListener;
+    if (listener == null || memberId == null || memberId.isEmpty()) {
+      return;
+    }
+    Long safeHw = getCommittedHighWaterByMember(bucketId).get(memberId);
+    if (safeHw == null || safeHw <= 0L) {
+      return;
+    }
+    AtomicLong last = lastEmittedAckByStream.computeIfAbsent(bucketId + "|" + memberId,
+        ignored -> new AtomicLong(0L));
+    while (true) {
+      long prev = last.get();
+      if (safeHw <= prev) {
+        return;
+      }
+      if (last.compareAndSet(prev, safeHw)) {
+        listener.onWatermarkCommitted(bucketId, memberId, safeHw);
+        return;
+      }
+    }
   }
 
   public IdempotentRvvConsumer(RvvClientGate gate, DurableDeliveryStore store,
@@ -1460,6 +1616,7 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     // committed watermark advance / server ACK.
     store.forceAppliedAndWatermarkDurability();
     try {
+      Set<String> ackCandidates = new HashSet<>();
       for (ExecutedMatch exec : executedRun) {
         if (crashHook != null) {
           crashHook.onBoundary(CrashPhase.AFTER_EFFECT_BEFORE_WATERMARK_COMMIT, exec.event,
@@ -1476,18 +1633,23 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
             store.markPendingCompleted(exec.id);
             long lowestPending = store.getLowestPendingVersion(subId, bucketId, memberId);
             if (lowestPending > ver) {
-              long prevCommitted = store.getCommittedWatermark(subId, bucketId, memberId);
               long committed =
                   advanceContiguousCommittedWatermarkLocked(subId, bucketId, memberId, ver);
               gate.tryAccept(exec.event);
-              if (committed > prevCommitted && committed > ver) {
+              if (committed > ver) {
                 gate.restoreHighWaterVersion(subId, bucketId, memberId, committed);
               }
+              ackCandidates.add(bucketId + "|" + memberId);
             }
           }
         } finally {
           execFence.unlock();
         }
+      }
+      for (String stream : ackCandidates) {
+        int sep = stream.indexOf('|');
+        emitSafeClientWatermarkAckIfAdvanced(Integer.parseInt(stream.substring(0, sep)),
+            stream.substring(sep + 1));
       }
     } finally {
       executedRun.clear();
@@ -1520,12 +1682,13 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     Object streamLock = getStreamStageLock(bucketId, memberId);
 
     if (event.isHeartbeat()) {
+      boolean committedAdvanced = false;
+      boolean result;
       ReentrantReadWriteLock.ReadLock epochReadLock =
           getSessionEpochLifecycleLock(bucketId).readLock();
       epochReadLock.lock();
       try {
-        boolean committedAdvanced = false;
-        boolean result;
+        boolean coveringAdvanced = false;
         synchronized (streamLock) {
           if (isStaleSessionEpoch(bucketId, sessionEpoch)) {
             staleSessionEventsRejectedCount.incrementAndGet();
@@ -1535,6 +1698,10 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
               this.afterHeartbeatEpochCheckHookForTest;
           if (postCheckHbHook != null) {
             postCheckHbHook.accept(event, sessionEpoch);
+          }
+          if (ver > store.getCoveringWatermark(bucketId, memberId)) {
+            store.persistCoveringWatermark(bucketId, memberId, ver);
+            coveringAdvanced = true;
           }
           Collection<String> subs = gate.getActiveSubscriptionIds();
           if (subs.isEmpty()) {
@@ -1572,13 +1739,16 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
             result = gate.tryAccept(event);
           }
         }
-        if (committedAdvanced) {
+        if (committedAdvanced || coveringAdvanced) {
           store.forceAppliedAndWatermarkDurability();
         }
-        return result;
       } finally {
         epochReadLock.unlock();
       }
+      if (committedAdvanced) {
+        emitSafeClientWatermarkAckIfAdvanced(bucketId, memberId);
+      }
+      return result;
     }
 
     EventDeliveryId id = EventDeliveryId.fromEvent(event);
@@ -1658,6 +1828,8 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     if (preFenceHook != null) {
       preFenceHook.accept(event, id);
     }
+    boolean appliedNow;
+    boolean committedMayHaveAdvanced = false;
     ReentrantLock execFence = getStreamExecutionFence(subId, bucketId, memberId);
     execFence.lock();
     try {
@@ -1687,6 +1859,7 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
                 long updated =
                     advanceContiguousCommittedWatermarkLocked(subId, bucketId, memberId, ver);
                 gate.restoreHighWaterVersion(subId, bucketId, memberId, updated);
+                committedMayHaveAdvanced = true;
               }
             }
             return false;
@@ -1694,7 +1867,6 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
           inFlightExecutions.add(id);
         }
 
-        boolean appliedNow;
         try {
           BiConsumer<ContinuousVectorEvent, EventDeliveryId> postCheckHook =
               this.afterPhase2EpochCheckHookForTest;
@@ -1723,22 +1895,25 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
           store.markPendingCompleted(id);
           long lowestPending = store.getLowestPendingVersion(subId, bucketId, memberId);
           if (lowestPending > ver) {
-            long prevCommitted = store.getCommittedWatermark(subId, bucketId, memberId);
             long committed =
                 advanceContiguousCommittedWatermarkLocked(subId, bucketId, memberId, ver);
             gate.tryAccept(event);
-            if (committed > prevCommitted && committed > ver) {
+            if (committed > ver) {
               gate.restoreHighWaterVersion(subId, bucketId, memberId, committed);
             }
+            committedMayHaveAdvanced = true;
           }
-          return appliedNow;
         }
       } finally {
         epochReadLock.unlock();
       }
     } finally {
       execFence.unlock();
+      if (committedMayHaveAdvanced) {
+        emitSafeClientWatermarkAckIfAdvanced(bucketId, memberId);
+      }
     }
+    return appliedNow;
   }
 
   /**
@@ -1931,15 +2106,23 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     for (EventDeliveryId key : store.getCommittedWatermarkSnapshot().keySet()) {
       fenceKeys.add(streamFenceKey(key.getSubscriptionId(), key.getBucketId(), key.getMemberId()));
     }
+    Set<String> recoveredStreams = new HashSet<>();
+    int recovered;
     List<ReentrantLock> acquired = acquireSortedExecutionFences(fenceKeys);
     try {
-      return recoverUnderFencesLocked(null);
+      recovered = recoverUnderFencesLocked(null, recoveredStreams);
     } finally {
       releaseExecutionFences(acquired);
     }
+    for (String stream : recoveredStreams) {
+      int sep = stream.indexOf('|');
+      emitSafeClientWatermarkAckIfAdvanced(Integer.parseInt(stream.substring(0, sep)),
+          stream.substring(sep + 1));
+    }
+    return recovered;
   }
 
-  private int recoverUnderFencesLocked(Integer bucketFilter) {
+  private int recoverUnderFencesLocked(Integer bucketFilter, Set<String> recoveredStreamsOut) {
     List<ContinuousVectorEvent> pending = store.getPendingIntentsOrdered();
     int recovered = 0;
     for (ContinuousVectorEvent event : pending) {
@@ -1961,6 +2144,9 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
               event.getBucketId(), event.getMemberId(), event.getRegionVersion());
           gate.restoreHighWaterVersion(event.getSubscriptionId(), event.getBucketId(),
               event.getMemberId(), committed);
+          if (recoveredStreamsOut != null) {
+            recoveredStreamsOut.add(event.getBucketId() + "|" + event.getMemberId());
+          }
           recovered++;
         }
       } finally {
@@ -1981,21 +2167,36 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
         continue;
       }
       synchronized (getStreamStageLock(key.getBucketId(), key.getMemberId())) {
+        long committed = advanceContiguousCommittedWatermarkLocked(key.getSubscriptionId(),
+            key.getBucketId(), key.getMemberId(), entry.getValue());
         gate.restoreHighWaterVersion(key.getSubscriptionId(), key.getBucketId(),
-            key.getMemberId(), entry.getValue());
+            key.getMemberId(), committed);
+        if (recoveredStreamsOut != null && committed > 0L) {
+          recoveredStreamsOut.add(key.getBucketId() + "|" + key.getMemberId());
+        }
       }
     }
     return recovered;
   }
 
+  /**
+   * Advances {@code committedWatermark[subId, bucketId, memberId]} enforcing the exact Theorem 3
+   * client watermark invariant:
+   * {@code V_client = min(max(completedVersion, highestReceivedCoveringWatermark),
+   * lowestPendingVersion - 1)} (or {@code max(completedVersion, highestReceivedCoveringWatermark)}
+   * when {@code pendingSet} is empty), extended monotonically through any already-applied
+   * contiguous effects strictly below {@code lowestPendingVersion}. Consequently, retiring any
+   * {@code PENDING} intent immediately advances {@code V_client} through any previously deferred
+   * covering heartbeat without waiting for any further server frame.
+   */
   private long advanceContiguousCommittedWatermarkLocked(String subId, int bucketId,
       String memberId, long completedVersion) {
     long prevCommitted = store.getCommittedWatermark(subId, bucketId, memberId);
     long lowestPending = store.getLowestPendingVersion(subId, bucketId, memberId);
-    if (lowestPending <= completedVersion) {
-      return prevCommitted;
-    }
-    long safe = Math.max(prevCommitted, completedVersion);
+    long covering = store.getCoveringWatermark(bucketId, memberId);
+    long target = Math.max(Math.max(prevCommitted, completedVersion), covering);
+    long safe = (lowestPending == Long.MAX_VALUE) ? target : Math.min(target, lowestPending - 1L);
+    safe = Math.max(prevCommitted, safe);
     while (safe + 1L < lowestPending
         && store.isEffectApplied(new EventDeliveryId(subId, bucketId, memberId, safe + 1L))) {
       safe++;
@@ -2046,13 +2247,21 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
             key.getMemberId()));
       }
     }
+    Set<String> recoveredStreams = new HashSet<>();
+    Map<String, Long> result;
     List<ReentrantLock> acquired = acquireSortedExecutionFences(fenceKeys);
     try {
-      recoverUnderFencesLocked(bucketId);
-      return getCommittedHighWaterByMember(bucketId);
+      recoverUnderFencesLocked(bucketId, recoveredStreams);
+      result = getCommittedHighWaterByMember(bucketId);
     } finally {
       releaseExecutionFences(acquired);
     }
+    for (String stream : recoveredStreams) {
+      int sep = stream.indexOf('|');
+      emitSafeClientWatermarkAckIfAdvanced(Integer.parseInt(stream.substring(0, sep)),
+          stream.substring(sep + 1));
+    }
+    return result;
   }
 
   /**

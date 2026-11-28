@@ -632,6 +632,10 @@ public class RvvMonotonicVectorDispatcher {
       }
     }
 
+    synchronized void setCheckpointExact(String memberId, long checkpointVersion) {
+      checkpointByMember.put(memberId, Math.max(0L, checkpointVersion));
+    }
+
     synchronized void advanceFloorForEmptyHealthySet() {
       Set<String> members = new HashSet<>(tailByMember.keySet());
       members.addAll(lastDispatchedVersionByMember.keySet());
@@ -1601,12 +1605,11 @@ public class RvvMonotonicVectorDispatcher {
                   replicator.replicateFloorAndCheckpointPin(bucketId, memberId, subscriberId, floor,
                       pinnedCkpt);
                 } catch (ReplayFloorExceededException backupCompacted) {
-                  state.compactToFloor(backupCompacted.getMemberId(),
-                      backupCompacted.getBackupFloor());
+                  long effectiveFloor = importBackupFloorLocked(bucketId, state,
+                      backupCompacted.getMemberId(), subscriberId, backupCompacted.getBackupFloor(),
+                      nowMs);
                   floorViolations.add(new ReplayFloorViolationRecord(bucketId,
-                      backupCompacted.getMemberId(), clientHw, backupCompacted.getBackupFloor()));
-                  markSubscriberResyncRequired(subscriberId, bucketId,
-                      backupCompacted.getMemberId());
+                      backupCompacted.getMemberId(), clientHw, effectiveFloor));
                   break;
                 }
               }
@@ -1688,10 +1691,11 @@ public class RvvMonotonicVectorDispatcher {
               replicator.replicateFloorAndCheckpointPin(bucketId, memberId, subscriberId, floor,
                   pinnedCkpt);
             } catch (ReplayFloorExceededException backupCompacted) {
-              state.compactToFloor(backupCompacted.getMemberId(), backupCompacted.getBackupFloor());
-              violation = new ReplayFloorViolationRecord(bucketId, memberId, sanitizedHw,
-                  backupCompacted.getBackupFloor());
-              markSubscriberResyncRequired(subscriberId, bucketId, memberId);
+              long effectiveFloor = importBackupFloorLocked(bucketId, state,
+                  backupCompacted.getMemberId(), subscriberId, backupCompacted.getBackupFloor(),
+                  System.currentTimeMillis());
+              violation =
+                  new ReplayFloorViolationRecord(bucketId, memberId, sanitizedHw, effectiveFloor);
             }
           }
           if (violation == null) {
@@ -1780,11 +1784,11 @@ public class RvvMonotonicVectorDispatcher {
                 replicator.replicateFloorAndCheckpointPin(bucketId, memberId, subscriberId, floor,
                     pinnedCkpt);
               } catch (ReplayFloorExceededException backupCompacted) {
-                state.compactToFloor(backupCompacted.getMemberId(),
-                    backupCompacted.getBackupFloor());
+                long effectiveFloor = importBackupFloorLocked(bucketId, state,
+                    backupCompacted.getMemberId(), subscriberId, backupCompacted.getBackupFloor(),
+                    System.currentTimeMillis());
                 violations.add(new ReplayFloorViolationRecord(bucketId,
-                    backupCompacted.getMemberId(), clientHw, backupCompacted.getBackupFloor()));
-                markSubscriberResyncRequired(subscriberId, bucketId, backupCompacted.getMemberId());
+                    backupCompacted.getMemberId(), clientHw, effectiveFloor));
                 break;
               }
             }
@@ -2290,6 +2294,80 @@ public class RvvMonotonicVectorDispatcher {
         resyncRequiredSubscribersByStream.remove(key, subs);
       }
     }
+  }
+
+  /**
+   * Atomically executes the full backup-compaction floor-import transition under
+   * {@code (subscriberRegistryLock, state)} when a promotable backup rejects lower-pin replication
+   * with {@link ReplayFloorExceededException} ({@code importedFloor > V_client}):
+   * <ol>
+   * <li>Advances {@code V_floor = max(V_floor, importedFloor)} and compacts local tail entries
+   * {@code <= V_floor}.</li>
+   * <li>Transitions EVERY subscriber below {@code V_floor} (both the rejected reconnecting
+   * subscriber AND every active healthy subscriber in {@code S_healthy} with {@code ack < V_floor})
+   * to {@code RESYNC_REQUIRED} and removes them from {@code S_healthy}.</li>
+   * <li>Atomically recomputes {@code V_ckpt = min(V_enq, max(V_floor, minRemainingHealthyAck))} (or
+   * {@code V_enq} when {@code S_healthy} becomes empty), unconditionally preserving
+   * {@code V_floor <= V_ckpt <= V_enq}.</li>
+   * <li>Reconciles the uncovered heartbeat age timer: clears it if {@code V_enq <= V_ckpt}, or
+   * preserves the strictly monotone {@code min} anchor for the oldest uncovered version
+   * {@code > V_ckpt} if {@code V_enq > V_ckpt}.</li>
+   * </ol>
+   *
+   * @return resulting {@code V_floor[bucketId, memberId]}.
+   */
+  private long importBackupFloorLocked(int bucketId, BucketState state, String memberId,
+      String rejectedSubscriberId, long importedFloor, long nowMs) {
+    state.compactToFloor(memberId, importedFloor);
+    long newFloor = state.getReplayFloor(memberId);
+    RvvStreamKey streamKey = new RvvStreamKey(bucketId, memberId);
+    resyncRequiredStreams.add(streamKey);
+
+    if (rejectedSubscriberId != null && !rejectedSubscriberId.isEmpty()) {
+      registeredCheckpointSubscribers.remove(rejectedSubscriberId);
+      state.removeSubscriberAckForMember(rejectedSubscriberId, memberId);
+      markSubscriberResyncRequired(rejectedSubscriberId, bucketId, memberId);
+    }
+
+    List<String> laggingHealthy = null;
+    for (String subId : registeredCheckpointSubscribers) {
+      if (state.getSubscriberAck(subId, memberId) < newFloor) {
+        if (laggingHealthy == null) {
+          laggingHealthy = new ArrayList<>(2);
+        }
+        laggingHealthy.add(subId);
+      }
+    }
+    if (laggingHealthy != null) {
+      for (String subId : laggingHealthy) {
+        registeredCheckpointSubscribers.remove(subId);
+        state.removeSubscriberAckForMember(subId, memberId);
+        markSubscriberResyncRequired(subId, bucketId, memberId);
+      }
+    }
+
+    long vEnq = state.getContiguousHeadVersion(memberId, enforceContiguousVersions);
+    long targetCkpt;
+    if (!registeredCheckpointSubscribers.isEmpty()) {
+      long minHealthyAck = Long.MAX_VALUE;
+      for (String subId : registeredCheckpointSubscribers) {
+        long ack = state.getSubscriberAck(subId, memberId);
+        if (ack < minHealthyAck) {
+          minHealthyAck = ack;
+        }
+      }
+      targetCkpt = Math.min(vEnq, Math.max(newFloor, minHealthyAck));
+    } else {
+      targetCkpt = Math.max(newFloor, vEnq);
+    }
+    state.setCheckpointExact(memberId, targetCkpt);
+
+    if (vEnq <= targetCkpt) {
+      state.resetHeartbeatCounter(memberId);
+    } else {
+      state.ensureUncoveredHeartbeatTimerInitialized(memberId, nowMs, enforceContiguousVersions);
+    }
+    return newFloor;
   }
 
   private void reconcileOverflowRecordsLocked(BucketState state,
