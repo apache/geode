@@ -4160,6 +4160,256 @@ public class ContinuousVectorRvvFailoverDistributedTest implements Serializable 
     }
   }
 
+  /**
+   * R1 M2 + R2 M1 3-server ({@code rf = 2}) DUnit regression:
+   * <ul>
+   * <li>Phase (a) (R1 M2): primary at {@code V_floor=60} attempts to admit {@code V_client=63}
+   * while backup {@code B1} has already compacted through {@code V_floor^(B1)=64} — backup's
+   * {@code applyReplicatedLowerPinOrThrow} rejects enrollment and primary atomically aborts
+   * reconnect into {@code RESYNC_REQUIRED} with zero replay batches released and zero silent
+   * gap.</li>
+   * <li>Phase (b) (R2 M1): pre-{@code t_0} partial replication crash in {@code rf=2} where unacked
+   * {@code v_0=5} reaches one backup and not the other while arrivals stop — promotes BOTH backups
+   * in turn across the live cluster, proving the backup retaining {@code v_0=5} emits covering
+   * {@code HB(5)} while the backup lacking {@code v_0=5} stays at {@code V_enq=V_ckpt=4} with zero
+   * heartbeat.</li>
+   * </ul>
+   */
+  @Test
+  public void partialBackupCompactionResyncAndPreT0TwoBackupPartialReplicationAcrossCluster()
+      throws Exception {
+    IgnoredException.addIgnoredException("MemberDepartedException");
+    IgnoredException.addIgnoredException("ForcedDisconnectException");
+    IgnoredException.addIgnoredException("PartitionOfflineException");
+    IgnoredException.addIgnoredException("CacheClosedException");
+    IgnoredException.addIgnoredException("CancelException");
+    IgnoredException.addIgnoredException("SocketException");
+    IgnoredException.addIgnoredException("EOFException");
+    IgnoredException.addIgnoredException("IOException");
+    IgnoredException.addIgnoredException("Membership: lead member");
+    IgnoredException.addIgnoredException("crashed");
+
+    RvvClientGate zeroGate = new RvvClientGate();
+    zeroGate.registerSubscription("sub-zero");
+    List<ContinuousVectorEvent> zeroHeartbeats = new CopyOnWriteArrayList<>();
+    receiver = new ClientEventReceiver(ev -> {
+      if (ev.isHeartbeat()) {
+        zeroHeartbeats.add(ev);
+      }
+      zeroGate.tryAccept(ev);
+    });
+    int zeroPort = receiver.getPort();
+
+    MemberVM locator = cluster.startLocatorVM(0);
+    int locatorPort = locator.getPort();
+    MemberVM server1 = cluster.startServerVM(1, locatorPort);
+    MemberVM server2 = cluster.startServerVM(2, locatorPort);
+    MemberVM server3 = cluster.startServerVM(3, locatorPort);
+    MemberVM[] servers = new MemberVM[] {server1, server2, server3};
+    boolean[] alive = new boolean[] {true, true, true};
+
+    try {
+      float[] queryZeroVec = new float[VECTOR_DIM];
+      queryZeroVec[0] = 1.0f;
+      float[] nonMatchVec = new float[VECTOR_DIM];
+      nonMatchVec[1] = 1.0f;
+      List<VectorSubscription> subscriptions =
+          Collections.singletonList(new VectorSubscription("sub-zero", queryZeroVec, 0.90f));
+
+      // rf = 2 across 3 servers -> ALL 3 servers host bucket 0 (1 primary P + 2 backups B1, B2)
+      for (MemberVM server : servers) {
+        server.invoke(() -> initializeServerNode(subscriptions, zeroPort, -1, 1, 64, 1, 32, 2));
+      }
+
+      server3.invoke(() -> {
+        Region<String, float[]> region = ClusterStartupRule.getCache().getRegion(REGION_NAME);
+        region.put("seed-rf2", nonMatchVec);
+      });
+
+      int primaryIdx = -1;
+      List<Integer> backupIdxs = new ArrayList<>();
+      String primaryMemberId = null;
+      for (int idx = 0; idx < servers.length; idx++) {
+        String roleAndMember = servers[idx].invoke(() -> {
+          PartitionedRegion pr =
+              (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+          if (pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)) {
+            return "P|" + pr.getDataStore().getLocalBucketById(0).getVersionMember().toString();
+          }
+          if (pr.getDataStore().getAllLocalBucketIds().contains(0)) {
+            return "S|backup";
+          }
+          return null;
+        });
+        if (roleAndMember != null && roleAndMember.startsWith("P|")) {
+          primaryIdx = idx;
+          primaryMemberId = roleAndMember.substring(2);
+        } else if (roleAndMember != null && roleAndMember.startsWith("S|")) {
+          backupIdxs.add(idx);
+        }
+      }
+      assertThat(primaryIdx).isGreaterThanOrEqualTo(0);
+      assertThat(backupIdxs).hasSize(2);
+      final String mP = primaryMemberId;
+      final MemberVM primaryVm = servers[primaryIdx];
+      final int bIdxA = backupIdxs.get(0);
+      final int bIdxB = backupIdxs.get(1);
+      final MemberVM backupAVm = servers[bIdxA];
+      final MemberVM backupBVm = servers[bIdxB];
+
+      // Phase (a) (R1 M2): Primary at V_floor=60 vs backupA already compacted through V_floor=64
+      // with V_client=63 -> explicit RESYNC_REQUIRED with zero replay batches released!
+      final String mFloor = mP + "-floor-div";
+      for (MemberVM server : servers) {
+        final boolean isPrim = (server == primaryVm);
+        server.invoke(() -> {
+          for (long v = 1L; v <= 68L; v++) {
+            serverService.onBucketMutation(0, mFloor, v, "fd-" + v, queryZeroVec, isPrim);
+            if (v == 30L) {
+              serverService.applyReplicatedFloorAndCheckpoint(0, mFloor, 30L, 30L);
+            } else if (v == 60L) {
+              serverService.applyReplicatedFloorAndCheckpoint(0, mFloor, 60L, 64L);
+            }
+          }
+        });
+      }
+      assertThat(backupAVm.invoke(() -> serverService.compactUpToCheckpoint(0, mFloor)))
+          .isEqualTo(64L);
+      assertThat(primaryVm.invoke(() -> serverService.getReplayFloorVersion(0, mFloor)))
+          .isEqualTo(60L);
+
+      boolean backupAcceptedLowerPin = backupAVm
+          .invoke(() -> serverService.applyReplicatedLowerPin(0, mFloor, "sub-lag", 60L, 63L));
+      assertThat(backupAcceptedLowerPin).isFalse();
+      assertThat(backupAVm.invoke(
+          () -> serverService.isSubscriberResyncRequired("sub-lag", 0, mFloor))).isTrue();
+
+      long backupFloor = backupAVm.invoke(() -> serverService.getReplayFloorVersion(0, mFloor));
+      int abortedReplaySize = primaryVm.invoke(() -> {
+        serverService.setCheckpointPinReplicator((b, m, sub, floor, ckpt) -> {
+          if (mFloor.equals(m) && backupFloor > ckpt) {
+            throw new RvvMonotonicVectorDispatcher.ReplayFloorExceededException(b, m, ckpt,
+                backupFloor);
+          }
+        });
+        try {
+          Map<String, Long> hw = new HashMap<>();
+          hw.put(mP, 1L);
+          hw.put(mFloor, 63L);
+          return serverService.admitAndReplayForReconnect("sub-lag", 0, hw, ev -> {
+          }, null).size();
+        } finally {
+          serverService.setCheckpointPinReplicator(null);
+        }
+      });
+      assertThat(abortedReplaySize).isZero();
+      assertThat(primaryVm.invoke(() -> serverService.isResyncRequired(0, mFloor))).isTrue();
+      assertThat(primaryVm.invoke(
+          () -> serverService.isSubscriberResyncRequired("sub-lag", 0, mFloor))).isTrue();
+      assertThat(primaryVm.invoke(() -> serverService.getReplayFloorVersion(0, mFloor)))
+          .isEqualTo(64L);
+
+      // Phase (b) (R2 M1): Pre-t_0 partial replication crash across B1 and B2 with arrivals
+      // stopped!
+      // Stream mHasOnA has unacked v_0=5 ONLY on backupA (not backupB);
+      // Stream mHasOnB has unacked v_0=5 ONLY on backupB (not backupA).
+      // Promoting backupA and backupB in turn exercises BOTH outcomes on BOTH live promotions!
+      final String mHasOnA = mP + "-only-on-A";
+      final String mHasOnB = mP + "-only-on-B";
+      for (MemberVM server : servers) {
+        server.invoke(() -> {
+          serverService.acknowledgeCheckpoint(0, mP, 1L);
+          serverService.acknowledgeCheckpoint(0, mFloor, 68L);
+          for (String m : new String[] {mHasOnA, mHasOnB}) {
+            for (long v = 1L; v <= 4L; v++) {
+              serverService.onBucketMutation(0, m, v, m + "-" + v, nonMatchVec, false);
+            }
+            serverService.acknowledgeCheckpoint(0, m, 4L);
+          }
+        });
+      }
+      backupAVm.invoke(
+          () -> serverService.onBucketMutation(0, mHasOnA, 5L, "a-v5", nonMatchVec, false));
+      backupBVm.invoke(
+          () -> serverService.onBucketMutation(0, mHasOnB, 5L, "b-v5", nonMatchVec, false));
+      zeroGate.restoreHighWaterVersion("sub-zero", 0, mHasOnA, 4L);
+      zeroGate.restoreHighWaterVersion("sub-zero", 0, mHasOnB, 4L);
+      zeroHeartbeats.clear();
+
+      // Crash primary VM while ALL arrivals stop -> first surviving backup promotes!
+      alive[primaryIdx] = false;
+      cluster.crashVM(primaryIdx + 1);
+      await().atMost(30, TimeUnit.SECONDS).until(() -> {
+        boolean aPrim = backupAVm.invoke(() -> {
+          PartitionedRegion pr =
+              (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+          return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)
+              && serverService.getDispatcher().getTotalPromotionsHandled() >= 1L;
+        });
+        boolean bPrim = backupBVm.invoke(() -> {
+          PartitionedRegion pr =
+              (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+          return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)
+              && serverService.getDispatcher().getTotalPromotionsHandled() >= 1L;
+        });
+        return aPrim || bPrim;
+      });
+
+      boolean aPromotedFirst = backupAVm.invoke(() -> {
+        PartitionedRegion pr =
+            (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+        return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0);
+      });
+      MemberVM firstPromoted = aPromotedFirst ? backupAVm : backupBVm;
+      int firstIdx = aPromotedFirst ? bIdxA : bIdxB;
+      MemberVM secondPromoted = aPromotedFirst ? backupBVm : backupAVm;
+      String firstHasStream = aPromotedFirst ? mHasOnA : mHasOnB;
+      String firstLacksStream = aPromotedFirst ? mHasOnB : mHasOnA;
+
+      // First promoted backup: emits HB(5) for the stream containing v_0=5, ZERO HB for the stream
+      // lacking v_0=5!
+      await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> {
+        assertThat(zeroGate.getSafeCheckpointVersion(0, firstHasStream)).isEqualTo(5L);
+        assertThat(zeroHeartbeats).anyMatch(
+            hb -> firstHasStream.equals(hb.getMemberId()) && hb.getRegionVersion() == 5L);
+      });
+      assertThat(
+          firstPromoted.invoke(() -> serverService.getEnqueuedHeadVersion(0, firstLacksStream)))
+              .isEqualTo(4L);
+      assertThat(zeroGate.getSafeCheckpointVersion(0, firstLacksStream)).isEqualTo(4L);
+      assertThat(zeroHeartbeats).noneMatch(hb -> firstLacksStream.equals(hb.getMemberId()));
+
+      // Now promote the SECOND backup (graceful departure of firstPromoted) -> emits HB(5) for its
+      // own stream containing v_0=5 while leaving the other stream untouched!
+      alive[firstIdx] = false;
+      firstPromoted.invoke(() -> {
+        shutdownServerNode();
+        ClusterStartupRule.getCache().close();
+      });
+      await().atMost(30, TimeUnit.SECONDS).until(() -> secondPromoted.invoke(() -> {
+        PartitionedRegion pr =
+            (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+        return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)
+            && serverService.getDispatcher().getTotalPromotionsHandled() >= 1L;
+      }));
+
+      await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> {
+        assertThat(zeroGate.getSafeCheckpointVersion(0, firstLacksStream)).isEqualTo(5L);
+        assertThat(zeroHeartbeats).anyMatch(
+            hb -> firstLacksStream.equals(hb.getMemberId()) && hb.getRegionVersion() == 5L);
+      });
+      assertThat(
+          secondPromoted.invoke(() -> serverService.getEnqueuedHeadVersion(0, firstHasStream)))
+              .isEqualTo(4L);
+    } finally {
+      for (int idx = 0; idx < servers.length; idx++) {
+        if (alive[idx]) {
+          servers[idx].invoke(ContinuousVectorRvvFailoverDistributedTest::shutdownServerNode);
+        }
+      }
+    }
+  }
+
   private static void initializeServerNode(List<VectorSubscription> subscriptions,
       int receiverPort) throws IOException {
     initializeServerNode(subscriptions, receiverPort, -1, NUM_BUCKETS, 4, 1);

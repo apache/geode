@@ -1418,6 +1418,82 @@ public class ChordalVoronoiRouterTest {
     }
   }
 
+  @Test
+  public void subscriptionAddAndRemoveDuringFlatSimdLatchRebuildsSnapshotOnVoronoiReentryWithZeroFnrAndZeroStaleMatches() {
+    int dim = 64;
+    Random rng = new Random(20261215L);
+    float[] anchorA = new float[dim];
+    anchorA[0] = 1.0f;
+    float[] anchorAdded = new float[dim];
+    anchorAdded[1] = 1.0f;
+    float[] orthogonalNonMatch = new float[dim];
+    orthogonalNonMatch[2] = 1.0f;
+
+    RouterConfig cfg = RouterConfig.builder(dim)
+        .numClusters(8)
+        .expectedSurvivalFraction(0.15d)
+        .hysteresisDelta(0.10d)
+        .maxVoronoiSurvivalRate(0.70d)
+        .survivalGuardMinSamples(16)
+        .survivalGuardReprobeInterval(8)
+        .survivalGuardRecoveryMargin(0.10d)
+        .randomSeed(20261215L)
+        .build();
+    ChordalVoronoiRouter router = new ChordalVoronoiRouter(cfg);
+
+    List<VectorSubscription> initialSubs = new ArrayList<>(64);
+    for (int i = 0; i < 64; i++) {
+      float[] q = perturbVector(rng, anchorA, 0.05f);
+      initialSubs.add(new VectorSubscription("latch-init-" + i, q, 0.70f));
+    }
+    router.addSubscriptions(initialSubs);
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.CHORDAL_VORONOI);
+
+    // Trip the survival guard into FLAT_SIMD latch above M_down by routing anchorA-aligned queries
+    for (int i = 0; i < 64 && !router.isSurvivalGuardTripped(); i++) {
+      router.route(anchorA);
+    }
+    assertThat(router.isSurvivalGuardTripped()).isTrue();
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.FLAT_SIMD);
+
+    // While latched in FLAT_SIMD above M_down (below RECLUSTER_CHURN_RATIO so total M stays 64),
+    // remove 2 existing subscriptions AND add 2 brand-new subscriptions on orthogonal anchorAdded!
+    assertThat(router.removeSubscription("latch-init-0")).isTrue();
+    assertThat(router.removeSubscription("latch-init-1")).isTrue();
+    router.addSubscription(new VectorSubscription("latch-added-0", anchorAdded, 0.90f));
+    router.addSubscription(new VectorSubscription("latch-added-1", anchorAdded, 0.95f));
+    assertThat(router.getSubscriptionCount()).isEqualTo(64);
+    assertThat(router.isSurvivalGuardTripped()).isTrue();
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.FLAT_SIMD);
+
+    // Trigger periodic re-probe recovery back into CHORDAL_VORONOI using orthogonalNonMatch
+    for (int i = 0; i < 64 && router.isSurvivalGuardTripped(); i++) {
+      router.route(orthogonalNonMatch);
+    }
+    assertThat(router.isSurvivalGuardTripped()).isFalse();
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.CHORDAL_VORONOI);
+    assertThat(router.getSurvivalGuardRecoveryCount()).isEqualTo(1L);
+
+    // Verify 100% recall of newly added subscriptions, 0 stale removed subscriptions, and 0 FNR!
+    List<ChordalVoronoiRouter.MatchResult> addedMatches = router.route(anchorAdded);
+    assertThat(addedMatches).extracting(ChordalVoronoiRouter.MatchResult::getSubscriptionId)
+        .containsExactlyInAnyOrder("latch-added-0", "latch-added-1");
+    assertThat(router.verifyAgainstBruteForce(anchorAdded).isExactMatch()).isTrue();
+
+    List<ChordalVoronoiRouter.MatchResult> anchorAMatches = router.route(anchorA);
+    assertThat(anchorAMatches).extracting(ChordalVoronoiRouter.MatchResult::getSubscriptionId)
+        .doesNotContain("latch-init-0", "latch-init-1")
+        .hasSize(62);
+    assertThat(router.verifyAgainstBruteForce(anchorA).isExactMatch()).isTrue();
+
+    for (int i = 0; i < 200; i++) {
+      float[] probe = (i % 3 == 0) ? perturbVector(rng, anchorAdded, 0.03f)
+          : (i % 3 == 1 ? perturbVector(rng, anchorA, 0.05f) : randomUnitVector(rng, dim));
+      FnrVerificationResult res = router.verifyAgainstBruteForce(probe);
+      assertThat(res.isExactMatch()).isTrue();
+    }
+  }
+
   private static float[] randomUnitVector(Random rng, int dim) {
     float[] v = new float[dim];
     for (int i = 0; i < dim; i++) {

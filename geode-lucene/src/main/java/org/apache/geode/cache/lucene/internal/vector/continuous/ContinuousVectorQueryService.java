@@ -357,11 +357,23 @@ public class ContinuousVectorQueryService {
 
   /**
    * Atomically applies a synchronously replicated lower-pin {@code (V_floor, V_ckpt_lowered)} and
-   * enrolled subscriber ID on a backup replica.
+   * enrolled subscriber ID on a backup replica; returns {@code false} (and flags
+   * {@code resyncRequired}) if this backup has already compacted past {@code replicatedCheckpoint}.
    */
-  public void applyReplicatedLowerPin(int bucketId, String memberId, String subscriberId,
+  public boolean applyReplicatedLowerPin(int bucketId, String memberId, String subscriberId,
       long replicatedFloor, long replicatedCheckpoint) {
-    dispatcher.applyReplicatedLowerPin(bucketId, memberId, subscriberId, replicatedFloor,
+    return dispatcher.applyReplicatedLowerPin(bucketId, memberId, subscriberId, replicatedFloor,
+        replicatedCheckpoint);
+  }
+
+  /**
+   * Strict variant of {@link #applyReplicatedLowerPin} that throws
+   * {@link RvvMonotonicVectorDispatcher.ReplayFloorExceededException} if this backup already
+   * compacted past {@code replicatedCheckpoint}.
+   */
+  public void applyReplicatedLowerPinOrThrow(int bucketId, String memberId, String subscriberId,
+      long replicatedFloor, long replicatedCheckpoint) {
+    dispatcher.applyReplicatedLowerPinOrThrow(bucketId, memberId, subscriberId, replicatedFloor,
         replicatedCheckpoint);
   }
 

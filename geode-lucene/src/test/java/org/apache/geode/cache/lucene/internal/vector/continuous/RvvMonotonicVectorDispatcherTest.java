@@ -4176,6 +4176,322 @@ public class RvvMonotonicVectorDispatcherTest {
     assertThat(gate2.getSafeCheckpointVersion(bucketId, memberP)).isEqualTo(5L);
   }
 
+  @Test
+  public void phase2ExecutionLockRechecksAppliedRetiredAndSessionEpochAfterIngressBarrierRelease()
+      throws Exception {
+    int bucketId = 44;
+    String memberId = "srv-phase2-recheck";
+    RvvClientGate gate = new RvvClientGate();
+    gate.registerSubscription("sub-p2");
+    IdempotentRvvConsumer.InMemoryDurableDeliveryStore store =
+        new IdempotentRvvConsumer.InMemoryDurableDeliveryStore();
+    List<Long> handlerAttemptOrder = new CopyOnWriteArrayList<>();
+    IdempotentRvvConsumer consumer = new IdempotentRvvConsumer(gate, store,
+        (ev, id) -> handlerAttemptOrder.add(ev.getRegionVersion()));
+
+    long session1 = consumer.getActiveSessionEpoch(bucketId);
+    assertThat(consumer.processOrderedFrame(
+        new ContinuousVectorEvent("sub-p2", "k-1", 0.99f, bucketId, memberId, 1L, 1, 100L, false),
+        session1, 1L)).isTrue();
+    assertThat(consumer.processOrderedFrame(
+        new ContinuousVectorEvent("sub-p2", "k-2", 0.99f, bucketId, memberId, 2L, 1, 101L, false),
+        session1, 2L)).isTrue();
+    assertThat(handlerAttemptOrder).containsExactly(1L, 2L);
+
+    ExecutorService pool = Executors.newFixedThreadPool(3);
+    try {
+      // Schedule (i): Worker for v=3 completes durable PENDING staging, releases
+      // OrderedIngressBarrier, and pauses strictly BEFORE acquiring execFence.lock() while worker
+      // for v=4 passes OrderedIngressBarrier, drains v=3 FIRST, and executes v=4 SECOND!
+      CountDownLatch v3PausedPostIngressPreLock = new CountDownLatch(1);
+      CountDownLatch releaseV3 = new CountDownLatch(1);
+      consumer.setBeforeExecutionFenceHookForTest((ev, id) -> {
+        if (ev.getRegionVersion() == 3L) {
+          v3PausedPostIngressPreLock.countDown();
+          try {
+            releaseV3.await(15, TimeUnit.SECONDS);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        }
+      });
+
+      ContinuousVectorEvent ev3 =
+          new ContinuousVectorEvent("sub-p2", "k-3", 0.99f, bucketId, memberId, 3L, 1, 102L, false);
+      ContinuousVectorEvent ev4 =
+          new ContinuousVectorEvent("sub-p2", "k-4", 0.99f, bucketId, memberId, 4L, 1, 103L, false);
+      Future<Boolean> f3 = pool.submit(() -> consumer.processOrderedFrame(ev3, session1, 3L));
+      assertThat(v3PausedPostIngressPreLock.await(10, TimeUnit.SECONDS)).isTrue();
+
+      assertThat(consumer.processOrderedFrame(ev4, session1, 4L)).isTrue();
+      assertThat(handlerAttemptOrder).containsExactly(1L, 2L, 3L, 4L);
+      assertThat(store.getCommittedWatermark("sub-p2", bucketId, memberId)).isEqualTo(4L);
+
+      // Resume paused worker v=3 -> enters execFence, rechecks isAppliedOrRetiredLocked -> returns
+      // false with ZERO duplicate handler execution and strictly monotone order [1, 2, 3, 4]!
+      long dedupBefore = consumer.getDeduplicatedEffectsCount();
+      releaseV3.countDown();
+      assertThat(f3.get(10, TimeUnit.SECONDS)).isFalse();
+      assertThat(consumer.getDeduplicatedEffectsCount()).isGreaterThan(dedupBefore);
+      assertThat(handlerAttemptOrder).containsExactly(1L, 2L, 3L, 4L);
+
+      // Schedule (ii): Worker for v=5 pauses strictly between releasing OrderedIngressBarrier and
+      // acquiring execFence.lock() while disconnect advances sessionEpoch 1 -> 2 (before v=5 is
+      // retired!) -> resumed worker v=5 rechecks sessionEpoch inside execFence and rejects cleanly!
+      CountDownLatch v5PausedPostIngressPreLock = new CountDownLatch(1);
+      CountDownLatch releaseV5 = new CountDownLatch(1);
+      consumer.setBeforeExecutionFenceHookForTest((ev, id) -> {
+        if (ev.getRegionVersion() == 5L) {
+          v5PausedPostIngressPreLock.countDown();
+          try {
+            releaseV5.await(15, TimeUnit.SECONDS);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        }
+      });
+
+      ContinuousVectorEvent ev5 =
+          new ContinuousVectorEvent("sub-p2", "k-5", 0.99f, bucketId, memberId, 5L, 1, 104L, false);
+      Future<Boolean> f5 = pool.submit(() -> consumer.processOrderedFrame(ev5, session1, 5L));
+      assertThat(v5PausedPostIngressPreLock.await(10, TimeUnit.SECONDS)).isTrue();
+      assertThat(store.isPendingIntent(IdempotentRvvConsumer.EventDeliveryId.fromEvent(ev5)))
+          .isTrue();
+
+      long session2 = consumer.onSessionDisconnect(bucketId);
+      assertThat(session2).isEqualTo(2L);
+      long staleBefore = consumer.getStaleSessionEventsRejectedCount();
+      releaseV5.countDown();
+      assertThat(f5.get(10, TimeUnit.SECONDS)).isFalse();
+      assertThat(consumer.getStaleSessionEventsRejectedCount()).isEqualTo(staleBefore + 1L);
+      assertThat(handlerAttemptOrder).containsExactly(1L, 2L, 3L, 4L);
+
+      // Reconnect recovery retires pending v=5 cleanly in strictly monotone order [1..5]
+      consumer.setBeforeExecutionFenceHookForTest(null);
+      Map<String, Long> hw = consumer.prepareForReconnect(bucketId);
+      assertThat(hw).containsEntry(memberId, 5L);
+      assertThat(handlerAttemptOrder).containsExactly(1L, 2L, 3L, 4L, 5L);
+    } finally {
+      consumer.setBeforeExecutionFenceHookForTest(null);
+      pool.shutdownNow();
+    }
+  }
+
+  @Test
+  public void reconnectAgainstLowerFloorPrimaryAbortsToResyncRequiredWhenBackupAlreadyCompactedPastClient() {
+    float[] vec = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+    int cTail = 32;
+    int bucketId = 45;
+    String memberP = "srv-floor-diverge";
+
+    ChordalVoronoiRouter rP = new ChordalVoronoiRouter(4);
+    RvvMonotonicVectorDispatcher dP = new RvvMonotonicVectorDispatcher(rP, cTail, null, 64);
+    ContinuousVectorQueryService primary = new ContinuousVectorQueryService(rP, dP);
+
+    ChordalVoronoiRouter rB = new ChordalVoronoiRouter(4);
+    RvvMonotonicVectorDispatcher dB = new RvvMonotonicVectorDispatcher(rB, cTail, null, 64);
+    ContinuousVectorQueryService backup = new ContinuousVectorQueryService(rB, dB);
+
+    primary.registerSubscription("sub-lag", vec, 0.90f);
+    backup.registerSubscription("sub-lag", vec, 0.90f);
+    for (long v = 1L; v <= 68L; v++) {
+      primary.onBucketMutation(bucketId, memberP, v, "kf-" + v, vec, true);
+      backup.onBucketMutation(bucketId, memberP, v, "kf-" + v, vec, false);
+      if (v == 30L) {
+        primary.applyReplicatedFloorAndCheckpoint(bucketId, memberP, 30L, 30L);
+        backup.applyReplicatedFloorAndCheckpoint(bucketId, memberP, 30L, 30L);
+      } else if (v == 60L) {
+        primary.applyReplicatedFloorAndCheckpoint(bucketId, memberP, 60L, 64L);
+        backup.applyReplicatedFloorAndCheckpoint(bucketId, memberP, 60L, 64L);
+      }
+    }
+
+    // Interrupted floor propagation left backup already compacted through V_floor^(B) = 64 while
+    // primary still sits at V_floor^(P) = 60!
+    assertThat(backup.compactUpToCheckpoint(bucketId, memberP)).isEqualTo(64L);
+    assertThat(primary.getReplayFloorVersion(bucketId, memberP)).isEqualTo(60L);
+    assertThat(backup.getReplayFloorVersion(bucketId, memberP)).isEqualTo(64L);
+
+    // Primary propagates lowerPin(63) to backup via applyReplicatedLowerPinOrThrow -> backup
+    // detects V_floor^(B) = 64 > 63 and aborts primary reconnect atomically to RESYNC_REQUIRED!
+    primary.setCheckpointPinReplicator(backup::applyReplicatedLowerPinOrThrow);
+    List<ContinuousVectorEvent> wire = new ArrayList<>();
+    AtomicBoolean barrierRan = new AtomicBoolean(false);
+    List<ContinuousVectorEvent> replayed = primary.admitAndReplayForReconnect("sub-lag", bucketId,
+        Collections.singletonMap(memberP, 63L), wire::add, () -> barrierRan.set(true));
+
+    assertThat(replayed).isEmpty();
+    assertThat(wire).isEmpty();
+    assertThat(barrierRan.get()).isFalse();
+    assertThat(primary.isResyncRequired(bucketId, memberP)).isTrue();
+    assertThat(primary.isSubscriberResyncRequired("sub-lag", bucketId, memberP)).isTrue();
+    assertThat(dP.getRegisteredCheckpointSubscribers()).doesNotContain("sub-lag");
+    assertThat(primary.getReplayFloorVersion(bucketId, memberP)).isEqualTo(64L);
+    assertThat(backup.isResyncRequired(bucketId, memberP)).isTrue();
+    assertThat(backup.isSubscriberResyncRequired("sub-lag", bucketId, memberP)).isTrue();
+    assertThat(dB.getRegisteredCheckpointSubscribers()).doesNotContain("sub-lag");
+
+    // Also verify promotion of compacted backup directly triggers deterministic RESYNC_REQUIRED
+    backup.onPrimaryPromotion(bucketId);
+    assertThat(backup.admitAndReplayForReconnect("sub-lag-2", bucketId,
+        Collections.singletonMap(memberP, 63L))).isEmpty();
+    assertThat(backup.isSubscriberResyncRequired("sub-lag-2", bucketId, memberP)).isTrue();
+  }
+
+  @Test
+  public void preT0PartialReplicationCrashAcrossTwoBackupsPromotesB1AndB2InTurnWithArrivalsStopped() {
+    float[] queryVec = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+    float[] nonMatchVec = new float[] {0.0f, 1.0f, 0.0f, 0.0f};
+    int bucketId = 46;
+    String memberP = "srv-pre-t0-2b";
+
+    ChordalVoronoiRouter rP = new ChordalVoronoiRouter(4);
+    RvvMonotonicVectorDispatcher dP = new RvvMonotonicVectorDispatcher(rP, 32, null, 64);
+    ContinuousVectorQueryService primary = new ContinuousVectorQueryService(rP, dP);
+    ChordalVoronoiRouter rB1 = new ChordalVoronoiRouter(4);
+    RvvMonotonicVectorDispatcher dB1 = new RvvMonotonicVectorDispatcher(rB1, 32, null, 64);
+    ContinuousVectorQueryService backup1 = new ContinuousVectorQueryService(rB1, dB1);
+    ChordalVoronoiRouter rB2 = new ChordalVoronoiRouter(4);
+    RvvMonotonicVectorDispatcher dB2 = new RvvMonotonicVectorDispatcher(rB2, 32, null, 64);
+    ContinuousVectorQueryService backup2 = new ContinuousVectorQueryService(rB2, dB2);
+
+    for (ContinuousVectorQueryService svc : new ContinuousVectorQueryService[] {primary, backup1,
+        backup2}) {
+      svc.registerSubscription("sub-zero", queryVec, 0.90f);
+    }
+    for (long v = 1L; v <= 4L; v++) {
+      primary.onBucketMutation(bucketId, memberP, v, "kp-" + v, nonMatchVec, true);
+      backup1.onBucketMutation(bucketId, memberP, v, "kp-" + v, nonMatchVec, false);
+      backup2.onBucketMutation(bucketId, memberP, v, "kp-" + v, nonMatchVec, false);
+    }
+    for (ContinuousVectorQueryService svc : new ContinuousVectorQueryService[] {primary, backup1,
+        backup2}) {
+      svc.acknowledgeCheckpoint(bucketId, memberP, 4L);
+    }
+
+    // Pre-t_0 partial replication crash in rf=2: unacked v_0 = 5 reaches B1, then primary crashes
+    // BEFORE v_0 = 5 reaches B2, and ALL arrivals stop!
+    primary.onBucketMutation(bucketId, memberP, 5L, "kp-5-partial", nonMatchVec, true);
+    backup1.onBucketMutation(bucketId, memberP, 5L, "kp-5-partial", nonMatchVec, false);
+    assertThat(backup1.getEnqueuedHeadVersion(bucketId, memberP)).isEqualTo(5L);
+    assertThat(backup2.getEnqueuedHeadVersion(bucketId, memberP)).isEqualTo(4L);
+
+    // Outcome A: Promoting B1 retains v_0=5 (V_enq^(B1)=5 > V_ckpt=4) and emits covering HB(5)
+    RvvClientGate gateB1 = new RvvClientGate();
+    gateB1.registerSubscription("sub-zero");
+    gateB1.restoreHighWaterVersion("sub-zero", bucketId, memberP, 4L);
+    List<ContinuousVectorEvent> b1Hbs = new ArrayList<>();
+    backup1.addEventSink(ev -> {
+      if (ev.isHeartbeat()) {
+        b1Hbs.add(ev);
+      }
+      gateB1.tryAccept(ev);
+    });
+    backup1.onPrimaryPromotion(bucketId);
+    assertThat(dB1.getTotalHeartbeatsDispatched()).isEqualTo(1L);
+    assertThat(b1Hbs).extracting(ContinuousVectorEvent::getRegionVersion).containsExactly(5L);
+    assertThat(gateB1.getSafeCheckpointVersion(bucketId, memberP)).isEqualTo(5L);
+
+    // Outcome B: Promoting B2 stays at V_enq^(B2) = V_ckpt = 4 and emits ZERO heartbeat
+    RvvClientGate gateB2 = new RvvClientGate();
+    gateB2.registerSubscription("sub-zero");
+    gateB2.restoreHighWaterVersion("sub-zero", bucketId, memberP, 4L);
+    List<ContinuousVectorEvent> b2Hbs = new ArrayList<>();
+    backup2.addEventSink(ev -> {
+      if (ev.isHeartbeat()) {
+        b2Hbs.add(ev);
+      }
+      gateB2.tryAccept(ev);
+    });
+    backup2.onPrimaryPromotion(bucketId);
+    assertThat(dB2.getTotalHeartbeatsDispatched()).isZero();
+    assertThat(b2Hbs).isEmpty();
+    assertThat(gateB2.getSafeCheckpointVersion(bucketId, memberP)).isEqualTo(4L);
+  }
+
+  @Test
+  public void disjointPreT0HoldbacksPromotionMergeAndReconnectPreserveUnionCapacityBoundAndMonotoneHeartbeatTimer()
+      throws Exception {
+    float[] vec = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+    float[] normVec = VectorSubscription.normalize(vec);
+    int cTail = 32;
+    int bucketId = 47;
+    String memberP = "srv-union-u0";
+
+    ChordalVoronoiRouter rP = new ChordalVoronoiRouter(4);
+    RvvMonotonicVectorDispatcher dP = new RvvMonotonicVectorDispatcher(rP, cTail, null, 64);
+    ContinuousVectorQueryService primary = new ContinuousVectorQueryService(rP, dP);
+    ChordalVoronoiRouter rB = new ChordalVoronoiRouter(4);
+    RvvMonotonicVectorDispatcher dB = new RvvMonotonicVectorDispatcher(rB, cTail, null, 64);
+    ContinuousVectorQueryService backup = new ContinuousVectorQueryService(rB, dB);
+
+    primary.registerSubscription("sub-u0", vec, 0.90f);
+    backup.registerSubscription("sub-u0", vec, 0.90f);
+
+    // Both replicas ingest [1..80] with (30, 30) and (60, 64) -> 20 contiguous entries [61..80]
+    for (long v = 1L; v <= 80L; v++) {
+      primary.onBucketMutation(bucketId, memberP, v, "ku-" + v, vec, true);
+      backup.onBucketMutation(bucketId, memberP, v, "ku-" + v, vec, false);
+      if (v == 30L) {
+        primary.applyReplicatedFloorAndCheckpoint(bucketId, memberP, 30L, 30L);
+        backup.applyReplicatedFloorAndCheckpoint(bucketId, memberP, 30L, 30L);
+      } else if (v == 60L) {
+        primary.applyReplicatedFloorAndCheckpoint(bucketId, memberP, 60L, 64L);
+        backup.applyReplicatedFloorAndCheckpoint(bucketId, memberP, 60L, 64L);
+      }
+    }
+
+    // Disjoint pre-t_0 holdback suffixes across replicas (missing v=81):
+    // Primary holds {82, 83} (|tail_P(t_0)| = 22); Backup holds {84, 85} (|tail_B(t_0)| = 22).
+    // Union occupancy U_0 = |[61..80] U {82, 83, 84, 85}| = 24 > max_r |tail_r(t_0)| = 22!
+    primary.onBucketMutation(bucketId, memberP, 82L, "ku-82", vec, true);
+    primary.onBucketMutation(bucketId, memberP, 83L, "ku-83", vec, true);
+    backup.onBucketMutation(bucketId, memberP, 84L, "ku-84", vec, false);
+    backup.onBucketMutation(bucketId, memberP, 85L, "ku-85", vec, false);
+    assertThat(primary.getTailSize(bucketId, memberP)).isEqualTo(22);
+    assertThat(backup.getTailSize(bucketId, memberP)).isEqualTo(22);
+
+    // Verify monotone oldestUncoveredMutationTimeMs across reconnect lower-pin (NEVER resets
+    // forward to now!)
+    long timerBefore = primary.getOldestUncoveredMutationTimeMs(bucketId, memberP);
+    assertThat(timerBefore).isGreaterThan(0L);
+    Thread.sleep(25L);
+    primary.admitAndReplayForReconnect("sub-u0", bucketId,
+        Collections.singletonMap(memberP, 63L), ev -> {
+        }, null);
+    long timerAfterReconnect1 = primary.getOldestUncoveredMutationTimeMs(bucketId, memberP);
+    assertThat(timerAfterReconnect1).isGreaterThan(0L).isLessThanOrEqualTo(timerBefore);
+    Thread.sleep(25L);
+    primary.admitAndReplayForReconnect("sub-u0-second", bucketId,
+        Collections.singletonMap(memberP, 63L), ev -> {
+        }, null);
+    long timerAfterReconnect2 = primary.getOldestUncoveredMutationTimeMs(bucketId, memberP);
+    assertThat(timerAfterReconnect2).isEqualTo(timerAfterReconnect1);
+    // Heartbeat fires strictly on the unpostponed timerAfterReconnect1 deadline!
+    assertThat(primary.flushIdleHeartbeats(timerAfterReconnect1 + 100L, 100L)).isEqualTo(1);
+
+    // Backup promotes merging primary's disjoint pre-t_0 entries {82, 83} via collectReplayableTail
+    // (total U_0 = 24) + 7 post-t_0 arrivals {81, 86..91} -> U_0 + 7 = 31 < C_tail = 32, 0
+    // overflow!
+    long tsNow = System.currentTimeMillis();
+    List<RvvMonotonicVectorDispatcher.TailMutation> importedPreT0 = java.util.Arrays.asList(
+        new RvvMonotonicVectorDispatcher.TailMutation("ku-82", normVec, bucketId, memberP, 82L, 1,
+            tsNow),
+        new RvvMonotonicVectorDispatcher.TailMutation("ku-83", normVec, bucketId, memberP, 83L, 1,
+            tsNow));
+    backup.getDispatcher().onPrimaryPromotion(bucketId, importedPreT0);
+    assertThat(backup.getTailSize(bucketId, memberP)).isEqualTo(24); // exact union U_0 = 24
+    assertThat(dB.getTailOverflowCount()).isZero();
+
+    backup.onBucketMutation(bucketId, memberP, 81L, "ku-81", vec, true);
+    for (long v = 86L; v <= 91L; v++) {
+      backup.onBucketMutation(bucketId, memberP, v, "ku-" + v, vec, true);
+    }
+    assertThat(backup.getTailSize(bucketId, memberP)).isEqualTo(31).isLessThan(cTail);
+    assertThat(dB.getTailOverflowCount()).isZero();
+    assertThat(backup.isResyncRequired(bucketId, memberP)).isFalse();
+  }
+
   private static void assertDataStrictlyBeforeEqualVersionHeartbeat(
       List<ContinuousVectorEvent> wireEvents) {
     Set<String> seenHeartbeats = new HashSet<>();

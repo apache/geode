@@ -673,7 +673,7 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     if (staged == null) {
       return false;
     }
-    return processEvent(event, sessionEpoch);
+    return executeStagedPhase2(event, staged, sessionEpoch);
   }
 
   private boolean isStaleSessionEpoch(int bucketId, long sessionEpoch) {
@@ -878,11 +878,26 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
       store.persistReceivedWatermark(subId, bucketId, memberId, ver);
     }
 
-    // Phase 2: Per-stream execution/recovery fence serializes handler execution against both
-    // out-of-order later versions on the same stream and reconnect/restart recovery. Revalidate
-    // sessionEpoch, committed watermark, applied ledger, and durable PENDING intent AFTER
-    // acquiring execFence so an old-session batch paused before the fence can never execute out
-    // of order after disconnect or reconnect recovery.
+    return executeStagedPhase2(event, id, sessionEpoch);
+  }
+
+  /**
+   * Phase 2 execution under the per-stream execution/recovery fence {@code streamExecutionFences}:
+   * serializes handler execution against both later versions on the same stream and
+   * reconnect/restart recovery, drains any earlier unapplied {@code PENDING} intents in ascending
+   * {@link EventDeliveryId} order, and explicitly rechecks BOTH
+   * {@link #isStaleSessionEpoch(int, long)} AND
+   * {@link #isAppliedOrRetiredLocked(String, int, String, long, EventDeliveryId)} under
+   * {@code (execFence, streamStageLock)} before invoking {@code effectHandler}.
+   */
+  private boolean executeStagedPhase2(ContinuousVectorEvent event, EventDeliveryId id,
+      long sessionEpoch) {
+    String subId = event.getSubscriptionId();
+    int bucketId = event.getBucketId();
+    String memberId = event.getMemberId();
+    long ver = event.getRegionVersion();
+    Object streamLock = getStreamStageLock(bucketId, memberId);
+
     BiConsumer<ContinuousVectorEvent, EventDeliveryId> preFenceHook =
         this.beforeExecutionFenceHookForTest;
     if (preFenceHook != null) {
@@ -903,20 +918,18 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
           staleSessionEventsRejectedCount.incrementAndGet();
           return false;
         }
-        long committed = store.getCommittedWatermark(subId, bucketId, memberId);
-        if (ver <= committed || store.isEffectApplied(id)) {
+        if (isAppliedOrRetiredLocked(subId, bucketId, memberId, ver, id)) {
           deduplicatedEffectsCount.incrementAndGet();
-          store.markPendingCompleted(id);
-          long lowestPending = store.getLowestPendingVersion(subId, bucketId, memberId);
-          if (lowestPending > ver) {
-            long updated =
-                advanceContiguousCommittedWatermarkLocked(subId, bucketId, memberId, ver);
-            gate.restoreHighWaterVersion(subId, bucketId, memberId, updated);
+          if (ver <= store.getCommittedWatermark(subId, bucketId, memberId)
+              || store.isEffectApplied(id)) {
+            store.markPendingCompleted(id);
+            long lowestPending = store.getLowestPendingVersion(subId, bucketId, memberId);
+            if (lowestPending > ver) {
+              long updated =
+                  advanceContiguousCommittedWatermarkLocked(subId, bucketId, memberId, ver);
+              gate.restoreHighWaterVersion(subId, bucketId, memberId, updated);
+            }
           }
-          return false;
-        }
-        if (!store.isPendingIntent(id)) {
-          deduplicatedEffectsCount.incrementAndGet();
           return false;
         }
         inFlightExecutions.add(id);
@@ -956,6 +969,12 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     } finally {
       execFence.unlock();
     }
+  }
+
+  private boolean isAppliedOrRetiredLocked(String subId, int bucketId, String memberId, long ver,
+      EventDeliveryId id) {
+    long committed = store.getCommittedWatermark(subId, bucketId, memberId);
+    return ver <= committed || store.isEffectApplied(id) || !store.isPendingIntent(id);
   }
 
   /**

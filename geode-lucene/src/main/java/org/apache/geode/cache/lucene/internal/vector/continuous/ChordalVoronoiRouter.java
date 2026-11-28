@@ -682,16 +682,17 @@ public class ChordalVoronoiRouter {
     final VoronoiCell[] probeCells; // retained in FLAT_SIMD when survival guard trips for O(Kd)
                                     // periodic re-probing
     final float[] probeCentroidMatrix;
+    final boolean probeCellsExact; // true iff probeCells cover the exact current membership S
 
     RouterSnapshot(RoutingMode mode, int dimension, int subscriptionCount, String[] flatIds,
         float[] flatVectors, float[] flatThresholds, VoronoiCell[] cells, float[] centroidMatrix) {
       this(mode, dimension, subscriptionCount, flatIds, flatVectors, flatThresholds, cells,
-          centroidMatrix, null, null);
+          centroidMatrix, null, null, false);
     }
 
     RouterSnapshot(RoutingMode mode, int dimension, int subscriptionCount, String[] flatIds,
         float[] flatVectors, float[] flatThresholds, VoronoiCell[] cells, float[] centroidMatrix,
-        VoronoiCell[] probeCells, float[] probeCentroidMatrix) {
+        VoronoiCell[] probeCells, float[] probeCentroidMatrix, boolean probeCellsExact) {
       this.mode = mode;
       this.dimension = dimension;
       this.subscriptionCount = subscriptionCount;
@@ -702,11 +703,12 @@ public class ChordalVoronoiRouter {
       this.centroidMatrix = centroidMatrix;
       this.probeCells = probeCells;
       this.probeCentroidMatrix = probeCentroidMatrix;
+      this.probeCellsExact = probeCellsExact;
     }
 
     static RouterSnapshot empty(int dimension) {
       return new RouterSnapshot(RoutingMode.FLAT_SIMD, dimension, 0, new String[0], new float[0],
-          new float[0], new VoronoiCell[0], new float[0], null, null);
+          new float[0], new VoronoiCell[0], new float[0], null, null, false);
     }
   }
 
@@ -1367,7 +1369,8 @@ public class ChordalVoronoiRouter {
       offset += sz;
     }
     return new RouterSnapshot(RoutingMode.FLAT_SIMD, dim, offset, flatIds, flatVecs,
-        flatThresholds, new VoronoiCell[0], new float[0], probeCells, probeCentroids);
+        flatThresholds, new VoronoiCell[0], new float[0], probeCells, probeCentroids,
+        probeCells != null && probeCells.length > 0);
   }
 
   private void maybeRunSurvivalGuardProbe(float[] unitEmbedding, RouterSnapshot snap) {
@@ -1443,8 +1446,8 @@ public class ChordalVoronoiRouter {
       resetSurvivalGuardLocked();
       survivalGuardRecoveryCount.incrementAndGet();
       modeTransitionCount.incrementAndGet();
-      if (churnSinceLastCluster == 0 && cur.probeCells != null && cur.probeCells.length > 0
-          && cur.subscriptionCount == count) {
+      if (cur.probeCellsExact && churnSinceLastCluster == 0 && cur.probeCells != null
+          && cur.probeCells.length > 0 && cur.subscriptionCount == count) {
         subscriptionCellIndex.clear();
         for (int k = 0; k < cur.probeCells.length; k++) {
           for (String memberId : cur.probeCells[k].memberIds) {
@@ -1452,8 +1455,11 @@ public class ChordalVoronoiRouter {
           }
         }
         this.snapshot = new RouterSnapshot(RoutingMode.CHORDAL_VORONOI, cur.dimension, count,
-            null, null, null, cur.probeCells, cur.probeCentroidMatrix, null, null);
+            null, null, null, cur.probeCells, cur.probeCentroidMatrix, null, null, false);
       } else {
+        // Subscription membership S changed while latched in FLAT_SIMD (or probeCells are not
+        // exact): rebuild and atomically publish a single immutable RouterSnapshot covering ALL
+        // current subscriptions S, centroids, r_max, and cell lists before re-entering Voronoi!
         rebuildFullSnapshot(RoutingMode.CHORDAL_VORONOI);
       }
     } finally {
@@ -1780,6 +1786,7 @@ public class ChordalVoronoiRouter {
       }
       VoronoiCell[] probeCells = null;
       float[] probeCentroids = null;
+      boolean probeCellsExact = false;
       if (survivalGuardTripped && config.getSurvivalGuardReprobeInterval() > 0
           && mCrit != Integer.MAX_VALUE && count > lowerSwitchThreshold && count >= 2) {
         RouterSnapshot prev = this.snapshot;
@@ -1787,9 +1794,11 @@ public class ChordalVoronoiRouter {
             && churnSinceLastCluster > 0 && !shouldRecluster()) {
           probeCells = prev.probeCells;
           probeCentroids = prev.probeCentroidMatrix;
+          probeCellsExact = false;
         } else {
           probeCells = buildSphericalVoronoiCells(list, dim);
           probeCentroids = buildCentroidMatrix(probeCells, dim);
+          probeCellsExact = true;
           churnSinceLastCluster = 0;
           resetProbeBurstState();
         }
@@ -1797,7 +1806,8 @@ public class ChordalVoronoiRouter {
         resetProbeBurstState();
       }
       this.snapshot = new RouterSnapshot(RoutingMode.FLAT_SIMD, dim, count, flatIds, flatVecs,
-          flatThresholds, new VoronoiCell[0], new float[0], probeCells, probeCentroids);
+          flatThresholds, new VoronoiCell[0], new float[0], probeCells, probeCentroids,
+          probeCellsExact);
       return;
     }
 
