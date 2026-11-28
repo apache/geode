@@ -367,13 +367,22 @@ public class Tier0VectorRegistry {
    *
    * <p>
    * Establishes the Theorem 2(1) promotion cut linearization instant {@code t_hyd} strictly before
-   * {@code latch.countDown()}: acknowledged old-term writes (replicated to all {@code rf} backups
-   * before primary {@code recordPut}/{@code recordDestroy} and client ACK) survive up to {@code rf}
-   * chained promotions unconditionally, while any interrupted unacknowledged old-term write already
-   * replicated to promoted backup {@code B1} before the old primary crashed enters the linearized
-   * history {@code H} at {@code t_hyd} (strictly inside {@code [inv(w), +inf)}) before any
-   * post-promotion reader can acquire a snapshot or Lucene searcher cut, and survives a subsequent
-   * promotion of {@code B2} once replication/redundancy recovery delivers it to {@code B2}.
+   * {@code latch.countDown()}:
+   * <ol>
+   * <li><b>Global cross-promotion per-bucket linearizability</b> holds across up to
+   * {@code f <= rf} failures for every <i>successor-durable</i> write — unconditionally including
+   * 100% of acknowledged writes (replicated to all {@code rf} backups before primary
+   * {@code recordPut}/{@code recordDestroy} and client ACK) and partially replicated
+   * unacknowledged writes once redundancy recovery replicates {@code B1 -> B2} prior to the next
+   * failure.</li>
+   * <li><b>Ownership-term-local linearizability</b> holds within each primary term for all writes
+   * present on that primary (including partially replicated unacknowledged writes entering
+   * {@code B1}'s term history at {@code t_hyd} inside {@code [inv(w), +inf)}). Cross-term
+   * boundary: because Tier-0 reads do not perform a quorum-read fence across backups, if
+   * {@code B1} exposes a {@code B1}-only unacknowledged write and crashes strictly <i>before</i>
+   * {@code B1 -> B2} redundancy recovery completes, {@code B2} reverts cleanly to the last write
+   * durable on {@code B2}.</li>
+   * </ol>
    */
   public void completeHydration(String regionPath, String indexName, int bucketId,
       CountDownLatch latch) {

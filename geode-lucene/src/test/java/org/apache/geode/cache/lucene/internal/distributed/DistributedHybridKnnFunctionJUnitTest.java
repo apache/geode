@@ -4904,6 +4904,21 @@ public class DistributedHybridKnnFunctionJUnitTest {
       assertThat(b1Hits.get(0).getScore()).isCloseTo(scoreV2, within(1e-4f));
       assertThat(b1Hits.get(1).getScore()).isCloseTo(scoreBase, within(1e-4f));
 
+      // Explicit inter-promotion read r_1 on B1 strictly between Promotion 1 and Promotion 2
+      // (after hydrationLatch opened, before B1 crashes) confirms B1 serves (k-ov=v2, k-base=vBase)
+      // with k-del absent.
+      ResultSender<TopEntriesCollector> b1InterPromoSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(b1InterPromoSender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> b1InterCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(b1InterPromoSender).lastResult(b1InterCaptor.capture());
+      List<EntryScore<Object>> b1InterHits = b1InterCaptor.getValue().getEntries().getHits();
+      assertThat(b1InterHits).extracting(EntryScore::getKey).containsExactly("k-ov", "k-base");
+      assertThat(b1InterHits.get(0).getScore()).isCloseTo(scoreV2, within(1e-4f));
+      assertThat(b1InterHits.get(1).getScore()).isCloseTo(scoreBase, within(1e-4f));
+
       // 2. Redundancy recovery replicates B1 -> B2, then B1 crashes (afterSecondary) BEFORE Lucene
       // flushes, and B2 promotes (afterPrimary)!
       redundancyRecoveredToB2.set(true);
@@ -4944,6 +4959,159 @@ public class DistributedHybridKnnFunctionJUnitTest {
     } finally {
       allowB1HydrationFinish.countDown();
       pool.shutdownNow();
+    }
+  }
+
+  /**
+   * Verifies Theorem 2(1) v28 (R1 M1 + R2 M1) explicit ownership-term-local vs. cross-promotion
+   * rollback boundary: when an interrupted unacknowledged overwrite ({@code k-ov: v1 -> v2}) and
+   * destroy ({@code k-del -> tombstone}) reach ONLY backup {@code B1} before {@code P} crashes,
+   * an inter-promotion read {@code r_1} on {@code B1} observes the adopted {@code B1}-term state
+   * ({@code k-ov=v2, k-base=vBase}, {@code k-del} absent). If {@code B1} then crashes strictly
+   * BEFORE {@code B1 -> B2} redundancy recovery replicates those unacknowledged writes to
+   * {@code B2}, {@code B2}'s promotion read {@code r_2} cleanly reverts to the last
+   * successor-durable state on {@code B2} ({@code k-ov=v1, k-del=v1, k-base=vBase}) with zero
+   * buffer corruption or lingering stale tombstones.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void preRecoveryCrashOfB1OnlyUnackedWriteDemonstratesOwnershipTermLocalRollbackBoundary()
+      throws Exception {
+    float[] queryVec = new float[] {1.0f, 0.0f};
+    float[] v1 = new float[] {0.40f, (float) Math.sqrt(1.0 - 0.16)};
+    float[] vBase = new float[] {0.75f, (float) Math.sqrt(1.0 - 0.75 * 0.75)};
+    float[] v2 = new float[] {0.98f, (float) Math.sqrt(1.0 - 0.98 * 0.98)};
+    float scoreV1 = VectorSimilarityScorer.score(queryVec, v1, VectorSimilarityFunction.COSINE);
+    float scoreBase =
+        VectorSimilarityScorer.score(queryVec, vBase, VectorSimilarityFunction.COSINE);
+    float scoreV2 = VectorSimilarityScorer.score(queryVec, v2, VectorSimilarityFunction.COSINE);
+
+    Object[] payloadV1 = new Object[] {v1, "books"};
+    Object[] payloadBase = new Object[] {vBase, "books"};
+    Object[] payloadV2 = new Object[] {v2, "books"};
+
+    LuceneSerializer<Object[]> serializer = (idx, pair) -> {
+      Document doc = new Document();
+      doc.add(new KnnFloatVectorField(VECTOR_FIELD, (float[]) pair[0],
+          VectorSimilarityFunction.COSINE));
+      doc.add(new StringField("category", (String) pair[1], Field.Store.NO));
+      return Collections.singletonList(doc);
+    };
+
+    BucketAdvisor advisor = mock(BucketAdvisor.class);
+    when(advisor.isPrimary()).thenReturn(true);
+
+    // B1 received unacknowledged overwrite (k-ov=v2) and destroy (k-del tombstone).
+    RegionEntry reB1TombDel = mock(RegionEntry.class);
+    when(reB1TombDel.isTombstone()).thenReturn(true);
+    when(reB1TombDel.getKey()).thenReturn("k-del");
+    RegionMap regionMapB1 = mock(RegionMap.class);
+    when(regionMapB1.regionEntries()).thenReturn(Collections.singleton(reB1TombDel));
+
+    EntrySnapshot esB1Ov = mock(EntrySnapshot.class);
+    when(esB1Ov.getRawValue(true)).thenReturn(payloadV2);
+    EntrySnapshot esB1Base = mock(EntrySnapshot.class);
+    when(esB1Base.getRawValue(true)).thenReturn(payloadBase);
+
+    BucketRegion bucketB1 = mock(BucketRegion.class);
+    when(bucketB1.getId()).thenReturn(0);
+    when(bucketB1.isDestroyed()).thenReturn(false);
+    when(bucketB1.isEmpty()).thenReturn(false);
+    when(bucketB1.getBucketAdvisor()).thenReturn(advisor);
+    when(bucketB1.keySet()).thenReturn(Set.of("k-ov", "k-base"));
+    when(bucketB1.getEntry("k-ov")).thenReturn(esB1Ov);
+    when(bucketB1.getEntry("k-base")).thenReturn(esB1Base);
+    when(bucketB1.getEntry("k-del")).thenReturn(null);
+    when(bucketB1.getRegionMap()).thenReturn(regionMapB1);
+
+    // B2 NEVER received the B1-only unacked writes before B1 crashed (retains last
+    // successor-durable state: k-ov=v1, k-del=v1, k-base=vBase).
+    EntrySnapshot esB2V1 = mock(EntrySnapshot.class);
+    when(esB2V1.getRawValue(true)).thenReturn(payloadV1);
+    EntrySnapshot esB2Base = mock(EntrySnapshot.class);
+    when(esB2Base.getRawValue(true)).thenReturn(payloadBase);
+
+    BucketRegion bucketB2 = mock(BucketRegion.class);
+    when(bucketB2.getId()).thenReturn(0);
+    when(bucketB2.isDestroyed()).thenReturn(false);
+    when(bucketB2.isEmpty()).thenReturn(false);
+    when(bucketB2.getBucketAdvisor()).thenReturn(advisor);
+    when(bucketB2.keySet()).thenReturn(Set.of("k-ov", "k-del", "k-base"));
+    when(bucketB2.getEntry("k-ov")).thenReturn(esB2V1);
+    when(bucketB2.getEntry("k-del")).thenReturn(esB2V1);
+    when(bucketB2.getEntry("k-base")).thenReturn(esB2Base);
+    when(bucketB2.getRegionMap()).thenReturn(mock(RegionMap.class));
+
+    java.util.concurrent.atomic.AtomicReference<BucketRegion> activeBucketRef =
+        new java.util.concurrent.atomic.AtomicReference<>(bucketB1);
+    PartitionedRegionDataStore dataStore = mock(PartitionedRegionDataStore.class);
+    when(dataStore.getLocalBucketById(0)).thenAnswer(inv -> activeBucketRef.get());
+
+    PartitionedRegion pr = mock(PartitionedRegion.class);
+    when(pr.getFullPath()).thenReturn(REGION_PATH);
+    when(pr.getRegionService()).thenReturn(mockCache);
+    when(pr.getDataStore()).thenReturn(dataStore);
+    when(pr.isDestroyed()).thenReturn(false);
+
+    when(mockContext.getDataSet()).thenReturn(pr);
+    when(mockIndex.getRegionPath()).thenReturn(REGION_PATH);
+    when(mockIndex.getName()).thenReturn(INDEX_NAME);
+    when(mockRepoManager.getIndex()).thenReturn(mockIndex);
+
+    Tier0VectorBucketListener<String, Object[]> listener = new Tier0VectorBucketListener<>(
+        INDEX_NAME, pair -> (float[]) pair[0], pair -> Map.of("category", (String) pair[1]));
+    PartitionListener partitionListener = listener.createPartitionListener();
+    partitionListener.afterRegionCreate(pr);
+
+    try (ByteBuffersDirectory dir = new ByteBuffersDirectory();
+        IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+      IndexRepositoryImpl repo = new IndexRepositoryImpl(
+          bucketB1, writer, serializer, mockStats, bucketB1, null, "lock", mockIndex);
+      repo.update("k-ov", payloadV1);
+      repo.update("k-del", payloadV1);
+      repo.update("k-base", payloadBase);
+      repo.commitAndRefreshBlocking();
+      when(mockRepoManager.getRepositoriesByBucket(eq(mockContext), eq(false)))
+          .thenReturn(Map.of(0, repo));
+
+      HybridKnnQueryContext hybridCtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .addMetadataFilter("category", "books")
+          .build();
+
+      // 1. B1 promotes -> ownership-term-local read r_1 observes B1-only unacked writes.
+      partitionListener.afterPrimary(0);
+      ResultSender<TopEntriesCollector> r1Sender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(r1Sender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> r1Captor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(r1Sender).lastResult(r1Captor.capture());
+      List<EntryScore<Object>> r1Hits = r1Captor.getValue().getEntries().getHits();
+      assertThat(r1Hits).extracting(EntryScore::getKey).containsExactly("k-ov", "k-base");
+      assertThat(r1Hits.get(0).getScore()).isCloseTo(scoreV2, within(1e-4f));
+      assertThat(r1Hits.get(1).getScore()).isCloseTo(scoreBase, within(1e-4f));
+
+      // 2. B1 crashes strictly BEFORE B1 -> B2 redundancy recovery -> B2 promotes and cleanly
+      // serves the last successor-durable state on B2: (k-base=vBase, k-del=v1, k-ov=v1).
+      partitionListener.afterSecondary(0);
+      activeBucketRef.set(bucketB2);
+      partitionListener.afterPrimary(0);
+
+      ResultSender<TopEntriesCollector> r2Sender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(r2Sender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> r2Captor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(r2Sender).lastResult(r2Captor.capture());
+      List<EntryScore<Object>> r2Hits = r2Captor.getValue().getEntries().getHits();
+      assertThat(r2Hits).extracting(EntryScore::getKey).containsExactly("k-base", "k-del", "k-ov");
+      assertThat(r2Hits.get(0).getScore()).isCloseTo(scoreBase, within(1e-4f));
+      assertThat(r2Hits.get(1).getScore()).isCloseTo(scoreV1, within(1e-4f));
+      assertThat(r2Hits.get(2).getScore()).isCloseTo(scoreV1, within(1e-4f));
     }
   }
 

@@ -3787,7 +3787,12 @@ public class DistributedHybridKnnFunctionDistributedTest extends JUnit4CacheTest
     VM promoted1 = ds2IsPrimary ? dataStore2 : dataStore3;
     VM backup2 = ds2IsPrimary ? dataStore3 : dataStore2;
 
-    // Immediately verify promoted1 adopted BOTH unpinned old-term writes at t_hyd!
+    // Explicit inter-promotion read r_1 on promoted1 (B1) strictly between Promotion 1 and
+    // Promotion 2: confirms promoted1 owns targetBucketId with adopted state and serves strictly
+    // (kOv=v2, kBase=vBase) with kDel absent BEFORE promoted1 crashes!
+    long promoted1Gen = promoted1.invoke(() -> Tier0VectorRegistry.forCache(getCache())
+        .getOwnershipGeneration("/" + REGION_NAME, INDEX_NAME, targetBucketId));
+    assertThat(promoted1Gen).isGreaterThan(0L);
     Map<String, Float> firstPromoPathA = accessor.invoke(() -> {
       Region<String, VectorRecord> region = getCache().getRegion(REGION_NAME);
       HybridKnnQueryContext ctx = HybridKnnQueryContext
@@ -3806,8 +3811,14 @@ public class DistributedHybridKnnFunctionDistributedTest extends JUnit4CacheTest
     assertThat(firstPromoPathA.get(kOv)).isCloseTo(scoreV2, within(1e-4f));
     assertThat(firstPromoPathA.get(kBase)).isCloseTo(scoreBase, within(1e-4f));
 
-    // 2. IMMEDIATELY crash promoted1 BEFORE waiting for Lucene flush (SECOND consecutive
-    // promotion onto backup2!).
+    // Confirm backup2 (B2) already holds the successor-durable replicated entries before promoted1
+    // crashes, then IMMEDIATELY crash promoted1 BEFORE Lucene flush (SECOND consecutive promotion)!
+    boolean backup2HasDurableState = backup2.invoke(() -> {
+      PartitionedRegion pr = (PartitionedRegion) getCache().getRegion(REGION_NAME);
+      BucketRegion br = pr.getDataStore().getLocalBucketById(targetBucketId);
+      return br != null && br.getEntry(kOv) != null && br.getEntry(kDel) == null;
+    });
+    assertThat(backup2HasDurableState).isTrue();
     DistributedTestUtils.crashDistributedSystem(promoted1);
     GeodeAwaitility.await().atMost(30, TimeUnit.SECONDS)
         .untilAsserted(() -> assertThat((int) backup2.invoke(this::countLocalPrimaryBuckets))
