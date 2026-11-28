@@ -780,6 +780,19 @@ public class RvvMonotonicVectorDispatcher {
       }
       return total;
     }
+
+    synchronized long getHoldbackGapStartTimeMs(String memberId) {
+      TreeMap<Long, TailMutation> holdback = holdbackByMember.get(memberId);
+      if (holdback == null || holdback.isEmpty()) {
+        return 0L;
+      }
+      Long recorded = holdbackGapStartTimeMsByMember.get(memberId);
+      if (recorded != null && recorded > 0L) {
+        return recorded;
+      }
+      long oldestTs = holdback.firstEntry().getValue().timestamp;
+      return oldestTs > 0L ? oldestTs : 0L;
+    }
   }
 
   private static final class TailOverflowRecord {
@@ -2176,6 +2189,43 @@ public class RvvMonotonicVectorDispatcher {
   public int getHoldbackSize(int bucketId) {
     BucketState state = bucketStates.get(bucketId);
     return state == null ? 0 : state.getHoldbackSize();
+  }
+
+  /**
+   * Returns the original opening timestamp (epoch milliseconds) of the oldest open out-of-order
+   * holdback gap on {@code (bucketId, memberId)}, or {@code 0} if no holdback gap is open.
+   * Neither lower-pin admission ({@link #admitAndReplayForReconnect}) nor replicated lower-pin
+   * application ({@link #applyReplicatedLowerPin}) resets this anchor, so an open gap carries its
+   * inherited age {@code g_0 = max(0, t_0 - gapStartMs)} across {@code t_0}, requiring
+   * {@code g_0 + Delta_tot < maxHoldbackAgeMillis} to avoid age-based gap closure.
+   */
+  public long getHoldbackGapStartTimeMs(int bucketId, String memberId) {
+    if (memberId == null || memberId.isEmpty()) {
+      return 0L;
+    }
+    BucketState state = bucketStates.get(bucketId);
+    return state == null ? 0L : state.getHoldbackGapStartTimeMs(memberId);
+  }
+
+  /**
+   * Returns the inherited age {@code g_0 = max(0, nowMillis - gapStartMs)} (milliseconds) of the
+   * oldest open out-of-order holdback gap on {@code (bucketId, memberId)} as of {@code nowMillis},
+   * or {@code 0} if no holdback gap is open.
+   */
+  public long getHoldbackGapAgeMillis(int bucketId, String memberId, long nowMillis) {
+    long startMs = getHoldbackGapStartTimeMs(bucketId, memberId);
+    if (startMs <= 0L) {
+      return 0L;
+    }
+    return Math.max(0L, nowMillis - startMs);
+  }
+
+  /**
+   * Convenience overload of {@link #getHoldbackGapAgeMillis(int, String, long)} using
+   * {@link System#currentTimeMillis()}.
+   */
+  public long getHoldbackGapAgeMillis(int bucketId, String memberId) {
+    return getHoldbackGapAgeMillis(bucketId, memberId, System.currentTimeMillis());
   }
 
   public long getTailOverflowCount() {

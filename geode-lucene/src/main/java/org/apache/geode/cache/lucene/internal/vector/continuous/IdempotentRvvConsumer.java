@@ -15,6 +15,17 @@
 
 package org.apache.geode.cache.lucene.internal.vector.continuous;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -28,7 +39,9 @@ import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiConsumer;
+import java.util.zip.CRC32;
 
 /**
  * End-to-end crash-idempotent wrapper around {@link RvvClientGate} closing both client-crash
@@ -203,6 +216,31 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     default Map<EventDeliveryId, Long> getCommittedWatermarkSnapshot() {
       return Collections.emptyMap();
     }
+
+    /**
+     * Returns {@code true} when this store batches Phase-2 {@code APPLIED} durability forces across
+     * all distinct-stream matches in a single incoming RVV frame (executing one
+     * {@link #forceAppliedAndWatermarkDurability()} fsync per frame rather than per subscription).
+     */
+    default boolean isBatchedDurabilityEnabled() {
+      return false;
+    }
+
+    /**
+     * Phase-1 batched WAL durability barrier: flushes and durably forces (e.g., via
+     * {@link FileChannel#force(boolean)}) all buffered {@code PENDING} intent and received
+     * watermark records for the current incoming RVV frame strictly BEFORE releasing
+     * {@code OrderedIngressBarrier} or invoking any {@link EffectHandler} callback.
+     */
+    default void forcePendingDurability() {}
+
+    /**
+     * Phase-2 batched WAL durability barrier: flushes and durably forces (e.g., via
+     * {@link FileChannel#force(boolean)}) all buffered {@code APPLIED} ledger records (and on
+     * recovery/heartbeat paths, committed watermark records) strictly BEFORE retiring
+     * {@code PENDING} intents or releasing ACK-eligible watermarks.
+     */
+    default void forceAppliedAndWatermarkDurability() {}
   }
 
   /** Thread-safe in-memory durable-store implementation surviving simulated client restarts. */
@@ -402,12 +440,419 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     }
   }
 
+  /**
+   * Append-only, CRC32-framed file-backed {@link DurableDeliveryStore} executing real
+   * {@link FileChannel#force(boolean) FileChannel.force(true)} fsyncs at both Theorem 3(5)
+   * durability boundaries:
+   * <ol>
+   * <li><b>Phase-1 batched {@code PENDING} boundary ({@link #forcePendingDurability()})</b>:
+   * flushes and forces all buffered {@code PENDING} intents and received watermarks for an
+   * incoming multi-subscription RVV frame strictly BEFORE releasing {@code OrderedIngressBarrier}
+   * or invoking any {@link EffectHandler} callback.</li>
+   * <li><b>Phase-2 batched {@code APPLIED} boundary
+   * ({@link #forceAppliedAndWatermarkDurability()})</b>: flushes and forces all buffered
+   * {@code APPLIED} ledger records strictly BEFORE retiring {@code PENDING} intents or advancing
+   * ACK-eligible committed watermarks.</li>
+   * </ol>
+   * On restart, {@link #open(Path)} replays every valid CRC32-checked record from offset {@code 0}
+   * and truncates any torn/incomplete tail left by an abrupt mid-write crash.
+   */
+  public static class FileBackedDurableDeliveryStore extends InMemoryDurableDeliveryStore
+      implements AutoCloseable {
+    private static final byte OP_PENDING = 1;
+    private static final byte OP_APPLIED = 2;
+    private static final byte OP_RETIRED = 3;
+    private static final byte OP_RECEIVED_WM = 4;
+    private static final byte OP_COMMITTED_WM = 5;
+
+    private static final byte KEY_NULL = 0;
+    private static final byte KEY_STRING = 1;
+    private static final byte KEY_INTEGER = 2;
+    private static final byte KEY_LONG = 3;
+
+    private final Path walPath;
+    private final Object walLock = new Object();
+    private final ByteArrayOutputStream walBuffer = new ByteArrayOutputStream(8192);
+    private FileChannel channel;
+    private final AtomicLong pendingForceCount = new AtomicLong();
+    private final AtomicLong appliedForceCount = new AtomicLong();
+    private final AtomicLong walBytesWritten = new AtomicLong();
+    private final AtomicLong recordsReplayedOnOpen = new AtomicLong();
+    private volatile boolean closed;
+
+    private FileBackedDurableDeliveryStore(Path walPath, FileChannel channel,
+        long initialBytes, long replayedRecords) {
+      this.walPath = Objects.requireNonNull(walPath, "walPath must not be null");
+      this.channel = Objects.requireNonNull(channel, "channel must not be null");
+      this.walBytesWritten.set(initialBytes);
+      this.recordsReplayedOnOpen.set(replayedRecords);
+    }
+
+    /**
+     * Opens (or creates) a file-backed WAL at {@code walPath}, replaying all CRC32-valid records
+     * into memory and truncating any torn tail bytes left by a crash before the last force.
+     */
+    public static FileBackedDurableDeliveryStore open(Path walPath) throws IOException {
+      Objects.requireNonNull(walPath, "walPath must not be null");
+      FileChannel ch = FileChannel.open(walPath, StandardOpenOption.CREATE, StandardOpenOption.READ,
+          StandardOpenOption.WRITE);
+      FileBackedDurableDeliveryStore store =
+          new FileBackedDurableDeliveryStore(walPath, ch, 0L, 0L);
+      try {
+        store.replayFromChannelLocked();
+      } catch (IOException e) {
+        try {
+          ch.close();
+        } catch (IOException ignored) {
+        }
+        throw e;
+      }
+      return store;
+    }
+
+    private void replayFromChannelLocked() throws IOException {
+      long fileSize = channel.size();
+      long pos = 0L;
+      long replayed = 0L;
+      ByteBuffer header = ByteBuffer.allocate(8);
+      while (pos + 8L <= fileSize) {
+        header.clear();
+        int read = readFully(channel, header, pos);
+        if (read < 8) {
+          break;
+        }
+        header.flip();
+        int payloadLen = header.getInt();
+        int expectedCrc = header.getInt();
+        if (payloadLen <= 0 || pos + 8L + payloadLen > fileSize) {
+          break;
+        }
+        ByteBuffer payloadBuf = ByteBuffer.allocate(payloadLen);
+        int payloadRead = readFully(channel, payloadBuf, pos + 8L);
+        if (payloadRead < payloadLen) {
+          break;
+        }
+        byte[] payload = payloadBuf.array();
+        CRC32 crc = new CRC32();
+        crc.update(payload);
+        if ((int) crc.getValue() != expectedCrc) {
+          break;
+        }
+        try {
+          applyReplayedRecord(payload);
+        } catch (EOFException | IllegalArgumentException malformed) {
+          break;
+        }
+        pos += 8L + payloadLen;
+        replayed++;
+      }
+      if (pos < fileSize) {
+        channel.truncate(pos);
+      }
+      channel.position(pos);
+      walBytesWritten.set(pos);
+      recordsReplayedOnOpen.set(replayed);
+    }
+
+    private static int readFully(FileChannel ch, ByteBuffer dst, long startPos) throws IOException {
+      int total = 0;
+      long offset = startPos;
+      while (dst.hasRemaining()) {
+        int n = ch.read(dst, offset);
+        if (n < 0) {
+          break;
+        }
+        total += n;
+        offset += n;
+      }
+      return total;
+    }
+
+    private void applyReplayedRecord(byte[] payload) throws IOException {
+      DataInputStream in = new DataInputStream(new ByteArrayInputStream(payload));
+      byte op = in.readByte();
+      String subId = in.readUTF();
+      int bucketId = in.readInt();
+      String memberId = in.readUTF();
+      long regionVersion = in.readLong();
+      if (op == OP_PENDING) {
+        int entryVersion = in.readInt();
+        float score = in.readFloat();
+        long timestamp = in.readLong();
+        boolean replayedFlag = in.readBoolean();
+        Object key = readKey(in);
+        EventDeliveryId id = new EventDeliveryId(subId, bucketId, memberId, regionVersion);
+        ContinuousVectorEvent event = new ContinuousVectorEvent(subId, key, score, bucketId,
+            memberId, regionVersion, entryVersion, timestamp, replayedFlag);
+        super.stagePendingIntentIfAbsent(event, id);
+      } else if (op == OP_APPLIED) {
+        EventDeliveryId id = new EventDeliveryId(subId, bucketId, memberId, regionVersion);
+        super.markEffectAppliedIfAbsent(id);
+      } else if (op == OP_RETIRED) {
+        EventDeliveryId id = new EventDeliveryId(subId, bucketId, memberId, regionVersion);
+        super.markPendingCompleted(id);
+      } else if (op == OP_RECEIVED_WM) {
+        super.persistReceivedWatermark(subId, bucketId, memberId, regionVersion);
+      } else if (op == OP_COMMITTED_WM) {
+        super.persistCommittedWatermark(subId, bucketId, memberId, regionVersion);
+      } else {
+        throw new IllegalArgumentException("Unknown WAL op: " + op);
+      }
+    }
+
+    private static void writeKey(DataOutputStream out, Object key) throws IOException {
+      if (key == null) {
+        out.writeByte(KEY_NULL);
+      } else if (key instanceof Integer) {
+        out.writeByte(KEY_INTEGER);
+        out.writeInt((Integer) key);
+      } else if (key instanceof Long) {
+        out.writeByte(KEY_LONG);
+        out.writeLong((Long) key);
+      } else {
+        out.writeByte(KEY_STRING);
+        out.writeUTF(key.toString());
+      }
+    }
+
+    private static Object readKey(DataInputStream in) throws IOException {
+      byte tag = in.readByte();
+      if (tag == KEY_NULL) {
+        return null;
+      }
+      if (tag == KEY_INTEGER) {
+        return in.readInt();
+      }
+      if (tag == KEY_LONG) {
+        return in.readLong();
+      }
+      if (tag == KEY_STRING) {
+        return in.readUTF();
+      }
+      throw new IllegalArgumentException("Unknown WAL key tag: " + tag);
+    }
+
+    private void bufferFramedRecord(byte[] payload) {
+      CRC32 crc = new CRC32();
+      crc.update(payload);
+      int crcVal = (int) crc.getValue();
+      synchronized (walLock) {
+        if (closed) {
+          throw new IllegalStateException("WAL is closed: " + walPath);
+        }
+        try {
+          DataOutputStream hdr = new DataOutputStream(walBuffer);
+          hdr.writeInt(payload.length);
+          hdr.writeInt(crcVal);
+          walBuffer.write(payload);
+        } catch (IOException e) {
+          throw new UncheckedIOException("WAL buffer write failed: " + walPath, e);
+        }
+      }
+    }
+
+    private void bufferPendingRecord(ContinuousVectorEvent event, EventDeliveryId id) {
+      try {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(128);
+        DataOutputStream out = new DataOutputStream(baos);
+        out.writeByte(OP_PENDING);
+        out.writeUTF(id.getSubscriptionId());
+        out.writeInt(id.getBucketId());
+        out.writeUTF(id.getMemberId());
+        out.writeLong(id.getRegionVersion());
+        out.writeInt(event.getEntryVersion());
+        out.writeFloat(event.getSimilarityScore());
+        out.writeLong(event.getTimestamp());
+        out.writeBoolean(event.isReplayed());
+        writeKey(out, event.getKey());
+        out.flush();
+        bufferFramedRecord(baos.toByteArray());
+      } catch (IOException e) {
+        throw new UncheckedIOException("Failed encoding PENDING WAL record", e);
+      }
+    }
+
+    private void bufferSimpleRecord(byte op, String subId, int bucketId, String memberId,
+        long regionVersion) {
+      try {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(96);
+        DataOutputStream out = new DataOutputStream(baos);
+        out.writeByte(op);
+        out.writeUTF(subId);
+        out.writeInt(bucketId);
+        out.writeUTF(memberId);
+        out.writeLong(regionVersion);
+        out.flush();
+        bufferFramedRecord(baos.toByteArray());
+      } catch (IOException e) {
+        throw new UncheckedIOException("Failed encoding WAL record op=" + op, e);
+      }
+    }
+
+    private void flushAndForceLocked() {
+      if (closed) {
+        throw new IllegalStateException("WAL is closed: " + walPath);
+      }
+      byte[] bytes = walBuffer.toByteArray();
+      if (bytes.length > 0) {
+        ByteBuffer buf = ByteBuffer.wrap(bytes);
+        try {
+          while (buf.hasRemaining()) {
+            channel.write(buf);
+          }
+          walBytesWritten.addAndGet(bytes.length);
+          walBuffer.reset();
+        } catch (IOException e) {
+          throw new UncheckedIOException("WAL channel write failed: " + walPath, e);
+        }
+      }
+      try {
+        channel.force(true);
+      } catch (IOException e) {
+        throw new UncheckedIOException("WAL FileChannel.force(true) failed: " + walPath, e);
+      }
+    }
+
+    @Override
+    public void stagePendingIntent(ContinuousVectorEvent event, EventDeliveryId id) {
+      super.stagePendingIntent(event, id);
+      bufferPendingRecord(event, id);
+    }
+
+    @Override
+    public boolean stagePendingIntentIfAbsent(ContinuousVectorEvent event, EventDeliveryId id) {
+      boolean added = super.stagePendingIntentIfAbsent(event, id);
+      if (added) {
+        bufferPendingRecord(event, id);
+      }
+      return added;
+    }
+
+    @Override
+    public boolean markEffectAppliedIfAbsent(EventDeliveryId id) {
+      boolean added = super.markEffectAppliedIfAbsent(id);
+      if (added) {
+        bufferSimpleRecord(OP_APPLIED, id.getSubscriptionId(), id.getBucketId(), id.getMemberId(),
+            id.getRegionVersion());
+      }
+      return added;
+    }
+
+    @Override
+    public void markPendingCompleted(EventDeliveryId id) {
+      boolean wasPending = super.isPendingIntent(id);
+      super.markPendingCompleted(id);
+      if (wasPending) {
+        bufferSimpleRecord(OP_RETIRED, id.getSubscriptionId(), id.getBucketId(), id.getMemberId(),
+            id.getRegionVersion());
+      }
+    }
+
+    @Override
+    public void persistReceivedWatermark(String subscriptionId, int bucketId, String memberId,
+        long regionVersion) {
+      long prev = super.getReceivedWatermark(subscriptionId, bucketId, memberId);
+      super.persistReceivedWatermark(subscriptionId, bucketId, memberId, regionVersion);
+      if (regionVersion > prev) {
+        bufferSimpleRecord(OP_RECEIVED_WM, subscriptionId, bucketId, memberId, regionVersion);
+      }
+    }
+
+    @Override
+    public void persistCommittedWatermark(String subscriptionId, int bucketId, String memberId,
+        long regionVersion) {
+      long prev = super.getCommittedWatermark(subscriptionId, bucketId, memberId);
+      super.persistCommittedWatermark(subscriptionId, bucketId, memberId, regionVersion);
+      if (regionVersion > prev) {
+        bufferSimpleRecord(OP_COMMITTED_WM, subscriptionId, bucketId, memberId, regionVersion);
+      }
+    }
+
+    @Override
+    public boolean isBatchedDurabilityEnabled() {
+      return true;
+    }
+
+    @Override
+    public void forcePendingDurability() {
+      synchronized (walLock) {
+        flushAndForceLocked();
+        pendingForceCount.incrementAndGet();
+      }
+    }
+
+    @Override
+    public void forceAppliedAndWatermarkDurability() {
+      synchronized (walLock) {
+        flushAndForceLocked();
+        appliedForceCount.incrementAndGet();
+      }
+    }
+
+    /**
+     * Simulates an abrupt client crash ({@code SIGKILL} / power loss): drops all buffered
+     * unforced WAL bytes and closes the underlying {@link FileChannel} without flushing or calling
+     * {@code force(true)}.
+     */
+    public void simulateCrashCloseWithoutFlush() throws IOException {
+      synchronized (walLock) {
+        if (!closed) {
+          closed = true;
+          walBuffer.reset();
+          channel.close();
+        }
+      }
+    }
+
+    @Override
+    public void close() throws IOException {
+      synchronized (walLock) {
+        if (!closed) {
+          try {
+            if (walBuffer.size() > 0) {
+              flushAndForceLocked();
+            }
+          } finally {
+            closed = true;
+            channel.close();
+          }
+        }
+      }
+    }
+
+    public Path getWalPath() {
+      return walPath;
+    }
+
+    public long getPendingForceCount() {
+      return pendingForceCount.get();
+    }
+
+    public long getAppliedForceCount() {
+      return appliedForceCount.get();
+    }
+
+    public long getTotalForceCount() {
+      return pendingForceCount.get() + appliedForceCount.get();
+    }
+
+    public long getWalBytesWritten() {
+      return walBytesWritten.get();
+    }
+
+    public long getRecordsReplayedOnOpen() {
+      return recordsReplayedOnOpen.get();
+    }
+  }
+
   private final RvvClientGate gate;
   private final DurableDeliveryStore store;
   private final EffectHandler effectHandler;
   private final CrashBoundaryHook crashHook;
   private final ConcurrentHashMap<String, Object> streamStageLocks = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, ReentrantLock> streamExecutionFences =
+      new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<Integer, ReentrantReadWriteLock> sessionEpochLifecycleLocks =
       new ConcurrentHashMap<>();
   private final Set<EventDeliveryId> inFlightExecutions = ConcurrentHashMap.newKeySet();
   private final ConcurrentHashMap<Integer, AtomicLong> activeSessionEpochByBucket =
@@ -422,6 +867,18 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     }
   }
 
+  private static final class ExecutedMatch {
+    final ContinuousVectorEvent event;
+    final EventDeliveryId id;
+    final boolean appliedNow;
+
+    ExecutedMatch(ContinuousVectorEvent event, EventDeliveryId id, boolean appliedNow) {
+      this.event = event;
+      this.id = id;
+      this.appliedNow = appliedNow;
+    }
+  }
+
   private final ConcurrentHashMap<String, OrderedIngressBarrier> orderedIngressBarriers =
       new ConcurrentHashMap<>();
   private final AtomicLong effectsExecutedCount = new AtomicLong();
@@ -431,6 +888,8 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
   private final AtomicLong staleSessionEventsRejectedCount = new AtomicLong();
   private volatile BiConsumer<ContinuousVectorEvent, Long> beforeDurableStageHookForTest;
   private volatile BiConsumer<ContinuousVectorEvent, EventDeliveryId> beforeExecutionFenceHookForTest;
+  private volatile BiConsumer<ContinuousVectorEvent, EventDeliveryId> afterPhase2EpochCheckHookForTest;
+  private volatile BiConsumer<ContinuousVectorEvent, Long> afterHeartbeatEpochCheckHookForTest;
 
   public IdempotentRvvConsumer(RvvClientGate gate, DurableDeliveryStore store,
       EffectHandler effectHandler) {
@@ -457,6 +916,28 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     this.beforeExecutionFenceHookForTest = hook;
   }
 
+  /**
+   * Package/test seam invoked strictly AFTER Phase-2's final {@link #isStaleSessionEpoch} check
+   * under {@code (execFence, sessionEpochLifecycleLock.readLock(), streamStageLock)} and strictly
+   * BEFORE {@code effectHandler.apply(...)}, proving strict serialization against concurrent
+   * {@link #advanceSessionEpoch(int)}.
+   */
+  public void setAfterPhase2EpochCheckHookForTest(
+      BiConsumer<ContinuousVectorEvent, EventDeliveryId> hook) {
+    this.afterPhase2EpochCheckHookForTest = hook;
+  }
+
+  /**
+   * Package/test seam invoked strictly AFTER a heartbeat's final {@link #isStaleSessionEpoch}
+   * check under {@code (sessionEpochLifecycleLock.readLock(), streamStageLock)} and strictly BEFORE
+   * watermark persistence / {@code gate.tryAccept(hb)}, proving strict serialization against
+   * concurrent {@link #advanceSessionEpoch(int)}.
+   */
+  public void setAfterHeartbeatEpochCheckHookForTest(
+      BiConsumer<ContinuousVectorEvent, Long> hook) {
+    this.afterHeartbeatEpochCheckHookForTest = hook;
+  }
+
   public IdempotentRvvConsumer(RvvClientGate gate, DurableDeliveryStore store,
       EffectHandler effectHandler, CrashBoundaryHook crashHook) {
     this.gate = Objects.requireNonNull(gate, "gate must not be null");
@@ -467,6 +948,11 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
 
   private Object getStreamStageLock(int bucketId, String memberId) {
     return streamStageLocks.computeIfAbsent(bucketId + "|" + memberId, ignored -> new Object());
+  }
+
+  private ReentrantReadWriteLock getSessionEpochLifecycleLock(int bucketId) {
+    return sessionEpochLifecycleLocks.computeIfAbsent(bucketId,
+        ignored -> new ReentrantReadWriteLock(true));
   }
 
   private static String streamFenceKey(String subscriptionId, int bucketId, String memberId) {
@@ -512,13 +998,25 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
   }
 
   /**
-   * Atomically advances the monotonic receiver session epoch for {@code bucketId}, immediately
-   * fencing out any late heartbeats or unadmitted matches arriving on a disconnected prior
-   * session.
+   * Atomically advances the monotonic receiver session epoch for {@code bucketId} under
+   * {@code sessionEpochLifecycleLock[bucketId].writeLock()}, strictly serializing the epoch
+   * transition against every in-flight Phase-1 staging call, Phase-2 handler invocation + WAL
+   * retirement, and heartbeat watermark update (all of which hold
+   * {@code sessionEpochLifecycleLock[bucketId].readLock()}). Once this method returns, NO old
+   * worker—even one previously paused after its final {@code isStaleSessionEpoch} check—can still
+   * invoke {@code effectHandler} or advance {@code V_client}.
    */
   public long advanceSessionEpoch(int bucketId) {
-    long next = activeSessionEpochByBucket.computeIfAbsent(bucketId, ignored -> new AtomicLong(1L))
-        .incrementAndGet();
+    ReentrantReadWriteLock.WriteLock writeLock =
+        getSessionEpochLifecycleLock(bucketId).writeLock();
+    long next;
+    writeLock.lock();
+    try {
+      next = activeSessionEpochByBucket.computeIfAbsent(bucketId, ignored -> new AtomicLong(1L))
+          .incrementAndGet();
+    } finally {
+      writeLock.unlock();
+    }
     for (OrderedIngressBarrier barrier : orderedIngressBarriers.values()) {
       if (barrier.bucketId == bucketId) {
         synchronized (barrier) {
@@ -574,7 +1072,8 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
   /**
    * Returns a single-stream ordered-ingress {@link ContinuousVectorEventSink} bound to
    * {@code sessionEpoch} that assigns monotonic per-{@code (bucketId, memberId)} ingress sequence
-   * numbers and enforces synchronous Phase-1 durable admission order before any later match or
+   * numbers and enforces synchronous Phase-1 durable admission (including batched
+   * {@code FileChannel.force(true)} for multi-subscription frames) before any later match or
    * covering heartbeat can enter {@code streamStageLock}.
    */
   public ContinuousVectorEventSink createOrderedSessionSink(int bucketId, long sessionEpoch) {
@@ -594,11 +1093,39 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
 
       @Override
       public synchronized void onEventBatch(List<ContinuousVectorEvent> events) {
-        if (events != null) {
-          for (ContinuousVectorEvent event : events) {
-            if (event != null) {
-              onEvent(event);
-            }
+        if (events == null || events.isEmpty()) {
+          return;
+        }
+        String commonMember = null;
+        int commonBucket = -1;
+        boolean singleStreamFrame = true;
+        int nonNullCount = 0;
+        for (ContinuousVectorEvent event : events) {
+          if (event == null) {
+            continue;
+          }
+          nonNullCount++;
+          if (commonMember == null) {
+            commonMember = event.getMemberId();
+            commonBucket = event.getBucketId();
+          } else if (commonBucket != event.getBucketId()
+              || !commonMember.equals(event.getMemberId())) {
+            singleStreamFrame = false;
+            break;
+          }
+        }
+        if (nonNullCount == 0) {
+          return;
+        }
+        if (singleStreamFrame && nonNullCount > 1) {
+          long seq = seqByMember.computeIfAbsent(commonMember, ignored -> new AtomicLong(0L))
+              .incrementAndGet();
+          processOrderedFrameBatch(events, sessionEpoch, seq);
+          return;
+        }
+        for (ContinuousVectorEvent event : events) {
+          if (event != null) {
+            onEvent(event);
           }
         }
       }
@@ -606,12 +1133,13 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
   }
 
   /**
-   * Processes a wire frame carrying a monotonic per-{@code (bucketId, memberId, sessionEpoch)}
-   * ingress sequence {@code ingressSeq >= 1}, enforcing the client ordered-ingress durable
-   * admission invariant: frame {@code k + 1} (whether a later match {@code v + 1} or a covering
-   * watermark heartbeat {@code HB(v_h)}) cannot enter {@code streamStageLock}, durably stage,
-   * execute Phase 2, or advance {@code V_client} until frame {@code k} has completed Phase-1
-   * durable {@code PENDING} staging (or the session epoch has been invalidated by disconnect).
+   * Processes a single wire frame carrying a monotonic per-{@code (bucketId, memberId,
+   * sessionEpoch)} ingress sequence {@code ingressSeq >= 1}, enforcing the client ordered-ingress
+   * durable admission invariant: frame {@code k + 1} (whether a later match {@code v + 1} or a
+   * covering watermark heartbeat {@code HB(v_h)}) cannot enter {@code streamStageLock}, durably
+   * stage, execute Phase 2, or advance {@code V_client} until frame {@code k} has completed Phase-1
+   * durable {@code PENDING} staging + {@link DurableDeliveryStore#forcePendingDurability()} (or the
+   * session epoch has been invalidated by disconnect).
    */
   public boolean processOrderedFrame(ContinuousVectorEvent event, long sessionEpoch,
       long ingressSeq) {
@@ -660,10 +1188,13 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
       return accepted;
     }
 
-    // Complete Phase-1 durable PENDING staging strictly BEFORE releasing the ingress turn for
-    // frame ingressSeq + 1; if staging throws (e.g., pre-stage crash), do NOT advance the ingress
-    // turn so no later match or heartbeat can overtake the unstaged frame!
+    // Complete Phase-1 durable PENDING staging + WAL force strictly BEFORE releasing the ingress
+    // turn for frame ingressSeq + 1; if staging throws (e.g., pre-stage crash), do NOT advance the
+    // ingress turn so no later match or heartbeat can overtake the unstaged frame!
     EventDeliveryId staged = stagePendingIntent(event, sessionEpoch);
+    if (staged != null) {
+      store.forcePendingDurability();
+    }
     synchronized (barrier) {
       if (barrier.nextExpectedSeq == ingressSeq) {
         barrier.nextExpectedSeq = ingressSeq + 1L;
@@ -674,6 +1205,95 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
       return false;
     }
     return executeStagedPhase2(event, staged, sessionEpoch);
+  }
+
+  /**
+   * Processes a multi-subscription wire frame (up to {@code M} matching subscriptions for a
+   * single {@code (bucketId, memberId)} mutation plus optional trailing watermark heartbeat) under
+   * {@code OrderedIngressBarrier}: stages all non-heartbeat {@code PENDING} intents in the frame,
+   * executes ONE batched {@link DurableDeliveryStore#forcePendingDurability()} fsync strictly
+   * BEFORE releasing {@code OrderedIngressBarrier} or invoking any callback, executes effects, and
+   * executes ONE batched {@link DurableDeliveryStore#forceAppliedAndWatermarkDurability()} fsync
+   * strictly BEFORE retiring {@code PENDING} intents or advancing committed watermarks.
+   */
+  public int processOrderedFrameBatch(List<ContinuousVectorEvent> events, long sessionEpoch,
+      long ingressSeq) {
+    Objects.requireNonNull(events, "events must not be null");
+    if (ingressSeq <= 0L) {
+      throw new IllegalArgumentException("ingressSeq must be > 0, got: " + ingressSeq);
+    }
+    ContinuousVectorEvent firstNonNull = null;
+    for (ContinuousVectorEvent ev : events) {
+      if (ev != null) {
+        firstNonNull = ev;
+        break;
+      }
+    }
+    if (firstNonNull == null) {
+      return 0;
+    }
+    int bucketId = firstNonNull.getBucketId();
+    String memberId = firstNonNull.getMemberId();
+    String barrierKey = bucketId + "|" + memberId + "|" + sessionEpoch;
+    OrderedIngressBarrier barrier = orderedIngressBarriers.computeIfAbsent(barrierKey,
+        ignored -> new OrderedIngressBarrier(bucketId));
+
+    synchronized (barrier) {
+      while (barrier.nextExpectedSeq < ingressSeq && !isStaleSessionEpoch(bucketId, sessionEpoch)) {
+        try {
+          barrier.wait();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          return 0;
+        }
+      }
+      if (isStaleSessionEpoch(bucketId, sessionEpoch)) {
+        staleSessionEventsRejectedCount.incrementAndGet();
+        return 0;
+      }
+      if (barrier.nextExpectedSeq > ingressSeq) {
+        deduplicatedEffectsCount.incrementAndGet();
+        return 0;
+      }
+    }
+
+    BiConsumer<ContinuousVectorEvent, Long> preStageHook = this.beforeDurableStageHookForTest;
+    if (preStageHook != null) {
+      preStageHook.accept(firstNonNull, ingressSeq);
+    }
+
+    // Phase 1: Stage every match in the frame and execute ONE batched PENDING WAL force strictly
+    // BEFORE releasing OrderedIngressBarrier or executing any callback.
+    List<ContinuousVectorEvent> eligible = new ArrayList<>(events.size());
+    boolean stagedAnyMatch = false;
+    for (ContinuousVectorEvent event : events) {
+      if (event == null) {
+        continue;
+      }
+      if (isStaleSessionEpoch(event.getBucketId(), sessionEpoch)) {
+        staleSessionEventsRejectedCount.incrementAndGet();
+        continue;
+      }
+      if (!event.isHeartbeat()) {
+        if (stagePendingIntent(event, sessionEpoch) == null) {
+          continue;
+        }
+        stagedAnyMatch = true;
+      }
+      eligible.add(event);
+    }
+    if (stagedAnyMatch) {
+      store.forcePendingDurability();
+    }
+
+    synchronized (barrier) {
+      if (barrier.nextExpectedSeq == ingressSeq) {
+        barrier.nextExpectedSeq = ingressSeq + 1L;
+        barrier.notifyAll();
+      }
+    }
+
+    return executeStagedBatchPhase2(eligible, sessionEpoch);
   }
 
   private boolean isStaleSessionEpoch(int bucketId, long sessionEpoch) {
@@ -700,7 +1320,8 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
   }
 
   /**
-   * Session-epoch fenced variant of {@link #stagePendingIntent(ContinuousVectorEvent)}; rejects
+   * Session-epoch fenced variant of {@link #stagePendingIntent(ContinuousVectorEvent)}; acquires
+   * {@code sessionEpochLifecycleLock[bucketId].readLock()} then {@code streamStageLock} and rejects
    * events tagged with a stale {@code sessionEpoch != activeSessionEpoch(bucketId)} before staging.
    */
   public EventDeliveryId stagePendingIntent(ContinuousVectorEvent event, long sessionEpoch) {
@@ -713,30 +1334,40 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     int bucketId = event.getBucketId();
     String memberId = event.getMemberId();
     long ver = event.getRegionVersion();
-    synchronized (getStreamStageLock(bucketId, memberId)) {
-      if (isStaleSessionEpoch(bucketId, sessionEpoch)) {
-        staleSessionEventsRejectedCount.incrementAndGet();
-        return null;
+    ReentrantReadWriteLock.ReadLock epochReadLock =
+        getSessionEpochLifecycleLock(bucketId).readLock();
+    epochReadLock.lock();
+    try {
+      synchronized (getStreamStageLock(bucketId, memberId)) {
+        if (isStaleSessionEpoch(bucketId, sessionEpoch)) {
+          staleSessionEventsRejectedCount.incrementAndGet();
+          return null;
+        }
+        long committed = store.getCommittedWatermark(subId, bucketId, memberId);
+        if (ver <= committed || store.isEffectApplied(id) || store.isPendingIntent(id)) {
+          return id;
+        }
+        if (crashHook != null) {
+          crashHook.onBoundary(CrashPhase.BEFORE_DURABLE_PENDING_STAGE, event, id);
+        }
+        if (store.stagePendingIntentIfAbsent(event, id)) {
+          durableAdmissionsCount.incrementAndGet();
+        }
+        store.persistReceivedWatermark(subId, bucketId, memberId, ver);
       }
-      long committed = store.getCommittedWatermark(subId, bucketId, memberId);
-      if (ver <= committed || store.isEffectApplied(id) || store.isPendingIntent(id)) {
-        return id;
-      }
-      if (crashHook != null) {
-        crashHook.onBoundary(CrashPhase.BEFORE_DURABLE_PENDING_STAGE, event, id);
-      }
-      if (store.stagePendingIntentIfAbsent(event, id)) {
-        durableAdmissionsCount.incrementAndGet();
-      }
-      store.persistReceivedWatermark(subId, bucketId, memberId, ver);
+      return id;
+    } finally {
+      epochReadLock.unlock();
     }
-    return id;
   }
 
   /**
    * Processes a FIFO batch of received {@link ContinuousVectorEvent}s by sequentially staging every
-   * non-heartbeat match intent into durable {@code PENDING} state before executing side effects or
-   * advancing committed watermarks for any later match or trailing heartbeat in the batch.
+   * non-heartbeat match intent into durable {@code PENDING} state, executing ONE batched
+   * {@link DurableDeliveryStore#forcePendingDurability()} fsync before invoking any side effect or
+   * trailing heartbeat, executing side effects, and executing ONE batched
+   * {@link DurableDeliveryStore#forceAppliedAndWatermarkDurability()} fsync before retiring
+   * {@code PENDING} intents and advancing committed watermarks.
    *
    * @return number of first-time match effects / heartbeats processed.
    */
@@ -751,6 +1382,7 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
   public int processEventBatch(List<ContinuousVectorEvent> events, long sessionEpoch) {
     Objects.requireNonNull(events, "events must not be null");
     List<ContinuousVectorEvent> eligible = new ArrayList<>(events.size());
+    boolean stagedAnyMatch = false;
     for (ContinuousVectorEvent event : events) {
       if (event == null) {
         continue;
@@ -763,16 +1395,103 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
         if (stagePendingIntent(event, sessionEpoch) == null) {
           continue;
         }
+        stagedAnyMatch = true;
       }
       eligible.add(event);
     }
+    if (stagedAnyMatch) {
+      store.forcePendingDurability();
+    }
+    return executeStagedBatchPhase2(eligible, sessionEpoch);
+  }
+
+  private int executeStagedBatchPhase2(List<ContinuousVectorEvent> eligible, long sessionEpoch) {
+    if (!store.isBatchedDurabilityEnabled()) {
+      int processed = 0;
+      for (ContinuousVectorEvent event : eligible) {
+        if (event.isHeartbeat()) {
+          if (processEvent(event, sessionEpoch)) {
+            processed++;
+          }
+        } else if (executeStagedPhase2(event, EventDeliveryId.fromEvent(event), sessionEpoch)) {
+          processed++;
+        }
+      }
+      return processed;
+    }
     int processed = 0;
+    List<ExecutedMatch> executedRun = new ArrayList<>(Math.min(eligible.size(), 64));
+    Set<String> seenStreamsInRun = new HashSet<>();
     for (ContinuousVectorEvent event : eligible) {
-      if (processEvent(event, sessionEpoch)) {
-        processed++;
+      if (event.isHeartbeat()) {
+        flushExecutedMatchRun(executedRun);
+        seenStreamsInRun.clear();
+        if (processEvent(event, sessionEpoch)) {
+          processed++;
+        }
+        continue;
+      }
+      String streamKey =
+          streamFenceKey(event.getSubscriptionId(), event.getBucketId(), event.getMemberId());
+      if (!seenStreamsInRun.add(streamKey)) {
+        flushExecutedMatchRun(executedRun);
+        seenStreamsInRun.clear();
+        seenStreamsInRun.add(streamKey);
+      }
+      EventDeliveryId id = EventDeliveryId.fromEvent(event);
+      ExecutedMatch exec = executeStagedPhase2BeforeForce(event, id, sessionEpoch);
+      if (exec != null) {
+        executedRun.add(exec);
+        if (exec.appliedNow) {
+          processed++;
+        }
       }
     }
+    flushExecutedMatchRun(executedRun);
     return processed;
+  }
+
+  private void flushExecutedMatchRun(List<ExecutedMatch> executedRun) {
+    if (executedRun.isEmpty()) {
+      return;
+    }
+    // Phase-2 batched durability barrier: ONE FileChannel.force(true) making ALL APPLIED records
+    // in this multi-subscription frame durable strictly BEFORE Window B / PENDING retirement /
+    // committed watermark advance / server ACK.
+    store.forceAppliedAndWatermarkDurability();
+    try {
+      for (ExecutedMatch exec : executedRun) {
+        if (crashHook != null) {
+          crashHook.onBoundary(CrashPhase.AFTER_EFFECT_BEFORE_WATERMARK_COMMIT, exec.event,
+              exec.id);
+        }
+        String subId = exec.event.getSubscriptionId();
+        int bucketId = exec.event.getBucketId();
+        String memberId = exec.event.getMemberId();
+        long ver = exec.event.getRegionVersion();
+        ReentrantLock execFence = getStreamExecutionFence(subId, bucketId, memberId);
+        execFence.lock();
+        try {
+          synchronized (getStreamStageLock(bucketId, memberId)) {
+            store.markPendingCompleted(exec.id);
+            long lowestPending = store.getLowestPendingVersion(subId, bucketId, memberId);
+            if (lowestPending > ver) {
+              long prevCommitted = store.getCommittedWatermark(subId, bucketId, memberId);
+              long committed =
+                  advanceContiguousCommittedWatermarkLocked(subId, bucketId, memberId, ver);
+              gate.tryAccept(exec.event);
+              if (committed > prevCommitted && committed > ver) {
+                gate.restoreHighWaterVersion(subId, bucketId, memberId, committed);
+              }
+            }
+          }
+        } finally {
+          execFence.unlock();
+        }
+      }
+    } finally {
+      executedRun.clear();
+    }
   }
 
   /**
@@ -788,9 +1507,10 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
   }
 
   /**
-   * Session-epoch fenced variant of {@link #processEvent(ContinuousVectorEvent)}; rejects any
-   * match or covering heartbeat whose {@code sessionEpoch} does not match the active epoch for
-   * {@code event.getBucketId()} under {@code streamStageLock}.
+   * Session-epoch fenced variant of {@link #processEvent(ContinuousVectorEvent)}; holds
+   * {@code sessionEpochLifecycleLock[bucketId].readLock()} across epoch verification and watermark
+   * / staging operations so concurrent {@link #advanceSessionEpoch(int)} strictly serializes with
+   * both heartbeat admission and Phase-2 handler invocation.
    */
   public boolean processEvent(ContinuousVectorEvent event, long sessionEpoch) {
     Objects.requireNonNull(event, "event must not be null");
@@ -800,95 +1520,130 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     Object streamLock = getStreamStageLock(bucketId, memberId);
 
     if (event.isHeartbeat()) {
-      synchronized (streamLock) {
-        if (isStaleSessionEpoch(bucketId, sessionEpoch)) {
-          staleSessionEventsRejectedCount.incrementAndGet();
-          return false;
-        }
-        Collection<String> subs = gate.getActiveSubscriptionIds();
-        if (subs.isEmpty()) {
-          subs = store.getTrackedSubscriptions(bucketId, memberId);
-        }
-        boolean blockedByPending = false;
-        Map<String, Long> safeGateAdvances = null;
-        for (String subId : subs) {
-          store.persistReceivedWatermark(subId, bucketId, memberId, ver);
-          long lowestPending = store.getLowestPendingVersion(subId, bucketId, memberId);
-          long safeCommit =
-              (lowestPending == Long.MAX_VALUE) ? ver : Math.min(ver, lowestPending - 1L);
-          if (safeCommit > store.getCommittedWatermark(subId, bucketId, memberId)) {
-            store.persistCommittedWatermark(subId, bucketId, memberId, safeCommit);
+      ReentrantReadWriteLock.ReadLock epochReadLock =
+          getSessionEpochLifecycleLock(bucketId).readLock();
+      epochReadLock.lock();
+      try {
+        boolean committedAdvanced = false;
+        boolean result;
+        synchronized (streamLock) {
+          if (isStaleSessionEpoch(bucketId, sessionEpoch)) {
+            staleSessionEventsRejectedCount.incrementAndGet();
+            return false;
           }
-          if (lowestPending <= ver) {
-            blockedByPending = true;
+          BiConsumer<ContinuousVectorEvent, Long> postCheckHbHook =
+              this.afterHeartbeatEpochCheckHookForTest;
+          if (postCheckHbHook != null) {
+            postCheckHbHook.accept(event, sessionEpoch);
           }
-          if (safeCommit > 0L) {
-            if (safeGateAdvances == null) {
-              safeGateAdvances = new HashMap<>();
+          Collection<String> subs = gate.getActiveSubscriptionIds();
+          if (subs.isEmpty()) {
+            subs = store.getTrackedSubscriptions(bucketId, memberId);
+          }
+          boolean blockedByPending = false;
+          Map<String, Long> safeGateAdvances = null;
+          for (String subId : subs) {
+            store.persistReceivedWatermark(subId, bucketId, memberId, ver);
+            long lowestPending = store.getLowestPendingVersion(subId, bucketId, memberId);
+            long safeCommit =
+                (lowestPending == Long.MAX_VALUE) ? ver : Math.min(ver, lowestPending - 1L);
+            if (safeCommit > store.getCommittedWatermark(subId, bucketId, memberId)) {
+              store.persistCommittedWatermark(subId, bucketId, memberId, safeCommit);
+              committedAdvanced = true;
             }
-            safeGateAdvances.put(subId, safeCommit);
-          }
-        }
-        if (blockedByPending) {
-          if (safeGateAdvances != null) {
-            for (Map.Entry<String, Long> e : safeGateAdvances.entrySet()) {
-              gate.restoreHighWaterVersion(e.getKey(), bucketId, memberId, e.getValue());
+            if (lowestPending <= ver) {
+              blockedByPending = true;
+            }
+            if (safeCommit > 0L) {
+              if (safeGateAdvances == null) {
+                safeGateAdvances = new HashMap<>();
+              }
+              safeGateAdvances.put(subId, safeCommit);
             }
           }
-          return true;
+          if (blockedByPending) {
+            if (safeGateAdvances != null) {
+              for (Map.Entry<String, Long> e : safeGateAdvances.entrySet()) {
+                gate.restoreHighWaterVersion(e.getKey(), bucketId, memberId, e.getValue());
+              }
+            }
+            result = true;
+          } else {
+            result = gate.tryAccept(event);
+          }
         }
-        return gate.tryAccept(event);
+        if (committedAdvanced) {
+          store.forceAppliedAndWatermarkDurability();
+        }
+        return result;
+      } finally {
+        epochReadLock.unlock();
       }
     }
 
     EventDeliveryId id = EventDeliveryId.fromEvent(event);
     String subId = event.getSubscriptionId();
     // Phase 1: Atomic durable admission check over sessionEpoch + committed + applied + pending
-    // state AND WAL staging inside ONE streamStageLock (no unlocked RvvClientGate pre-check).
-    synchronized (streamLock) {
-      if (isStaleSessionEpoch(bucketId, sessionEpoch)) {
-        staleSessionEventsRejectedCount.incrementAndGet();
-        return false;
-      }
-      long committed = store.getCommittedWatermark(subId, bucketId, memberId);
-      if (ver <= committed || store.isEffectApplied(id)) {
-        deduplicatedEffectsCount.incrementAndGet();
-        store.markPendingCompleted(id);
-        long lowestPending = store.getLowestPendingVersion(subId, bucketId, memberId);
-        if (lowestPending > ver) {
-          long updated = advanceContiguousCommittedWatermarkLocked(subId, bucketId, memberId, ver);
-          gate.restoreHighWaterVersion(subId, bucketId, memberId, updated);
-        }
-        return false;
-      }
-
-      if (store.isPendingIntent(id)) {
-        if (inFlightExecutions.contains(id)) {
-          deduplicatedEffectsCount.incrementAndGet();
+    // state AND WAL staging inside (sessionEpochLifecycleLock.readLock(), streamStageLock).
+    boolean stagedNow = false;
+    ReentrantReadWriteLock.ReadLock epochReadLock =
+        getSessionEpochLifecycleLock(bucketId).readLock();
+    epochReadLock.lock();
+    try {
+      synchronized (streamLock) {
+        if (isStaleSessionEpoch(bucketId, sessionEpoch)) {
+          staleSessionEventsRejectedCount.incrementAndGet();
           return false;
         }
-      } else {
-        if (crashHook != null) {
-          crashHook.onBoundary(CrashPhase.BEFORE_DURABLE_PENDING_STAGE, event, id);
+        long committed = store.getCommittedWatermark(subId, bucketId, memberId);
+        if (ver <= committed || store.isEffectApplied(id)) {
+          deduplicatedEffectsCount.incrementAndGet();
+          store.markPendingCompleted(id);
+          long lowestPending = store.getLowestPendingVersion(subId, bucketId, memberId);
+          if (lowestPending > ver) {
+            long updated = advanceContiguousCommittedWatermarkLocked(subId, bucketId, memberId,
+                ver);
+            gate.restoreHighWaterVersion(subId, bucketId, memberId, updated);
+          }
+          return false;
         }
-        if (store.stagePendingIntentIfAbsent(event, id)) {
-          durableAdmissionsCount.incrementAndGet();
+
+        if (store.isPendingIntent(id)) {
+          if (inFlightExecutions.contains(id)) {
+            deduplicatedEffectsCount.incrementAndGet();
+            return false;
+          }
+        } else {
+          if (crashHook != null) {
+            crashHook.onBoundary(CrashPhase.BEFORE_DURABLE_PENDING_STAGE, event, id);
+          }
+          if (store.stagePendingIntentIfAbsent(event, id)) {
+            durableAdmissionsCount.incrementAndGet();
+            stagedNow = true;
+          }
         }
+        store.persistReceivedWatermark(subId, bucketId, memberId, ver);
       }
-      store.persistReceivedWatermark(subId, bucketId, memberId, ver);
+      if (stagedNow) {
+        store.forcePendingDurability();
+      }
+    } finally {
+      epochReadLock.unlock();
     }
 
     return executeStagedPhase2(event, id, sessionEpoch);
   }
 
   /**
-   * Phase 2 execution under the per-stream execution/recovery fence {@code streamExecutionFences}:
-   * serializes handler execution against both later versions on the same stream and
-   * reconnect/restart recovery, drains any earlier unapplied {@code PENDING} intents in ascending
-   * {@link EventDeliveryId} order, and explicitly rechecks BOTH
-   * {@link #isStaleSessionEpoch(int, long)} AND
-   * {@link #isAppliedOrRetiredLocked(String, int, String, long, EventDeliveryId)} under
-   * {@code (execFence, streamStageLock)} before invoking {@code effectHandler}.
+   * Phase 2 execution under the strict lock hierarchy {@code streamExecutionFences ->
+   * sessionEpochLifecycleLock[bucketId].readLock() -> streamStageLock}: serializes handler
+   * execution against both later versions on the same stream, reconnect/restart recovery, AND
+   * concurrent {@link #advanceSessionEpoch(int)} (which requires
+   * {@code sessionEpochLifecycleLock[bucketId].writeLock()}), drains any earlier unapplied
+   * {@code PENDING} intents in ascending {@link EventDeliveryId} order, and explicitly rechecks
+   * BOTH {@link #isStaleSessionEpoch(int, long)} AND
+   * {@link #isAppliedOrRetiredLocked(String, int, String, long, EventDeliveryId)} before invoking
+   * {@code effectHandler}.
    */
   private boolean executeStagedPhase2(ContinuousVectorEvent event, EventDeliveryId id,
       long sessionEpoch) {
@@ -906,65 +1661,156 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     ReentrantLock execFence = getStreamExecutionFence(subId, bucketId, memberId);
     execFence.lock();
     try {
-      // Enforce strictly ascending per-stream handler execution order inside streamExecutionFences:
-      // drain any earlier unapplied PENDING intents (< ver) in ascending EventDeliveryId order
-      // BEFORE executing this intent so a racing staged v+1 can never invoke effectHandler ahead
-      // of pending v (even across disconnect/recovery).
-      if (!drainPendingBeforeLocked(streamLock, subId, bucketId, memberId, ver, sessionEpoch)) {
-        return false;
-      }
-      synchronized (streamLock) {
-        if (isStaleSessionEpoch(bucketId, sessionEpoch)) {
-          staleSessionEventsRejectedCount.incrementAndGet();
+      ReentrantReadWriteLock.ReadLock epochReadLock =
+          getSessionEpochLifecycleLock(bucketId).readLock();
+      epochReadLock.lock();
+      try {
+        // Enforce strictly ascending per-stream handler execution order inside
+        // (streamExecutionFences, sessionEpochLifecycleLock.readLock()): drain any earlier
+        // unapplied PENDING intents (< ver) in ascending EventDeliveryId order BEFORE executing
+        // this intent so a racing staged v+1 can never invoke effectHandler ahead of pending v.
+        if (!drainPendingBeforeLocked(streamLock, subId, bucketId, memberId, ver, sessionEpoch)) {
           return false;
         }
-        if (isAppliedOrRetiredLocked(subId, bucketId, memberId, ver, id)) {
-          deduplicatedEffectsCount.incrementAndGet();
-          if (ver <= store.getCommittedWatermark(subId, bucketId, memberId)
-              || store.isEffectApplied(id)) {
-            store.markPendingCompleted(id);
-            long lowestPending = store.getLowestPendingVersion(subId, bucketId, memberId);
-            if (lowestPending > ver) {
-              long updated =
-                  advanceContiguousCommittedWatermarkLocked(subId, bucketId, memberId, ver);
-              gate.restoreHighWaterVersion(subId, bucketId, memberId, updated);
+        synchronized (streamLock) {
+          if (isStaleSessionEpoch(bucketId, sessionEpoch)) {
+            staleSessionEventsRejectedCount.incrementAndGet();
+            return false;
+          }
+          if (isAppliedOrRetiredLocked(subId, bucketId, memberId, ver, id)) {
+            deduplicatedEffectsCount.incrementAndGet();
+            if (ver <= store.getCommittedWatermark(subId, bucketId, memberId)
+                || store.isEffectApplied(id)) {
+              store.markPendingCompleted(id);
+              long lowestPending = store.getLowestPendingVersion(subId, bucketId, memberId);
+              if (lowestPending > ver) {
+                long updated =
+                    advanceContiguousCommittedWatermarkLocked(subId, bucketId, memberId, ver);
+                gate.restoreHighWaterVersion(subId, bucketId, memberId, updated);
+              }
+            }
+            return false;
+          }
+          inFlightExecutions.add(id);
+        }
+
+        boolean appliedNow;
+        try {
+          BiConsumer<ContinuousVectorEvent, EventDeliveryId> postCheckHook =
+              this.afterPhase2EpochCheckHookForTest;
+          if (postCheckHook != null) {
+            postCheckHook.accept(event, id);
+          }
+          if (crashHook != null) {
+            crashHook.onBoundary(CrashPhase.AFTER_WATERMARK_PERSIST_BEFORE_EFFECT, event, id);
+          }
+
+          appliedNow = executeIdempotentlyLocked(event, id);
+
+          // Phase-2 durability boundary: force APPLIED ledger record strictly BEFORE Window B /
+          // PENDING retirement / committed watermark advancement.
+          store.forceAppliedAndWatermarkDurability();
+
+          // Window B: crash-hook point right after effect+ledger force, BEFORE committed watermark
+          if (crashHook != null) {
+            crashHook.onBoundary(CrashPhase.AFTER_EFFECT_BEFORE_WATERMARK_COMMIT, event, id);
+          }
+        } finally {
+          inFlightExecutions.remove(id);
+        }
+
+        synchronized (streamLock) {
+          store.markPendingCompleted(id);
+          long lowestPending = store.getLowestPendingVersion(subId, bucketId, memberId);
+          if (lowestPending > ver) {
+            long prevCommitted = store.getCommittedWatermark(subId, bucketId, memberId);
+            long committed =
+                advanceContiguousCommittedWatermarkLocked(subId, bucketId, memberId, ver);
+            gate.tryAccept(event);
+            if (committed > prevCommitted && committed > ver) {
+              gate.restoreHighWaterVersion(subId, bucketId, memberId, committed);
             }
           }
-          return false;
-        }
-        inFlightExecutions.add(id);
-      }
-
-      boolean appliedNow;
-      try {
-        if (crashHook != null) {
-          crashHook.onBoundary(CrashPhase.AFTER_WATERMARK_PERSIST_BEFORE_EFFECT, event, id);
-        }
-
-        appliedNow = executeIdempotentlyLocked(event, id);
-
-        // Window B: crash-hook point right after effect+ledger execution, BEFORE committed
-        // watermark
-        if (crashHook != null) {
-          crashHook.onBoundary(CrashPhase.AFTER_EFFECT_BEFORE_WATERMARK_COMMIT, event, id);
+          return appliedNow;
         }
       } finally {
-        inFlightExecutions.remove(id);
+        epochReadLock.unlock();
       }
+    } finally {
+      execFence.unlock();
+    }
+  }
 
-      synchronized (streamLock) {
-        store.markPendingCompleted(id);
-        long lowestPending = store.getLowestPendingVersion(subId, bucketId, memberId);
-        if (lowestPending > ver) {
-          long prevCommitted = store.getCommittedWatermark(subId, bucketId, memberId);
-          long committed =
-              advanceContiguousCommittedWatermarkLocked(subId, bucketId, memberId, ver);
-          gate.tryAccept(event);
-          if (committed > prevCommitted && committed > ver) {
-            gate.restoreHighWaterVersion(subId, bucketId, memberId, committed);
-          }
+  /**
+   * Batched Phase-2 execution helper: executes {@code effectHandler} and appends {@code APPLIED}
+   * under {@code (execFence, sessionEpochLifecycleLock.readLock())}, deferring the single batched
+   * {@link DurableDeliveryStore#forceAppliedAndWatermarkDurability()} and {@code PENDING}
+   * retirement to {@link #flushExecutedMatchRun(List)} across all distinct-stream matches in the
+   * frame.
+   */
+  private ExecutedMatch executeStagedPhase2BeforeForce(ContinuousVectorEvent event,
+      EventDeliveryId id, long sessionEpoch) {
+    String subId = event.getSubscriptionId();
+    int bucketId = event.getBucketId();
+    String memberId = event.getMemberId();
+    long ver = event.getRegionVersion();
+    Object streamLock = getStreamStageLock(bucketId, memberId);
+
+    BiConsumer<ContinuousVectorEvent, EventDeliveryId> preFenceHook =
+        this.beforeExecutionFenceHookForTest;
+    if (preFenceHook != null) {
+      preFenceHook.accept(event, id);
+    }
+    ReentrantLock execFence = getStreamExecutionFence(subId, bucketId, memberId);
+    execFence.lock();
+    try {
+      ReentrantReadWriteLock.ReadLock epochReadLock =
+          getSessionEpochLifecycleLock(bucketId).readLock();
+      epochReadLock.lock();
+      try {
+        if (!drainPendingBeforeLocked(streamLock, subId, bucketId, memberId, ver, sessionEpoch)) {
+          return null;
         }
-        return appliedNow;
+        synchronized (streamLock) {
+          if (isStaleSessionEpoch(bucketId, sessionEpoch)) {
+            staleSessionEventsRejectedCount.incrementAndGet();
+            return null;
+          }
+          if (isAppliedOrRetiredLocked(subId, bucketId, memberId, ver, id)) {
+            deduplicatedEffectsCount.incrementAndGet();
+            if (ver <= store.getCommittedWatermark(subId, bucketId, memberId)
+                || store.isEffectApplied(id)) {
+              store.markPendingCompleted(id);
+              long lowestPending = store.getLowestPendingVersion(subId, bucketId, memberId);
+              if (lowestPending > ver) {
+                long updated =
+                    advanceContiguousCommittedWatermarkLocked(subId, bucketId, memberId, ver);
+                gate.restoreHighWaterVersion(subId, bucketId, memberId, updated);
+              }
+            }
+            return null;
+          }
+          inFlightExecutions.add(id);
+        }
+
+        boolean appliedNow;
+        try {
+          BiConsumer<ContinuousVectorEvent, EventDeliveryId> postCheckHook =
+              this.afterPhase2EpochCheckHookForTest;
+          if (postCheckHook != null) {
+            postCheckHook.accept(event, id);
+          }
+          if (crashHook != null) {
+            crashHook.onBoundary(CrashPhase.AFTER_WATERMARK_PERSIST_BEFORE_EFFECT, event, id);
+          }
+
+          appliedNow = executeIdempotentlyLocked(event, id);
+        } finally {
+          inFlightExecutions.remove(id);
+        }
+        return new ExecutedMatch(event, id, appliedNow);
+      } finally {
+        epochReadLock.unlock();
       }
     } finally {
       execFence.unlock();
@@ -980,9 +1826,10 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
   /**
    * Executes and retires every earlier durable {@code PENDING} intent
    * ({@code pendingVersion < targetVersion}) on {@code (subId, bucketId, memberId)} in strictly
-   * ascending {@link EventDeliveryId} order while holding the stream's execution fence, ensuring
-   * handler invocations never occur out of version order when a later staged intent acquires
-   * {@code execFence} ahead of an earlier pending intent.
+   * ascending {@link EventDeliveryId} order while holding the stream's execution fence and
+   * {@code sessionEpochLifecycleLock[bucketId].readLock()}, ensuring handler invocations never
+   * occur out of version order when a later staged intent acquires {@code execFence} ahead of an
+   * earlier pending intent.
    *
    * @return {@code true} if the current {@code sessionEpoch} remains active and the caller may
    *         proceed to execute {@code targetVersion}; {@code false} if the session became stale.
@@ -1044,6 +1891,7 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
           crashHook.onBoundary(CrashPhase.AFTER_WATERMARK_PERSIST_BEFORE_EFFECT, prevEv, prevId);
         }
         executeIdempotentlyLocked(prevEv, prevId);
+        store.forceAppliedAndWatermarkDurability();
         if (crashHook != null) {
           crashHook.onBoundary(CrashPhase.AFTER_EFFECT_BEFORE_WATERMARK_COMMIT, prevEv, prevId);
         }
@@ -1121,6 +1969,7 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     }
     if (recovered > 0) {
       recoveredPendingCount.addAndGet(recovered);
+      store.forceAppliedAndWatermarkDurability();
     }
 
     // Also restore committed watermarks for streams with no remaining pending intents (including

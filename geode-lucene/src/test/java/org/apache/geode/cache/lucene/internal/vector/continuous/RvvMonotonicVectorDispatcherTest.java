@@ -17,6 +17,8 @@ package org.apache.geode.cache.lucene.internal.vector.continuous;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -4490,6 +4492,521 @@ public class RvvMonotonicVectorDispatcherTest {
     assertThat(backup.getTailSize(bucketId, memberP)).isEqualTo(31).isLessThan(cTail);
     assertThat(dB.getTailOverflowCount()).isZero();
     assertThat(backup.isResyncRequired(bucketId, memberP)).isFalse();
+  }
+
+  /**
+   * Proves R1 M3 + R2 M2 (Phase-2 handler path): an old-session worker W1 paused STRICTLY AFTER
+   * its final {@code isStaleSessionEpoch} check and STRICTLY BEFORE {@code effectHandler.apply}
+   * holds {@code sessionEpochLifecycleLock[bucketId].readLock()} inside {@code execFence}. A
+   * concurrent reconnect calling {@code onSessionDisconnect}/{@code prepareForReconnect} blocks on
+   * {@code sessionEpochLifecycleLock[bucketId].writeLock()} until W1 finishes and retires; once
+   * {@code advanceSessionEpoch} returns, ZERO stale old-session handler (including a racing worker
+   * W2 queued before the fence) can execute after the epoch transition, with zero deadlock.
+   */
+  @Test
+  public void sessionEpochBumpSerializesWithPhase2WorkerPausedAfterFinalEpochCheckBeforeHandler()
+      throws Exception {
+    final int bucketId = 261;
+    final String memberId = "member-epoch-phase2";
+    RvvClientGate gate = new RvvClientGate();
+    gate.registerSubscription("sub-w1");
+    gate.registerSubscription("sub-w2");
+    IdempotentRvvConsumer.InMemoryDurableDeliveryStore store =
+        new IdempotentRvvConsumer.InMemoryDurableDeliveryStore();
+
+    List<String> timeline = new CopyOnWriteArrayList<>();
+    AtomicInteger w1Calls = new AtomicInteger();
+    AtomicInteger w2Calls = new AtomicInteger();
+    IdempotentRvvConsumer consumer = new IdempotentRvvConsumer(gate, store, (ev, id) -> {
+      if ("sub-w1".equals(id.getSubscriptionId())) {
+        w1Calls.incrementAndGet();
+        timeline.add("W1_EFFECT");
+      } else if ("sub-w2".equals(id.getSubscriptionId())) {
+        w2Calls.incrementAndGet();
+        timeline.add("W2_EFFECT");
+      }
+    });
+
+    long epoch1 = consumer.getActiveSessionEpoch(bucketId);
+    assertThat(epoch1).isEqualTo(1L);
+
+    ContinuousVectorEvent ev1 = new ContinuousVectorEvent("sub-w1", "k1", 0.99f, bucketId,
+        memberId, 1L, 1, System.currentTimeMillis(), false);
+    ContinuousVectorEvent ev2 = new ContinuousVectorEvent("sub-w2", "k1", 0.99f, bucketId,
+        memberId, 1L, 1, System.currentTimeMillis(), false);
+
+    CountDownLatch w1PastEpochCheck = new CountDownLatch(1);
+    CountDownLatch releaseW1 = new CountDownLatch(1);
+    CountDownLatch w2BeforeFence = new CountDownLatch(1);
+    CountDownLatch releaseW2 = new CountDownLatch(1);
+
+    consumer.setAfterPhase2EpochCheckHookForTest((ev, id) -> {
+      if ("sub-w1".equals(id.getSubscriptionId())) {
+        w1PastEpochCheck.countDown();
+        try {
+          releaseW1.await(5L, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+    });
+    consumer.setBeforeExecutionFenceHookForTest((ev, id) -> {
+      if ("sub-w2".equals(id.getSubscriptionId())) {
+        w2BeforeFence.countDown();
+        try {
+          releaseW2.await(5L, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+    });
+
+    ExecutorService pool = Executors.newFixedThreadPool(3);
+    try {
+      Future<Boolean> fW1 = pool.submit(() -> consumer.processEvent(ev1, epoch1));
+      Future<Boolean> fW2 = pool.submit(() -> consumer.processEvent(ev2, epoch1));
+      assertThat(w1PastEpochCheck.await(5L, TimeUnit.SECONDS)).isTrue();
+      assertThat(w2BeforeFence.await(5L, TimeUnit.SECONDS)).isTrue();
+
+      // W1 is now paused strictly AFTER its final isStaleSessionEpoch check and BEFORE
+      // effectHandler.apply, holding (execFence, sessionEpochLifecycleLock.readLock()).
+      // Reconnect thread calls onSessionDisconnect -> MUST block on writeLock until W1 finishes!
+      CountDownLatch reconnectStarted = new CountDownLatch(1);
+      CountDownLatch epochBumped = new CountDownLatch(1);
+      Future<Long> fDisconnect = pool.submit(() -> {
+        reconnectStarted.countDown();
+        long nextEpoch = consumer.onSessionDisconnect(bucketId);
+        timeline.add("EPOCH_BUMPED_TO_" + nextEpoch);
+        epochBumped.countDown();
+        return nextEpoch;
+      });
+      assertThat(reconnectStarted.await(5L, TimeUnit.SECONDS)).isTrue();
+      assertThat(epochBumped.await(150L, TimeUnit.MILLISECONDS)).isFalse();
+      assertThat(consumer.getActiveSessionEpoch(bucketId)).isEqualTo(1L);
+      assertThat(w1Calls.get()).isZero();
+
+      // Release W1 -> W1 completes effectHandler + WAL retirement, releases readLock -> ONLY THEN
+      // can onSessionDisconnect acquire writeLock and bump sessionEpoch to 2!
+      releaseW1.countDown();
+      assertThat(fW1.get(5L, TimeUnit.SECONDS)).isTrue();
+      assertThat(fDisconnect.get(5L, TimeUnit.SECONDS)).isEqualTo(2L);
+      assertThat(consumer.getActiveSessionEpoch(bucketId)).isEqualTo(2L);
+
+      // Now release W2 (old epoch 1): it acquires execFence -> readLock strictly AFTER writeLock
+      // released, observes stale epoch 1 != 2, and MUST NOT execute effectHandler!
+      releaseW2.countDown();
+      assertThat(fW2.get(5L, TimeUnit.SECONDS)).isFalse();
+
+      assertThat(timeline).containsExactly("W1_EFFECT", "EPOCH_BUMPED_TO_2");
+      assertThat(w1Calls.get()).isEqualTo(1);
+      assertThat(w2Calls.get()).isZero();
+      assertThat(consumer.getStaleSessionEventsRejectedCount()).isGreaterThanOrEqualTo(1L);
+
+      // Reconnect recovery drains W2's staged PENDING intent cleanly under the new epoch
+      Map<String, Long> clientHw = consumer.prepareForReconnect(bucketId);
+      assertThat(w2Calls.get()).isEqualTo(1);
+      assertThat(clientHw).containsEntry(memberId, 1L);
+    } finally {
+      releaseW1.countDown();
+      releaseW2.countDown();
+      pool.shutdownNow();
+    }
+  }
+
+  /**
+   * Proves R1 M3 + R2 M2 (heartbeat path): an old-session heartbeat worker H1 paused STRICTLY
+   * AFTER its final {@code isStaleSessionEpoch} check and STRICTLY BEFORE watermark persistence /
+   * {@code gate.tryAccept(hb)} holds {@code sessionEpochLifecycleLock[bucketId].readLock()}. A
+   * concurrent {@code advanceSessionEpoch(bucketId)} blocks on {@code writeLock()} until H1
+   * completes, and a queued stale heartbeat H2 ({@code HB(v=10)}) is deterministically serialized
+   * strictly AFTER the epoch bump and rejected without advancing {@code V_client}.
+   */
+  @Test
+  public void sessionEpochBumpSerializesWithHeartbeatWorkerPausedAfterFinalEpochCheckBeforeCommit()
+      throws Exception {
+    final int bucketId = 262;
+    final String memberId = "member-epoch-hb";
+    RvvClientGate gate = new RvvClientGate();
+    gate.registerSubscription("sub-hb");
+    IdempotentRvvConsumer.InMemoryDurableDeliveryStore store =
+        new IdempotentRvvConsumer.InMemoryDurableDeliveryStore();
+    IdempotentRvvConsumer consumer = new IdempotentRvvConsumer(gate, store, (ev, id) -> {
+    });
+
+    long epoch1 = consumer.getActiveSessionEpoch(bucketId);
+    assertThat(epoch1).isEqualTo(1L);
+
+    ContinuousVectorEvent hb5 = ContinuousVectorEvent.watermarkHeartbeat(bucketId, memberId, 5L,
+        System.currentTimeMillis());
+    ContinuousVectorEvent hb10 = ContinuousVectorEvent.watermarkHeartbeat(bucketId, memberId, 10L,
+        System.currentTimeMillis());
+
+    List<String> timeline = new CopyOnWriteArrayList<>();
+    CountDownLatch hb5PastEpochCheck = new CountDownLatch(1);
+    CountDownLatch releaseHb5 = new CountDownLatch(1);
+    consumer.setAfterHeartbeatEpochCheckHookForTest((hb, ep) -> {
+      if (hb.getRegionVersion() == 5L) {
+        hb5PastEpochCheck.countDown();
+        try {
+          releaseHb5.await(5L, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+        timeline.add("HB5_COMMITTING");
+      } else {
+        timeline.add("UNEXPECTED_STALE_HB_" + hb.getRegionVersion());
+      }
+    });
+
+    ExecutorService pool = Executors.newFixedThreadPool(3);
+    try {
+      Future<Boolean> fHb5 = pool.submit(() -> consumer.processEvent(hb5, epoch1));
+      assertThat(hb5PastEpochCheck.await(5L, TimeUnit.SECONDS)).isTrue();
+
+      // Start advanceSessionEpoch while H1 is paused post-check/pre-commit: MUST block on writeLock
+      CountDownLatch disconnectStarted = new CountDownLatch(1);
+      CountDownLatch epochBumped = new CountDownLatch(1);
+      Future<Long> fEpochBump = pool.submit(() -> {
+        disconnectStarted.countDown();
+        long next = consumer.advanceSessionEpoch(bucketId);
+        timeline.add("EPOCH_BUMPED_TO_" + next);
+        epochBumped.countDown();
+        return next;
+      });
+      assertThat(disconnectStarted.await(5L, TimeUnit.SECONDS)).isTrue();
+      assertThat(epochBumped.await(150L, TimeUnit.MILLISECONDS)).isFalse();
+      assertThat(consumer.getActiveSessionEpoch(bucketId)).isEqualTo(1L);
+
+      // Launch a second stale heartbeat HB(10) on epoch 1 while advanceSessionEpoch is queued on
+      // the fair writeLock -> MUST wait behind writeLock and be rejected!
+      Future<Boolean> fHb10 = pool.submit(() -> consumer.processEvent(hb10, epoch1));
+      Thread.sleep(50L);
+      assertThat(fHb10.isDone()).isFalse();
+
+      // Release H1 -> H1 finishes committing v=5 -> advanceSessionEpoch bumps to 2 -> H2 rejected!
+      releaseHb5.countDown();
+      assertThat(fHb5.get(5L, TimeUnit.SECONDS)).isTrue();
+      assertThat(fEpochBump.get(5L, TimeUnit.SECONDS)).isEqualTo(2L);
+      assertThat(fHb10.get(5L, TimeUnit.SECONDS)).isFalse();
+
+      assertThat(timeline).containsExactly("HB5_COMMITTING", "EPOCH_BUMPED_TO_2");
+      assertThat(store.getCommittedWatermark("sub-hb", bucketId, memberId)).isEqualTo(5L);
+      assertThat(gate.getHighWaterVersion("sub-hb", bucketId, memberId)).isEqualTo(5L);
+      assertThat(consumer.getStaleSessionEventsRejectedCount()).isEqualTo(1L);
+    } finally {
+      releaseHb5.countDown();
+      pool.shutdownNow();
+    }
+  }
+
+  /**
+   * Proves R2 M3 (Inherited gap age {@code g_0} near {@code T_gap = 5,000 ms}): when a lower pin
+   * or promotion establishes {@code t_0} while an out-of-order holdback entry has already aged
+   * {@code g_0 = 4,900 ms} against {@code T_gap = 5,000 ms}, the gap anchor is preserved (not
+   * reset). Zero resync occurs when {@code g_0 + Delta_tot < T_gap} ({@code 4,950 < 5,000 ms}),
+   * whereas {@code g_0 + Delta_tot >= T_gap} ({@code 5,000 >= 5,000 ms}) deterministically triggers
+   * {@code MAX_HOLDBACK_AGE_EXCEEDED} and {@code resyncRequired}.
+   */
+  @Test
+  public void inheritedHoldbackGapAgeNearExpiryAcrossLowerPinAndPromotion() {
+    final int bucketId = 263;
+    final String memberId = "member-gap-g0";
+    final long tGap = RvvMonotonicVectorDispatcher.DEFAULT_MAX_HOLDBACK_AGE_MILLIS;
+    assertThat(tGap).isEqualTo(5_000L);
+    float[] vec = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+
+    // --- Sub-case A: Lower pin near expiry with g_0 = 4,900 ms, Delta_tot = 50 ms (< 5,000 ms) ---
+    ContinuousVectorQueryService primaryA = new ContinuousVectorQueryService(4);
+    ContinuousVectorQueryService backupA = new ContinuousVectorQueryService(4);
+    primaryA.registerSubscription("sub-g0", vec, 0.90f);
+    backupA.registerSubscription("sub-g0", vec, 0.90f);
+    primaryA.getDispatcher().setCheckpointPinReplicator(
+        (b, m, sub, floor, pinnedCkpt) -> backupA.getDispatcher()
+            .applyReplicatedLowerPinOrThrow(b, m, sub, floor, pinnedCkpt));
+
+    for (long v = 1L; v <= 63L; v++) {
+      primaryA.onBucketMutation(bucketId, memberId, v, "ka-" + v, vec, true);
+      backupA.onBucketMutation(bucketId, memberId, v, "ka-" + v, vec, false);
+    }
+    primaryA.getDispatcher().recordReplicatedCheckpoint(bucketId, memberId, 63L);
+    backupA.getDispatcher().recordReplicatedCheckpoint(bucketId, memberId, 63L);
+    // Out-of-order v=65 opens holdback gap at expected v=64
+    primaryA.onBucketMutation(bucketId, memberId, 65L, "ka-65", vec, true);
+    backupA.onBucketMutation(bucketId, memberId, 65L, "ka-65", vec, false);
+
+    long gapStartMsA = primaryA.getDispatcher().getHoldbackGapStartTimeMs(bucketId, memberId);
+    assertThat(gapStartMsA).isGreaterThan(0L);
+    long t0A = gapStartMsA + 4_900L; // inherited gap age g_0 = 4,900 ms
+    assertThat(primaryA.getDispatcher().getHoldbackGapAgeMillis(bucketId, memberId, t0A))
+        .isEqualTo(4_900L);
+
+    // Lower-pin reconnect at t_0 (V_client = 60 < V_ckpt = 63) MUST NOT reset gapStartMs!
+    primaryA.admitAndReplayForReconnect("sub-returning", bucketId,
+        Collections.singletonMap(memberId, 60L), ev -> {
+        }, null);
+    assertThat(primaryA.getDispatcher().getCheckpointVersion(bucketId, memberId)).isEqualTo(60L);
+    assertThat(backupA.getDispatcher().getCheckpointVersion(bucketId, memberId)).isEqualTo(60L);
+    assertThat(primaryA.getDispatcher().getHoldbackGapStartTimeMs(bucketId, memberId))
+        .isEqualTo(gapStartMsA);
+
+    // Delta_tot = 50 ms => g_0 + Delta_tot = 4,950 ms < 5,000 ms => zero resync!
+    primaryA.flushIdleHeartbeats(t0A + 50L, 1_000L);
+    assertThat(primaryA.getDispatcher().getHoldbackGapClosedCount()).isZero();
+    assertThat(primaryA.isResyncRequired(bucketId, memberId)).isFalse();
+    assertThat(primaryA.getDispatcher().getHoldbackSize(bucketId)).isEqualTo(1);
+
+    // Missing v=64 arrives before T_gap -> contiguous drain closes holdback cleanly with 0 resync
+    List<ContinuousVectorEvent> drained =
+        primaryA.onBucketMutation(bucketId, memberId, 64L, "ka-64", vec, true);
+    assertThat(drained).extracting(ContinuousVectorEvent::getRegionVersion).containsExactly(64L,
+        65L);
+    assertThat(primaryA.isResyncRequired(bucketId, memberId)).isFalse();
+    assertThat(primaryA.getDispatcher().getHoldbackGapAgeMillis(bucketId, memberId, t0A + 60L))
+        .isZero();
+
+    // --- Sub-case B: Lower pin near expiry with g_0 = 4,900 ms, Delta_tot = 100 ms (>= 5,000) ---
+    ContinuousVectorQueryService primaryB = new ContinuousVectorQueryService(4);
+    primaryB.registerSubscription("sub-g0-b", vec, 0.90f);
+    List<String> gapReasonsB = new ArrayList<>();
+    primaryB.getDispatcher().addHoldbackGapListener(
+        (b, m, exp, res, reason) -> gapReasonsB.add(exp + "->" + res + ":" + reason));
+    for (long v = 1L; v <= 63L; v++) {
+      primaryB.onBucketMutation(bucketId, memberId, v, "kb-" + v, vec, true);
+    }
+    primaryB.getDispatcher().recordReplicatedCheckpoint(bucketId, memberId, 63L);
+    primaryB.onBucketMutation(bucketId, memberId, 65L, "kb-65", vec, true);
+    long gapStartMsB = primaryB.getDispatcher().getHoldbackGapStartTimeMs(bucketId, memberId);
+    long t0B = gapStartMsB + 4_900L;
+    primaryB.admitAndReplayForReconnect("sub-returning-b", bucketId,
+        Collections.singletonMap(memberId, 60L), ev -> {
+        }, null);
+    assertThat(primaryB.getDispatcher().getHoldbackGapStartTimeMs(bucketId, memberId))
+        .isEqualTo(gapStartMsB);
+
+    // Delta_tot = 100 ms => g_0 + Delta_tot = 5,000 ms >= T_gap => deterministic RESYNC_REQUIRED!
+    primaryB.flushIdleHeartbeats(t0B + 100L, 1_000L);
+    assertThat(primaryB.getDispatcher().getHoldbackGapClosedCount()).isEqualTo(1L);
+    assertThat(primaryB.isResyncRequired(bucketId, memberId)).isTrue();
+    assertThat(gapReasonsB).containsExactly("64->65:MAX_HOLDBACK_AGE_EXCEEDED");
+
+    // --- Sub-case C: Async promotion with buffered out-of-order live mutation near gap expiry ---
+    ContinuousVectorQueryService promoted = new ContinuousVectorQueryService(4);
+    promoted.registerSubscription("sub-g0-p", vec, 0.90f);
+    for (long v = 1L; v <= 63L; v++) {
+      promoted.onBucketMutation(bucketId, memberId, v, "kp-" + v, vec, false);
+    }
+    promoted.getDispatcher().beginAsyncPromotion(bucketId);
+    // Out-of-order live mutation v=65 arrives while promotion replay is in flight
+    promoted.onBucketMutation(bucketId, memberId, 65L, "kp-65", vec, true);
+    promoted.getDispatcher().completeAsyncPromotion(bucketId, Collections.emptyList());
+
+    long gapStartMsP = promoted.getDispatcher().getHoldbackGapStartTimeMs(bucketId, memberId);
+    assertThat(gapStartMsP).isGreaterThan(0L);
+    long t0P = gapStartMsP + 4_900L;
+    assertThat(promoted.getDispatcher().getHoldbackGapAgeMillis(bucketId, memberId, t0P))
+        .isEqualTo(4_900L);
+    // g_0 + 50 < 5,000 => no resync
+    assertThat(promoted.getDispatcher().flushExpiredHoldbackGaps(t0P + 50L)).isZero();
+    assertThat(promoted.isResyncRequired(bucketId, memberId)).isFalse();
+    // g_0 + 100 >= 5,000 => deterministic MAX_HOLDBACK_AGE_EXCEEDED + resyncRequired
+    assertThat(promoted.getDispatcher().flushExpiredHoldbackGaps(t0P + 100L)).isEqualTo(1);
+    assertThat(promoted.isResyncRequired(bucketId, memberId)).isTrue();
+  }
+
+  /**
+   * Proves R2 M5 (Batched WAL force boundaries &amp; client-crash reconciliation on the exact
+   * multi-subscription frame-batching path): exercises {@link IdempotentRvvConsumer} backed by
+   * {@link IdempotentRvvConsumer.FileBackedDurableDeliveryStore} executing real
+   * {@code FileChannel.force(true)} fsyncs (1 Phase-1 PENDING force BEFORE releasing
+   * {@code OrderedIngressBarrier} / callbacks, and 1 Phase-2 APPLIED force BEFORE retiring
+   * {@code PENDING} / advancing committed watermarks for each {@code M = 32}-subscription frame).
+   * Simulates abrupt un-flushed WAL crashes across BOTH Window A (after PENDING force, before
+   * APPLIED force) and Window B (after APPLIED force, before ACK/retirement), proving 100%
+   * reconciliation of staged intents, applied effects, and server ACKs on WAL reopen.
+   */
+  @Test
+  public void fileBackedBatchedWalClientCrashRecoveryAcrossWindowAAndWindowB() throws Exception {
+    final int bucketId = 264;
+    final String memberId = "member-batched-wal";
+    final int numSubs = 32;
+    float[] vec = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+
+    Path walPath = Files.createTempFile("geode-pr4-batched-wal-", ".wal");
+    try {
+      ContinuousVectorQueryService server = new ContinuousVectorQueryService(4);
+      List<String> subIds = new ArrayList<>(numSubs);
+      for (int i = 0; i < numSubs; i++) {
+        String subId = String.format("sub-%02d", i);
+        subIds.add(subId);
+        server.registerSubscription(subId, vec, 0.90f);
+      }
+
+      // External idempotent sink representing application side effects keyed by EventDeliveryId
+      Set<IdempotentRvvConsumer.EventDeliveryId> externalApplied =
+          Collections.synchronizedSet(new HashSet<>());
+      AtomicInteger totalCallbackInvocations = new AtomicInteger();
+
+      // --- Session 1: Healthy batched frames v=1..3, then Window A crash mid-batch on v=4 ---
+      IdempotentRvvConsumer.FileBackedDurableDeliveryStore wal1 =
+          IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+      RvvClientGate gate1 = new RvvClientGate();
+      subIds.forEach(gate1::registerSubscription);
+
+      AtomicInteger crashMode = new AtomicInteger(0); // 1 = Window A on v=4 sub-16
+      IdempotentRvvConsumer consumer1 = new IdempotentRvvConsumer(gate1, wal1,
+          (ev, id) -> {
+            totalCallbackInvocations.incrementAndGet();
+            externalApplied.add(id);
+          },
+          (phase, ev, id) -> {
+            if (crashMode.get() == 1
+                && phase == IdempotentRvvConsumer.CrashPhase.AFTER_WATERMARK_PERSIST_BEFORE_EFFECT
+                && ev.getRegionVersion() == 4L
+                && "sub-16".equals(id.getSubscriptionId())) {
+              throw new IllegalStateException("Simulated Window A client crash mid-batch");
+            }
+          });
+      ContinuousVectorEventSink orderedSink1 =
+          consumer1.createOrderedSessionSink(bucketId, consumer1.getActiveSessionEpoch(bucketId));
+      server.addEventSink(orderedSink1);
+
+      // Healthy frames v=1..3: 3 frames * 32 subs = 96 tuples with strictly 3 PENDING + 3 APPLIED
+      // FileChannel.force(true) calls (32 tuples per force!)
+      for (long v = 1L; v <= 3L; v++) {
+        server.onBucketMutation(bucketId, memberId, v, "k-" + v, vec, true);
+      }
+      assertThat(wal1.getPendingForceCount()).isEqualTo(3L);
+      assertThat(wal1.getAppliedForceCount()).isEqualTo(3L);
+      assertThat(externalApplied).hasSize(3 * numSubs);
+      assertThat(consumer1.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 3L);
+      server.acknowledgeCheckpoint(bucketId, memberId, 3L);
+
+      // Window A crash on v=4: Phase-1 batched PENDING force succeeds for all 32 subs, 16 callbacks
+      // run (unforced APPLIED in memory buffer), then client crashes BEFORE Phase-2 APPLIED force!
+      crashMode.set(1);
+      boolean windowACrashed = false;
+      try {
+        server.onBucketMutation(bucketId, memberId, 4L, "k-4", vec, true);
+      } catch (IllegalStateException expected) {
+        windowACrashed = true;
+      }
+      assertThat(windowACrashed).isTrue();
+      assertThat(wal1.getPendingForceCount()).isEqualTo(4L);
+      assertThat(wal1.getAppliedForceCount()).isEqualTo(3L); // Phase-2 force did NOT occur!
+      wal1.simulateCrashCloseWithoutFlush();
+      server.removeEventSink(orderedSink1);
+
+      // --- Restart 1 (post-Window A): reopen WAL from disk on fresh consumer ---
+      IdempotentRvvConsumer.FileBackedDurableDeliveryStore wal2 =
+          IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+      RvvClientGate gate2 = new RvvClientGate();
+      subIds.forEach(gate2::registerSubscription);
+      assertThat(wal2.getPendingIntentsOrdered()).hasSize(numSubs);
+      for (String subId : subIds) {
+        assertThat(wal2.getCommittedWatermark(subId, bucketId, memberId)).isEqualTo(3L);
+      }
+
+      AtomicInteger windowBMode = new AtomicInteger(0); // 2 = Window B on v=5 sub-00
+      IdempotentRvvConsumer consumer2 = new IdempotentRvvConsumer(gate2, wal2,
+          (ev, id) -> {
+            totalCallbackInvocations.incrementAndGet();
+            externalApplied.add(id);
+          },
+          (phase, ev, id) -> {
+            if (windowBMode.get() == 2
+                && phase == IdempotentRvvConsumer.CrashPhase.AFTER_EFFECT_BEFORE_WATERMARK_COMMIT
+                && ev.getRegionVersion() == 5L
+                && "sub-00".equals(id.getSubscriptionId())) {
+              throw new IllegalStateException(
+                  "Simulated Window B client crash after APPLIED force");
+            }
+          });
+      int recoveredWindowA = consumer2.recover();
+      assertThat(recoveredWindowA).isEqualTo(numSubs);
+      assertThat(wal2.getPendingIntentsOrdered()).isEmpty();
+      assertThat(wal2.getAppliedForceCount()).isEqualTo(1L); // recover() forced durability!
+      assertThat(externalApplied).hasSize(4 * numSubs);
+      assertThat(consumer2.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 4L);
+      server.acknowledgeCheckpoint(bucketId, memberId, 4L);
+
+      // --- Window B crash on v=5: Phase-1 PENDING force + all 32 callbacks + Phase-2 APPLIED
+      // force complete on disk, then client crashes BEFORE PENDING retirement / ACK! ---
+      ContinuousVectorEventSink orderedSink2 =
+          consumer2.createOrderedSessionSink(bucketId, consumer2.getActiveSessionEpoch(bucketId));
+      server.addEventSink(orderedSink2);
+      windowBMode.set(2);
+      boolean windowBCrashed = false;
+      try {
+        server.onBucketMutation(bucketId, memberId, 5L, "k-5", vec, true);
+      } catch (IllegalStateException expected) {
+        windowBCrashed = true;
+      }
+      assertThat(windowBCrashed).isTrue();
+      assertThat(wal2.getPendingForceCount()).isEqualTo(1L);
+      assertThat(wal2.getAppliedForceCount()).isEqualTo(2L); // recover(1) + v=5 APPLIED force(1)
+      assertThat(externalApplied).hasSize(5 * numSubs);
+      wal2.simulateCrashCloseWithoutFlush();
+      server.removeEventSink(orderedSink2);
+
+      // --- Restart 2 (post-Window B): reopen WAL from disk on fresh consumer ---
+      IdempotentRvvConsumer.FileBackedDurableDeliveryStore wal3 =
+          IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+      try {
+        RvvClientGate gate3 = new RvvClientGate();
+        subIds.forEach(gate3::registerSubscription);
+        // All 32 v=5 IDs are ALREADY durable in appliedLedger AND still pending; committed WM = 4
+        assertThat(wal3.getPendingIntentsOrdered()).hasSize(numSubs);
+        for (String subId : subIds) {
+          IdempotentRvvConsumer.EventDeliveryId id5 =
+              new IdempotentRvvConsumer.EventDeliveryId(subId, bucketId, memberId, 5L);
+          assertThat(wal3.isEffectApplied(id5)).isTrue();
+          assertThat(wal3.getCommittedWatermark(subId, bucketId, memberId)).isEqualTo(4L);
+        }
+
+        AtomicInteger postWindowBCallbacks = new AtomicInteger();
+        IdempotentRvvConsumer consumer3 = new IdempotentRvvConsumer(gate3, wal3, (ev, id) -> {
+          postWindowBCallbacks.incrementAndGet();
+          totalCallbackInvocations.incrementAndGet();
+          externalApplied.add(id);
+        });
+
+        // Recovery after Window B retires all 32 PENDING intents with ZERO duplicate callbacks!
+        int recoveredWindowB = consumer3.recover();
+        assertThat(recoveredWindowB).isEqualTo(numSubs);
+        assertThat(postWindowBCallbacks.get()).isZero();
+        assertThat(wal3.getPendingIntentsOrdered()).isEmpty();
+        assertThat(consumer3.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 5L);
+
+        // Server never received ACK 5 before Window B crash -> server replays v=5 on reconnect,
+        // then sends live v=6. All 32 replayed v=5 events MUST be suppressed (0 duplicates)!
+        ContinuousVectorEventSink orderedSink3 =
+            consumer3.createOrderedSessionSink(bucketId, consumer3.getActiveSessionEpoch(bucketId));
+        server.addEventSink(orderedSink3);
+        server.replayUncheckpointedForReconnect(bucketId,
+            Collections.singletonMap(memberId, 4L), orderedSink3, null);
+        assertThat(postWindowBCallbacks.get()).isZero();
+
+        server.onBucketMutation(bucketId, memberId, 6L, "k-6", vec, true);
+        assertThat(postWindowBCallbacks.get()).isEqualTo(numSubs);
+        assertThat(consumer3.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 6L);
+        server.acknowledgeCheckpoint(bucketId, memberId, 6L);
+        assertThat(server.getDispatcher().getCheckpointVersion(bucketId, memberId)).isEqualTo(6L);
+
+        // Final exact set reconciliation: A == E across all 6 versions * 32 subscriptions = 192
+        Set<IdempotentRvvConsumer.EventDeliveryId> expected = new HashSet<>();
+        for (long v = 1L; v <= 6L; v++) {
+          for (String subId : subIds) {
+            expected.add(new IdempotentRvvConsumer.EventDeliveryId(subId, bucketId, memberId, v));
+          }
+        }
+        assertThat(externalApplied).isEqualTo(expected);
+        assertThat(wal3.getPendingIntentsOrdered()).isEmpty();
+      } finally {
+        wal3.close();
+      }
+    } finally {
+      Files.deleteIfExists(walPath);
+    }
   }
 
   private static void assertDataStrictlyBeforeEqualVersionHeartbeat(
