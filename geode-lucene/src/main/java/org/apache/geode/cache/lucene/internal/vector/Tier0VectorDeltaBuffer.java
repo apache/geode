@@ -65,8 +65,10 @@ import org.apache.geode.internal.cache.ha.ThreadIdentifier;
  * Every hybrid read linearized at {@code t_r} evaluates the single consistent logical cut
  * {@code Base(t_r) U Tier0(t_r)}. Exact FP32 top-{@code k} holds strictly in exhaustive FP32 mode
  * (scoring every eligible unmasked {@code Base(t_r)} document and every eligible live
- * {@code Tier0(t_r)} entry with reference FP32 similarity under deterministic tie-break: score
- * descending, {@code String.valueOf(key)} ascending). Plain SQ8, SQ8 with finite-beam FP32 rerank
+ * {@code Tier0(t_r)} entry with the shared reference FP32 scorer {@link VectorSimilarityScorer}
+ * under the shared deterministic total tie-break: score descending, then
+ * {@link CanonicalKeyOrder#compareCanonicalKeys} ascending over
+ * {@code (k.getClass().getName(), String.valueOf(k))}). Plain SQ8, SQ8 with finite-beam FP32 rerank
  * ({@code RR-iso} / {@code RR-m}), and unquantized HNSW ANN satisfy cut-consistent visibility:
  * every flushed write up to {@code t_r} is visible in {@code Base(t_r)} and every overwritten or
  * tombstoned key is masked out, so any ranking or recall error on {@code Base(t_r)} arises
@@ -1361,9 +1363,22 @@ public class Tier0VectorDeltaBuffer<K> {
     /**
      * Executes an exact SIMD-friendly FP32 batch vector scan over live Tier-0 entries
      * ({@code S_live}) satisfying the optional {@code metadataFilter}, returning exact
-     * top-{@code k}
-     * hits ordered deterministically by score descending and {@code String.valueOf(key)} ascending
-     * under the Theorem 2(1) observable read contract.
+     * top-{@code k} hits under the Theorem 2(1) observable read contract.
+     *
+     * <p>
+     * <b>Shared reference FP32 scorer:</b> scores are computed by
+     * {@link VectorSimilarityScorer#scoreBatch}, whose {@code scoresOut[i]} is bit-identical
+     * (IEEE-754 {@code float32}) to {@link VectorSimilarityScorer#score
+     * VectorSimilarityScorer.score(queryVector, vec_i, similarity)} — the exact scorer used by the
+     * Lucene base exhaustive FP32 scan and FP32 rerank — so a vector's score is identical before
+     * and after it is flushed from Tier-0 to Lucene.
+     *
+     * <p>
+     * <b>Shared total order:</b> hits are ordered by score descending, then
+     * {@link CanonicalKeyOrder#compareCanonicalKeys} ascending (the same comparator as
+     * {@code DistributedHybridKnnFunction.SCORE_DESC_COMPARATOR}), so heterogeneous keys such as
+     * {@code Integer(1)} and {@code String("1")} never tie at the top-{@code k} truncation
+     * boundary.
      */
     public List<EntryScore<K>> search(float[] queryVector, int k,
         VectorSimilarityFunction similarity, Predicate<Map<String, Object>> metadataFilter) {
@@ -1395,16 +1410,12 @@ public class Tier0VectorDeltaBuffer<K> {
       float[] scores = new float[count];
       VectorSimilarityScorer.scoreBatch(queryVector, batchVectors, count, similarity, scores);
 
-      // Min-heap of size k ordered worst-first (score ascending, then String.valueOf(key)
-      // descending) so top-k selection runs in O(n log k) and ties break deterministically by key
-      // ascending, matching DistributedHybridKnnFunction.SCORE_DESC_COMPARATOR.
-      Comparator<EntryScore<K>> worstFirst = (a, b) -> {
-        int cmp = Float.compare(a.getScore(), b.getScore());
-        if (cmp != 0) {
-          return cmp;
-        }
-        return String.valueOf(b.getKey()).compareTo(String.valueOf(a.getKey()));
-      };
+      // Min-heap of size k ordered worst-first (score ascending, then canonical key descending via
+      // the shared CanonicalKeyOrder.WORST_FIRST) so top-k selection runs in O(n log k) and ties
+      // break deterministically by CanonicalKeyOrder.compareCanonicalKeys ascending, identical to
+      // DistributedHybridKnnFunction.SCORE_DESC_COMPARATOR and the IndexRepositoryImpl FP32
+      // collectors.
+      Comparator<EntryScore<?>> worstFirst = CanonicalKeyOrder.WORST_FIRST;
       PriorityQueue<EntryScore<K>> minHeap = new PriorityQueue<>(Math.min(k, count), worstFirst);
 
       for (int i = 0; i < count; i++) {

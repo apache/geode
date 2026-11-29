@@ -168,9 +168,11 @@ public interface IndexRepository {
   /**
    * Executes an exhaustive exact FP32 scan across all eligible live documents in every Lucene leaf
    * matching {@code filterQuery} (or all live documents when {@code filterQuery} is {@code null}),
-   * scoring every eligible document with reference FP32 similarity and applying deterministic
-   * {@code (score DESC, String.valueOf(key) ASC)} ordering BEFORE truncating the base top-{@code k}
-   * heap so lower-{@code docId} ties never evict lexicographically smaller keys.
+   * scoring every eligible document with the shared reference FP32 scorer
+   * {@code VectorSimilarityScorer.score(queryVector, docVector, similarity)} and applying the
+   * shared deterministic {@code (score DESC, CanonicalKeyOrder.compareCanonicalKeys ASC)} total
+   * order BEFORE truncating the base top-{@code k} heap so lower-{@code docId} ties never evict
+   * canonically smaller keys.
    */
   default void queryExhaustiveFp32(Query filterQuery, int k, String vectorField,
       float[] queryVector, VectorSimilarityFunction similarity, IndexResultCollector collector,

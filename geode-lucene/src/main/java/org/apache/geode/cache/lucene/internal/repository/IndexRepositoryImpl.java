@@ -62,6 +62,7 @@ import org.apache.geode.cache.lucene.internal.distributed.EntryScore;
 import org.apache.geode.cache.lucene.internal.filesystem.FileSystemStats;
 import org.apache.geode.cache.lucene.internal.partition.BucketTargetingMap;
 import org.apache.geode.cache.lucene.internal.repository.serializer.SerializerUtil;
+import org.apache.geode.cache.lucene.internal.vector.CanonicalKeyOrder;
 import org.apache.geode.cache.lucene.internal.vector.VectorSimilarityScorer;
 import org.apache.geode.distributed.DistributedLockService;
 import org.apache.geode.distributed.LockNotHeldException;
@@ -93,24 +94,16 @@ public class IndexRepositoryImpl implements IndexRepository {
   private static final Logger logger = LogService.getLogger();
   private static volatile Runnable afterCommitBeforeRefreshHookForTest;
 
-  private static final Comparator<EntryScore<Object>> SCORE_DESC_KEY_ASC_COMPARATOR = (a, b) -> {
-    int cmp = Float.compare(b.getScore(), a.getScore());
-    if (cmp != 0) {
-      return cmp;
-    }
-    return String.valueOf(a.getKey()).compareTo(String.valueOf(b.getKey()));
-  };
+  // Shared canonical (score DESC, CanonicalKeyOrder.compareCanonicalKeys ASC) order: identical to
+  // Tier0VectorDeltaBuffer.Snapshot.search and DistributedHybridKnnFunction.SCORE_DESC_COMPARATOR.
+  private static final Comparator<EntryScore<?>> SCORE_DESC_KEY_ASC_COMPARATOR =
+      CanonicalKeyOrder.SCORE_DESC_KEY_ASC;
 
-  // Min-heap comparator (worst candidate at head): lower score first, then lexicographically
-  // larger String.valueOf(key) first so equal-score ties strictly retain smaller keys before
-  // base top-k' heap truncation.
-  private static final Comparator<EntryScore<Object>> WORST_FIRST_COMPARATOR = (a, b) -> {
-    int cmp = Float.compare(a.getScore(), b.getScore());
-    if (cmp != 0) {
-      return cmp;
-    }
-    return String.valueOf(b.getKey()).compareTo(String.valueOf(a.getKey()));
-  };
+  // Min-heap comparator (worst candidate at head): lower score first, then canonically larger key
+  // first so equal-score ties strictly retain canonically smaller keys before base top-k' heap
+  // truncation.
+  private static final Comparator<EntryScore<?>> WORST_FIRST_COMPARATOR =
+      CanonicalKeyOrder.WORST_FIRST;
 
   /**
    * Test-only hook invoked inside {@link #commitAndRefreshBlocking()} strictly after
@@ -309,6 +302,14 @@ public class IndexRepositoryImpl implements IndexRepository {
         queryVector, similarity, collector, onSearcherAcquired);
   }
 
+  /**
+   * Rescores every HNSW beam candidate with the shared reference FP32 scorer
+   * {@code VectorSimilarityScorer.score(queryVector, storedVector, similarity)} and orders the
+   * reranked beam by the shared total order {@code (score DESC,
+   * CanonicalKeyOrder.compareCanonicalKeys ASC)} (identical to Tier-0 and
+   * {@code DistributedHybridKnnFunction.SCORE_DESC_COMPARATOR}) before truncating to
+   * {@code k}.
+   */
   private boolean executeQueryWithFp32Rerank(boolean validateEpoch, long expectedEpoch,
       Query query, int k, int oversampleK, String vectorField, float[] queryVector,
       VectorSimilarityFunction similarity, IndexResultCollector collector,
@@ -429,13 +430,32 @@ public class IndexRepositoryImpl implements IndexRepository {
 
   /**
    * Executes an exhaustive exact FP32 scan across all eligible live documents in every Lucene leaf,
-   * applying deterministic {@code (score DESC, String.valueOf(key) ASC)} BEFORE truncating the
-   * bounded top-{@code k} base heap (never delegating truncation to Lucene's
-   * {@code TopScoreDocCollector} / {@code docId ASC} tie-breaker).
+   * applying the shared deterministic total order {@code (score DESC,
+   * CanonicalKeyOrder.compareCanonicalKeys ASC)} BEFORE truncating the bounded top-{@code k} base
+   * heap (never delegating truncation to Lucene's {@code TopScoreDocCollector} /
+   * {@code docId ASC} tie-breaker).
    *
    * <p>
-   * Combined with the 1-visible-document-per-key invariant established by {@link #update}, every
-   * live key appears at most once across all leaves, so {@code k' = k} (inline masking) or
+   * <b>Shared reference FP32 scorer:</b> every eligible document is scored by
+   * {@code VectorSimilarityScorer.score(queryVector, storedVector, similarity)} over the raw
+   * stored {@code float32} vector from {@code FloatVectorValues.vectorValue()} — the identical
+   * kernel used by Tier-0 ({@code VectorSimilarityScorer.scoreBatch}, element-wise bit-identical
+   * to {@code score}) — so a key's IEEE-754 score is bit-identical before and after its vector is
+   * flushed from Tier-0 to Lucene, and the final merge compares scores produced by one scorer.
+   *
+   * <p>
+   * <b>Total key order:</b> ties are broken by
+   * {@link CanonicalKeyOrder#compareCanonicalKeys} over
+   * {@code (k.getClass().getName(), String.valueOf(k))} (with a deterministic
+   * {@code SerializerUtil.toKeyTerm} byte fallback), so heterogeneous keys such as
+   * {@code Integer(1)} and {@code String("1")} never collide at the truncation boundary.
+   *
+   * <p>
+   * <b>Document cardinality:</b> over the supported key domain (see
+   * {@link SerializerUtil#toKeyTerm(Object)}: {@code toKeyTerm} is injective, so distinct keys
+   * never share a delete term) and for serializers emitting at most one document per entry,
+   * the 1-visible-document-per-key invariant established by {@link #update} guarantees every live
+   * key appears at most once across all leaves, so {@code k' = k} (inline masking) or
    * {@code k' = k + |T_mask|} (oversample fallback) is strictly sufficient to retain every true
    * unmasked top-{@code k} base document under exact FP32 scoring.
    */
@@ -564,7 +584,7 @@ public class IndexRepositoryImpl implements IndexRepository {
     if (key == null) {
       return;
     }
-    if (scoreCmp > 0 || String.valueOf(key).compareTo(String.valueOf(worst.getKey())) < 0) {
+    if (scoreCmp > 0 || CanonicalKeyOrder.compareCanonicalKeys(key, worst.getKey()) < 0) {
       topKHeap.poll();
       topKHeap.offer(new EntryScore<>(key, score));
     }

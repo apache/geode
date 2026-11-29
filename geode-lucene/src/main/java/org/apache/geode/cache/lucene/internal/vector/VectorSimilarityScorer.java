@@ -61,6 +61,18 @@ public final class VectorSimilarityScorer {
    * Computes Lucene-compatible similarity scores for a contiguous batch of candidate vectors,
    * reusing precomputed query norms for {@link VectorSimilarityFunction#COSINE}.
    *
+   * <p>
+   * <b>Bit-identity contract:</b> for every {@code i < count}, {@code scoresOut[i]} is
+   * bit-identical (same IEEE-754 {@code float32}, i.e., equal {@link Float#floatToRawIntBits}) to
+   * {@link #score(float[], float[], VectorSimilarityFunction) score(query, candidates[i],
+   * similarity)}: both entry points evaluate the same private per-metric kernels in the same
+   * operation order (the COSINE query norm is the same {@code dotProductUnrolled(query, query)}
+   * computed once instead of per candidate), and Java SE 17+ floating point is strict
+   * ({@code Math.fma} is exactly rounded). Tier-0 ({@code Tier0VectorDeltaBuffer.Snapshot.search})
+   * therefore shares the exact reference FP32 scorer with the Lucene base exhaustive scan and
+   * FP32 rerank ({@code IndexRepositoryImpl}), so a vector's score is unchanged by flushing it
+   * from Tier-0 to Lucene.
+   *
    * @param query query embedding vector
    * @param candidates candidate vectors array (first {@code count} entries are scored)
    * @param count number of candidates to score

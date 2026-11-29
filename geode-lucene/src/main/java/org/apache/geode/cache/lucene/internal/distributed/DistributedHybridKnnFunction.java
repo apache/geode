@@ -72,6 +72,7 @@ import org.apache.geode.cache.lucene.internal.repository.IndexRepository;
 import org.apache.geode.cache.lucene.internal.repository.IndexResultCollector;
 import org.apache.geode.cache.lucene.internal.repository.RepositoryManager;
 import org.apache.geode.cache.lucene.internal.repository.serializer.SerializerUtil;
+import org.apache.geode.cache.lucene.internal.vector.CanonicalKeyOrder;
 import org.apache.geode.cache.lucene.internal.vector.Tier0MetadataMatcher;
 import org.apache.geode.cache.lucene.internal.vector.Tier0VectorDeltaBuffer;
 import org.apache.geode.cache.lucene.internal.vector.Tier0VectorRegistry;
@@ -113,13 +114,16 @@ import org.apache.geode.security.ResourcePermission;
  * FP32 {@link org.apache.geode.cache.lucene.internal.vector.VectorSimilarityScorer}, merged with
  * unmasked Lucene {@code Base(t_r)} candidates under highest-epoch precedence (keys in
  * {@code T_mask} override or mask {@code Base(t_r)}), and sorted deterministically by
- * {@code SCORE_DESC_COMPARATOR} (float score descending, {@code String.valueOf(key)} ascending):
+ * {@code SCORE_DESC_COMPARATOR} (float score descending, then the shared canonical total key order
+ * {@link CanonicalKeyOrder#compareCanonicalKeys} ascending over
+ * {@code (k.getClass().getName(), String.valueOf(k))}, so {@code Integer(1)} and
+ * {@code String("1")} never collide):
  * <ul>
  * <li><b>Exhaustive FP32 mode</b> ({@code HybridKnnQueryContext#isExhaustiveFp32()}): scans every
  * eligible live {@code Base(t_r)} document across all Lucene leaves via
  * {@code IndexRepository.queryExhaustiveFp32}, scoring with exact FP32
  * {@code VectorSimilarityScorer} and applying deterministic
- * {@code (score DESC, String.valueOf(key) ASC)} BEFORE truncating the base top-{@code k'} heap.
+ * {@code (score DESC, compareCanonicalKeys ASC)} BEFORE truncating the base top-{@code k'} heap.
  * Combined with the 1-visible-document-per-key invariant in Lucene
  * ({@code IndexWriter.updateDocuments}
  * atomically deletes any prior live doc for {@code key} on flush/commit under
@@ -216,13 +220,16 @@ public class DistributedHybridKnnFunction implements InternalFunction<HybridKnnQ
     OVERSAMPLE_FALLBACK_QUERY_COUNT.set(0L);
   }
 
-  private static final Comparator<EntryScore<Object>> SCORE_DESC_COMPARATOR = (a, b) -> {
-    int cmp = Float.compare(b.getScore(), a.getScore());
-    if (cmp != 0) {
-      return cmp;
-    }
-    return String.valueOf(a.getKey()).compareTo(String.valueOf(b.getKey()));
-  };
+  /**
+   * Per-bucket final merge order: float score descending, then the shared canonical total key
+   * order {@link CanonicalKeyOrder#compareCanonicalKeys} ({@code (k.getClass().getName(),
+   * String.valueOf(k))} ascending) — the exact comparator also used by Tier-0
+   * ({@code Tier0VectorDeltaBuffer.Snapshot.search}) and the Lucene base FP32 collectors
+   * ({@code IndexRepositoryImpl.executeQueryExhaustiveFp32} /
+   * {@code executeQueryWithFp32Rerank}).
+   */
+  private static final Comparator<EntryScore<?>> SCORE_DESC_COMPARATOR =
+      CanonicalKeyOrder.SCORE_DESC_KEY_ASC;
 
   /**
    * Executes a distributed hybrid k-NN query across all primary buckets of {@code region}, merging

@@ -373,25 +373,46 @@ public class Tier0VectorRegistry {
    * <b>Observable Read Contract:</b> Theorem 2(1) establishes per-bucket cut/representation
    * linearizability ({@code Base(t_r) U Tier0(t_r)}): exact FP32 top-{@code k} holds strictly in
    * exhaustive FP32 mode (scoring every eligible unmasked {@code Base(t_r)} document and live
-   * {@code Tier0(t_r)} entry with reference FP32 similarity under deterministic tie-break: score
-   * descending, key ascending), while plain SQ8, SQ8 with finite-beam FP32 rerank
-   * ({@code RR-iso} / {@code RR-m}), and unquantized HNSW ANN satisfy cut-consistent visibility —
-   * any ranking or recall error on {@code Base(t_r)} arises strictly from quantization, finite
-   * beam width, or HNSW ANN traversal, never stale or missing index visibility.
+   * {@code Tier0(t_r)} entry with the shared reference FP32 scorer {@link VectorSimilarityScorer}
+   * under the shared total tie-break: score descending, then
+   * {@link CanonicalKeyOrder#compareCanonicalKeys} ascending), while plain SQ8, SQ8 with
+   * finite-beam FP32 rerank ({@code RR-iso} / {@code RR-m}), and unquantized HNSW ANN satisfy
+   * cut-consistent visibility — any ranking or recall error on {@code Base(t_r)} arises strictly
+   * from quantization, finite beam width, or HNSW ANN traversal, never stale or missing index
+   * visibility.
    *
    * <p>
-   * <b>Sufficient Condition for Class G vs. Observable Rollback Boundary (Class L, Arbitrary
-   * {@code rf >= 2}):</b> Let {@code P(b)} denote the full replica set of bucket {@code b} (primary
-   * plus all {@code rf} backups) and {@code S subseteq P(b)} the subset of replicas that durably
-   * received a write {@code w} prior to failure:
+   * <b>Abstract bucket state and observations (including observations through absence):</b> Let
+   * {@code K} be the bucket's key domain and define the full abstract bucket state at time
+   * {@code t} as the total map {@code M(t): K -> (V x Meta) U {bot}}, where {@code M(t)(k) = bot}
+   * means {@code k} is absent (never created, destroyed, or tombstoned). A completed read
+   * {@code r} linearized at {@code t_r} with filter {@code F} and limit {@code k} is a
+   * deterministic function {@code r = Q_{F,k}(M(t_r))} of the cut {@code M(t_r)}, and it
+   * <i>depends on</i> key {@code k'} iff changing {@code M(t_r)(k')} (between {@code bot}, a value
+   * passing {@code F}, a value excluded by {@code F}, or a value with a different score) can change
+   * {@code r}'s result. Inclusion of {@code k'} in {@code r}'s top-{@code k}, its omission because
+   * {@code M(t_r)(k') = bot} (tombstone), its exclusion by {@code F}, and its omission because it
+   * ranks below the top-{@code k} boundary are all observations of {@code M(t_r)(k')}: every read
+   * observes absence (empty results, missing keys) exactly as it observes presence.
+   *
+   * <p>
+   * <b>Class G vs. Observable Rollback Boundary (Class L, Arbitrary {@code rf >= 2}):</b> Let
+   * {@code P(b)} denote the full replica set of bucket {@code b} (primary plus all {@code rf}
+   * backups) and {@code S subseteq P(b)} the subset of replicas that durably received a write
+   * {@code w} (a put/create <i>or</i> a destroy, i.e., a transition of {@code M(k)} to
+   * {@code (v, m)} or to {@code bot}) prior to failure:
    * <ol>
-   * <li><b>History Class G (Global cross-promotion linearizability — sufficient condition):</b>
-   * Holds whenever every exposed write {@code w} (observed by a read on any promoted primary
-   * {@code p_1}) is either durably present on, or superseded by a higher-versioned durable write
-   * on, every subsequent primary {@code p_2} strictly <i>prior</i> to any read on {@code p_2}
-   * observing the key. Class G admits a single global per-bucket linearized history {@code H}
-   * across up to {@code f <= rf} failures and unconditionally covers: (a) 100% of acknowledged
-   * writes ({@code S = P(b)}, synchronously replicated to all {@code rf} backups before primary
+   * <li><b>History Class G (Global cross-promotion linearizability):</b> Holds when every write
+   * {@code w} on key {@code k} whose effect is reflected in the cut {@code M(t_r)} of any
+   * completed read {@code r} on a promoted primary {@code p_1} is durably present on, or
+   * superseded by a higher-versioned durable write on {@code k} on, every subsequent primary
+   * {@code p_2} prior to ANY completed read {@code r'} on {@code p_2} whose filter/top-{@code k}
+   * evaluation depends on {@code k} — whether {@code r} observed {@code w} through presence (a
+   * returned hit) or through absence (a destroy {@code M(k) = bot}, a filter exclusion, or a
+   * top-{@code k} omission). Under this condition every pair of completed reads is consistent with
+   * a single global per-bucket linearized history {@code H} over {@code M} across up to
+   * {@code f <= rf} failures. Class G holds unconditionally for: (a) 100% of acknowledged writes
+   * ({@code S = P(b)}, synchronously replicated to all {@code rf} backups before primary
    * {@code recordPut}/{@code recordDestroy} and client ACK); (b) 100% of <i>fully-replicated
    * unpinned writes</i> ({@code S = P(b)}: primary {@code P} completes synchronous
    * {@code rf}-backup replication of {@code w} to every backup and crashes before {@code P}'s
@@ -400,24 +421,31 @@ public class Tier0VectorRegistry {
    * promotions unconditionally without requiring redundancy recovery); (c) partial-subset
    * unacknowledged writes ({@code S != P(b)}) whenever Geode redundancy recovery from any surviving
    * holder in {@code S} (e.g., {@code B1 -> B2}, or {@code B3 -> B2} in a 3-backup chain)
-   * replicates {@code w} to {@code p_2} strictly before {@code t_hyd(p_2)} (where per-entry Geode
-   * {@code VersionTag}/{@code regionVersion} conflict checks in
-   * {@code AbstractRegionMap.initialImagePut} ensure any newer {@code p_1}-term write {@code w_new}
-   * carries a strictly higher version than adopted old-term {@code w_old} and is never overwritten
-   * by recovery); and (d) partial-subset unacknowledged writes ({@code S != P(b)}) exposed by a
-   * read {@code r_1} on {@code p_1} that are subsequently superseded by a higher-versioned durable
-   * write {@code w_new} (e.g., an acknowledged {@code p_1}-term overwrite replicated to {@code p_2}
+   * replicates {@code w} (value or tombstone) to {@code p_2} strictly before {@code t_hyd(p_2)}
+   * (where per-entry Geode {@code VersionTag}/{@code regionVersion} conflict checks in
+   * {@code AbstractRegionMap.initialImagePut} ensure any newer {@code p_1}-term write
+   * {@code w_new} carries a strictly higher version than adopted old-term {@code w_old} and is
+   * never overwritten by recovery); and (d) partial-subset unacknowledged writes
+   * ({@code S != P(b)}) observed by a read {@code r_1} on {@code p_1} that are subsequently
+   * superseded by a higher-versioned durable write {@code w_new} on the same key (e.g., an
+   * acknowledged {@code p_1}-term overwrite, re-create, or destroy replicated to {@code p_2}
    * without {@code p_2} ever receiving {@code w}), preserving the single global linearized history
    * {@code w -> r_1(w) -> w_new -> r_2(w_new)}.</li>
    * <li><b>History Class L (Ownership-term-local linearizability — exact observable rollback
    * boundary):</b> An <b>observable rollback</b> occurs precisely when an unacknowledged write
-   * {@code w} reaches only a proper subset {@code S != P(b)} (including a 2-backup {@code B1}-only
-   * write or a 3-backup chain where {@code w} reached {@code {B1, B3}} but not {@code B2}), a read
-   * {@code r_1} on a promoted primary {@code p_1 in S} observes {@code w} (linearized within
-   * {@code p_1}'s ownership term at {@code t_hyd(p_1)} inside {@code [inv(w), +inf)}), {@code p_1}
-   * crashes, and a subsequent read {@code r_2} on a promoted successor {@code p_2 not in S}
-   * executes strictly <i>before</i> {@code w} is either transferred to {@code p_2} from a surviving
-   * holder in {@code S} or superseded on {@code p_2} by a higher-versioned durable write. Because
+   * {@code w} on {@code k} reaches only a proper subset {@code S != P(b)} (including a 2-backup
+   * {@code B1}-only write or a 3-backup chain where {@code w} reached {@code {B1, B3}} but not
+   * {@code B2}), a completed read {@code r_1} on a promoted primary {@code p_1 in S} whose cut
+   * {@code M(t_r1)} reflects {@code w} (linearized within {@code p_1}'s ownership term at
+   * {@code t_hyd(p_1)} inside {@code [inv(w), +inf)}), {@code p_1} crashes, and a subsequent
+   * completed read {@code r_2} on a promoted successor {@code p_2 not in S} that depends on
+   * {@code k} executes strictly <i>before</i> {@code w} is either transferred to {@code p_2} from
+   * a surviving holder in {@code S} or superseded on {@code p_2} by a higher-versioned durable
+   * write on {@code k}. This covers both positive and negative observations: (i) a partially
+   * replicated create {@code x} returned by {@code r_1} on {@code B1} followed by an empty
+   * {@code r_2} on {@code B2} ({@code M_{B2}(x) = bot}), and (ii) an acknowledged key {@code y}
+   * followed by a partially replicated unacknowledged destroy, an empty {@code r_1} on {@code B1}
+   * ({@code M_{B1}(y) = bot}), and {@code y} reappearing in {@code r_2} on {@code B2}. Because
    * Tier-0 reads do not perform a quorum-read fence across backups, {@code p_2} promotes cleanly to
    * the last write durable on {@code p_2}.</li>
    * </ol>

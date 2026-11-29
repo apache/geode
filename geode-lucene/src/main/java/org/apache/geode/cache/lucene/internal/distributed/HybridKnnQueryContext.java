@@ -131,8 +131,8 @@ public class HybridKnnQueryContext implements Serializable {
   /**
    * Returns {@code true} if Lucene {@code Base(t_r)} candidate collection should execute an
    * exhaustive exact FP32 scan across every eligible live document in all leaves under
-   * deterministic {@code (score DESC, String.valueOf(key) ASC)} tie-breaking prior to base top-k
-   * truncation.
+   * the shared deterministic {@code (score DESC, CanonicalKeyOrder.compareCanonicalKeys ASC)}
+   * total order prior to base top-k truncation.
    */
   public boolean isExhaustiveFp32() {
     return exhaustiveFp32;

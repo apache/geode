@@ -37,6 +37,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -96,6 +97,7 @@ import org.apache.geode.cache.lucene.internal.repository.IndexRepository;
 import org.apache.geode.cache.lucene.internal.repository.IndexRepositoryImpl;
 import org.apache.geode.cache.lucene.internal.repository.IndexResultCollector;
 import org.apache.geode.cache.lucene.internal.repository.serializer.SerializerUtil;
+import org.apache.geode.cache.lucene.internal.vector.CanonicalKeyOrder;
 import org.apache.geode.cache.lucene.internal.vector.Tier0VectorBucketListener;
 import org.apache.geode.cache.lucene.internal.vector.Tier0VectorDeltaBuffer;
 import org.apache.geode.cache.lucene.internal.vector.Tier0VectorRegistry;
@@ -6619,6 +6621,560 @@ public class DistributedHybridKnnFunctionJUnitTest {
         assertThat(h.getKey()).isEqualTo("x");
         assertThat(h.getScore()).isCloseTo(scoreV2, within(1e-4f));
       });
+    }
+  }
+
+  /**
+   * Verifies Theorem 2(1) v32 (R1 M5 + R2 M2) shared reference FP32 scorer, injective
+   * {@code keyTerm} / 1-live-document-per-key cardinality, and the shared canonical total key order
+   * {@link CanonicalKeyOrder#compareCanonicalKeys} ({@code (k.getClass().getName(),
+   * String.valueOf(k))}) across Tier-0, the Lucene base exhaustive FP32 scan, and the final merge:
+   * <ol>
+   * <li>(a) <b>Pre/post-flush score equivalence:</b> the same vectors are queried while resident
+   * in Tier-0 (scored by {@code VectorSimilarityScorer.scoreBatch} in
+   * {@code Tier0VectorDeltaBuffer.Snapshot.search}) and again after Path B flushes them to Lucene
+   * (scored by {@code VectorSimilarityScorer.score} in
+   * {@code IndexRepositoryImpl.executeQueryExhaustiveFp32}); for every {@code k in [1, 8]} the
+   * ordered top-{@code k} keys AND the raw IEEE-754 bits ({@link Float#floatToRawIntBits}) of
+   * every score are identical before flush (inline mask and oversample fallback), during the Path
+   * B flush query, and after flush, and equal to a reference oracle computed with the exact same
+   * {@code VectorSimilarityScorer.score} and {@code compareCanonicalKeys}.</li>
+   * <li>(b) <b>Total tie-break across heterogeneous keys at the truncation boundary:</b>
+   * {@code Integer(1)}, {@code Long(1L)}, and {@code String("1")} share one vector (identical
+   * score and identical {@code String.valueOf}), as do {@code Integer(2)} and {@code String("2")},
+   * spread across Tier-0 and Lucene with a higher-scoring masked key ({@code "0-masked"},
+   * tombstoned in Tier-0) and a higher-scoring filter-excluded key; the boundary at every
+   * {@code k} is resolved strictly as {@code Integer(1) < Long(1L) < "1"} and
+   * {@code Integer(2) < "2"} in Tier-0 alone, across Tier-0/Lucene in the final merge, and in the
+   * Lucene base heap alone after flush.</li>
+   * <li><b>Injective {@code keyTerm} and cardinality:</b> after flush every live key (including
+   * {@code Integer(1)} vs. {@code "1"}) has exactly one live Lucene document under distinct
+   * {@code SerializerUtil.toKeyTerm} terms, and the documented out-of-domain String /
+   * {@code Integer} byte collision is exhibited explicitly.</li>
+   * </ol>
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void exhaustiveFp32TotalKeyOrderAndPrePostFlushScoreEquivalenceAgainstReferenceOracle()
+      throws Exception {
+    // --- Shared canonical key order unit properties ---------------------------------------------
+    Object[] heterogeneous = new Object[] {1, 1L, "1", 2, "2", "k-a", "top", null};
+    for (Object a : heterogeneous) {
+      assertThat(CanonicalKeyOrder.compareCanonicalKeys(a, a)).isZero();
+      for (Object b : heterogeneous) {
+        int ab = CanonicalKeyOrder.compareCanonicalKeys(a, b);
+        int ba = CanonicalKeyOrder.compareCanonicalKeys(b, a);
+        assertThat(Integer.signum(ab)).isEqualTo(-Integer.signum(ba));
+        if (a != b) {
+          assertThat(ab).as("distinct keys %s vs %s must never collide", a, b).isNotZero();
+        }
+      }
+    }
+    assertThat(String.valueOf(Integer.valueOf(1))).isEqualTo(String.valueOf("1"));
+    assertThat(CanonicalKeyOrder.compareCanonicalKeys(1, "1")).isNegative();
+    assertThat(CanonicalKeyOrder.compareCanonicalKeys(1, 1L)).isNegative();
+    assertThat(CanonicalKeyOrder.compareCanonicalKeys(1L, "1")).isNegative();
+    assertThat(CanonicalKeyOrder.compareCanonicalKeys(2, "2")).isNegative();
+    assertThat(CanonicalKeyOrder.compareCanonicalKeys(Integer.valueOf(1), Integer.valueOf(1)))
+        .isZero();
+
+    // --- Injective keyTerm over the supported domain + documented out-of-domain collision -------
+    assertThat(SerializerUtil.toKeyTerm(1).bytes())
+        .isNotEqualTo(SerializerUtil.toKeyTerm("1").bytes());
+    assertThat(SerializerUtil.toKeyTerm(1).bytes())
+        .isNotEqualTo(SerializerUtil.toKeyTerm(1L).bytes());
+    assertThat(SerializerUtil.toKeyTerm(2).bytes())
+        .isNotEqualTo(SerializerUtil.toKeyTerm("2").bytes());
+    String outOfDomain = new String(new char[] {'9', (char) 0, (char) 0, (char) 0, (char) 1});
+    assertThat(SerializerUtil.toKeyTerm(1).bytes())
+        .isEqualTo(SerializerUtil.toKeyTerm(outOfDomain).bytes());
+
+    // --- Vectors (non-unit, odd dimension to exercise the scalar tail of every kernel) ----------
+    float[] queryVec = new float[] {1.0f, 0.25f, -0.5f, 0.125f, 0.75f};
+    float[] vMasked = new float[] {2.0f, 0.5f, -1.0f, 0.25f, 1.5f}; // cos = 1 (highest)
+    float[] vExcluded = new float[] {3.0f, 0.75f, -1.5f, 0.375f, 2.25f}; // cos = 1, filtered out
+    float[] vTop = new float[] {0.9f, 0.3f, -0.4f, 0.1f, 0.8f};
+    float[] vA = new float[] {0.7f, -0.2f, -0.6f, 0.4f, 0.3f};
+    float[] vTie = new float[] {0.5f, 0.6f, -0.1f, 0.2f, 0.55f};
+    float[] vLow = new float[] {-0.3f, 0.8f, 0.2f, 0.9f, 0.1f};
+
+    // Shared reference scorer: scoreBatch is element-wise bit-identical to score for all metrics.
+    float[][] allVecs = new float[][] {vMasked, vExcluded, vTop, vA, vTie, vLow};
+    for (VectorSimilarityFunction sim : new VectorSimilarityFunction[] {
+        VectorSimilarityFunction.COSINE, VectorSimilarityFunction.DOT_PRODUCT,
+        VectorSimilarityFunction.EUCLIDEAN, VectorSimilarityFunction.MAXIMUM_INNER_PRODUCT}) {
+      float[] batch = new float[allVecs.length];
+      VectorSimilarityScorer.scoreBatch(queryVec, allVecs, allVecs.length, sim, batch);
+      for (int i = 0; i < allVecs.length; i++) {
+        assertThat(Float.floatToRawIntBits(batch[i])).as("%s vec %d", sim, i)
+            .isEqualTo(
+                Float.floatToRawIntBits(VectorSimilarityScorer.score(queryVec, allVecs[i], sim)));
+      }
+    }
+
+    Map<Object, float[]> liveBooks = new LinkedHashMap<>();
+    liveBooks.put("top", vTop);
+    liveBooks.put("k-a", vA);
+    liveBooks.put(1, vTie);
+    liveBooks.put(1L, vTie);
+    liveBooks.put("1", vTie);
+    liveBooks.put(2, vLow);
+    liveBooks.put("2", vLow);
+
+    // Reference oracle: exact same VectorSimilarityScorer.score + compareCanonicalKeys.
+    List<EntryScore<Object>> oracle = new ArrayList<>();
+    for (Map.Entry<Object, float[]> e : liveBooks.entrySet()) {
+      oracle.add(new EntryScore<>(e.getKey(),
+          VectorSimilarityScorer.score(queryVec, e.getValue(), VectorSimilarityFunction.COSINE)));
+    }
+    oracle.sort((a, b) -> {
+      int cmp = Float.compare(b.getScore(), a.getScore());
+      return cmp != 0 ? cmp : CanonicalKeyOrder.compareCanonicalKeys(a.getKey(), b.getKey());
+    });
+    // Independent literal check of the oracle's heterogeneous tie runs.
+    List<Object> oracleKeys = new ArrayList<>();
+    for (EntryScore<Object> h : oracle) {
+      oracleKeys.add(h.getKey());
+    }
+    int tieStart = oracleKeys.indexOf(1);
+    assertThat(oracleKeys.subList(tieStart, tieStart + 3)).containsExactly(1, 1L, "1");
+    int lowStart = oracleKeys.indexOf(2);
+    assertThat(oracleKeys.subList(lowStart, lowStart + 2)).containsExactly(2, "2");
+    float scoreMasked =
+        VectorSimilarityScorer.score(queryVec, vMasked, VectorSimilarityFunction.COSINE);
+    assertThat(scoreMasked).isGreaterThan(oracle.get(0).getScore());
+
+    LuceneSerializer<Object[]> serializer = (idx, pair) -> {
+      Document doc = new Document();
+      doc.add(new KnnFloatVectorField(VECTOR_FIELD, (float[]) pair[0],
+          VectorSimilarityFunction.COSINE));
+      doc.add(new StringField("category", (String) pair[1], Field.Store.NO));
+      return Collections.singletonList(doc);
+    };
+
+    Tier0VectorRegistry registry = Tier0VectorRegistry.forCache(mockCache);
+    Tier0VectorDeltaBuffer<Object> buffer = registry.getOrCreateBuffer(REGION_PATH, INDEX_NAME, 0);
+
+    try (ByteBuffersDirectory dir = new ByteBuffersDirectory();
+        IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+      IndexRepositoryImpl repo = new IndexRepositoryImpl(
+          mockRegion, writer, serializer, mockStats, mockRegion, null, "lock", mockIndex);
+
+      // Committed Lucene base: masked highest key, Long(1L) tie, Integer(2) low tie, and "k-a".
+      repo.update("0-masked", new Object[] {vMasked, "books"});
+      repo.update(1L, new Object[] {vTie, "books"});
+      repo.commitAndRefreshBlocking();
+      repo.update(2, new Object[] {vLow, "books"});
+      repo.update("k-a", new Object[] {vA, "books"});
+      repo.commitAndRefreshBlocking();
+
+      // Tier-0: tombstone masking "0-masked", heterogeneous ties Integer(1) vs "1" (Tier-0 heap),
+      // "2" tying Lucene Integer(2) (final merge), and a filter-excluded highest-score entry.
+      buffer.destroy("0-masked");
+      buffer.put("top", vTop, Map.of("category", "books"), new Object[] {vTop, "books"});
+      buffer.put("1", vTie, Map.of("category", "books"), new Object[] {vTie, "books"});
+      buffer.put(1, vTie, Map.of("category", "books"), new Object[] {vTie, "books"});
+      buffer.put("2", vLow, Map.of("category", "books"), new Object[] {vLow, "books"});
+      buffer.put("excluded", vExcluded, Map.of("category", "music"),
+          new Object[] {vExcluded, "music"});
+
+      when(mockRepoManager.getRepositoriesByBucket(eq(mockContext), eq(false)))
+          .thenReturn(Map.of(0, repo));
+
+      List<List<EntryScore<Object>>> preFlush = new ArrayList<>();
+      int savedMaxClauses = IndexSearcher.getMaxClauseCount();
+      for (int k = 1; k <= 8; k++) {
+        HybridKnnQueryContext ctx = HybridKnnQueryContext
+            .builder(INDEX_NAME, VECTOR_FIELD, queryVec, k)
+            .similarityFunction(VectorSimilarityFunction.COSINE)
+            .addMetadataFilter("category", "books")
+            .exhaustiveFp32(true)
+            .build();
+        List<EntryScore<Object>> inline = executeContext(ctx);
+        assertMatchesOracleBitwise(inline, oracle, k);
+        preFlush.add(inline);
+
+        // Same cut through the oversample fallback (k' = k + |T_mask|, post-hoc masking).
+        IndexSearcher.setMaxClauseCount(2);
+        try {
+          List<EntryScore<Object>> oversample = executeContext(ctx);
+          assertMatchesOracleBitwise(oversample, oracle, k);
+        } finally {
+          IndexSearcher.setMaxClauseCount(savedMaxClauses);
+        }
+      }
+      assertThat(buffer.getTotalSize()).isGreaterThan(0);
+
+      // Path B (unsupported FuzzyQuery) flushes every Tier-0 vector and tombstone into Lucene.
+      HybridKnnQueryContext pathBCtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 8)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .filterQuery("category:boks~1", "category")
+          .exhaustiveFp32(true)
+          .build();
+      assertMatchesOracleBitwise(executeContext(pathBCtx), oracle, 8);
+      assertThat(buffer.getTotalSize()).isEqualTo(0);
+
+      // 1-live-document-per-key after flush; Integer(1) and "1" are distinct live documents.
+      Map<Object, Integer> liveDocsPerKey = new HashMap<>();
+      try (DirectoryReader reader = DirectoryReader.open(dir)) {
+        StoredFields sf = reader.storedFields();
+        for (LeafReaderContext leaf : reader.leaves()) {
+          Bits liveDocs = leaf.reader().getLiveDocs();
+          for (int d = 0; d < leaf.reader().maxDoc(); d++) {
+            if (liveDocs == null || liveDocs.get(d)) {
+              liveDocsPerKey.merge(SerializerUtil.getKey(sf.document(leaf.docBase + d)), 1,
+                  Integer::sum);
+            }
+          }
+        }
+      }
+      Set<Object> expectedLuceneKeys = new HashSet<>(liveBooks.keySet());
+      expectedLuceneKeys.add("excluded");
+      assertThat(liveDocsPerKey.keySet()).containsExactlyInAnyOrderElementsOf(expectedLuceneKeys);
+      assertThat(liveDocsPerKey.values()).containsOnly(1);
+
+      // Post-flush: every vector now scored by the Lucene base exhaustive scan; identical output.
+      for (int k = 1; k <= 8; k++) {
+        HybridKnnQueryContext ctx = HybridKnnQueryContext
+            .builder(INDEX_NAME, VECTOR_FIELD, queryVec, k)
+            .similarityFunction(VectorSimilarityFunction.COSINE)
+            .addMetadataFilter("category", "books")
+            .exhaustiveFp32(true)
+            .build();
+        List<EntryScore<Object>> postFlush = executeContext(ctx);
+        assertMatchesOracleBitwise(postFlush, oracle, k);
+        List<EntryScore<Object>> before = preFlush.get(k - 1);
+        assertThat(postFlush).hasSameSizeAs(before);
+        for (int i = 0; i < postFlush.size(); i++) {
+          assertThat(postFlush.get(i).getKey()).isEqualTo(before.get(i).getKey());
+          assertThat(Float.floatToRawIntBits(postFlush.get(i).getScore()))
+              .isEqualTo(Float.floatToRawIntBits(before.get(i).getScore()));
+        }
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private List<EntryScore<Object>> executeContext(HybridKnnQueryContext ctx) {
+    ResultSender<TopEntriesCollector> sender = mock(ResultSender.class);
+    when(mockContext.getResultSender()).thenReturn(sender);
+    when(mockContext.getArguments()).thenReturn(ctx);
+    new DistributedHybridKnnFunction().execute(mockContext);
+    ArgumentCaptor<TopEntriesCollector> captor = ArgumentCaptor.forClass(TopEntriesCollector.class);
+    verify(sender).lastResult(captor.capture());
+    return captor.getValue().getEntries().getHits();
+  }
+
+  private static void assertMatchesOracleBitwise(List<EntryScore<Object>> actual,
+      List<EntryScore<Object>> oracle, int k) {
+    List<EntryScore<Object>> expected = oracle.subList(0, Math.min(k, oracle.size()));
+    assertThat(actual).as("k=%d size", k).hasSameSizeAs(expected);
+    for (int i = 0; i < expected.size(); i++) {
+      assertThat(actual.get(i).getKey()).as("k=%d rank %d key", k, i)
+          .isEqualTo(expected.get(i).getKey());
+      assertThat(Float.floatToRawIntBits(actual.get(i).getScore()))
+          .as("k=%d rank %d key %s score bits", k, i, expected.get(i).getKey())
+          .isEqualTo(Float.floatToRawIntBits(expected.get(i).getScore()));
+    }
+  }
+
+  /**
+   * Single-bucket two-replica ({@code B1}, {@code B2}) harness whose {@link BucketRegion} mocks
+   * read live values and tombstones from mutable per-replica maps, so a schedule can model partial
+   * replication, crash, redundancy-recovery transfer, and superseding writes over the full abstract
+   * bucket state {@code M(t): K -> (V x Meta) U {bot}}.
+   */
+  private final class AbsenceHarness implements AutoCloseable {
+    final Map<Object, Object[]> b1Live = new java.util.concurrent.ConcurrentHashMap<>();
+    final Set<Object> b1Tombs = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    final Map<Object, Object[]> b2Live = new java.util.concurrent.ConcurrentHashMap<>();
+    final Set<Object> b2Tombs = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    final BucketRegion bucketB1;
+    final BucketRegion bucketB2;
+    final java.util.concurrent.atomic.AtomicReference<BucketRegion> active =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    final PartitionedRegion pr;
+    final Tier0VectorBucketListener<String, Object[]> listener;
+    final PartitionListener partitionListener;
+    final ByteBuffersDirectory dir = new ByteBuffersDirectory();
+    final IndexWriter writer;
+    final IndexRepositoryImpl repo;
+    private long nextSeq = 100L;
+
+    AbsenceHarness(List<String> keys) throws IOException, BucketNotFoundException {
+      BucketAdvisor advisor = mock(BucketAdvisor.class);
+      when(advisor.isPrimary()).thenReturn(true);
+      bucketB1 = replica(b1Live, b1Tombs, keys, advisor);
+      bucketB2 = replica(b2Live, b2Tombs, keys, advisor);
+      active.set(bucketB1);
+
+      PartitionedRegionDataStore dataStore = mock(PartitionedRegionDataStore.class);
+      when(dataStore.getLocalBucketById(0)).thenAnswer(inv -> active.get());
+      pr = mock(PartitionedRegion.class);
+      when(pr.getFullPath()).thenReturn(REGION_PATH);
+      when(pr.getRegionService()).thenReturn(mockCache);
+      when(pr.getDataStore()).thenReturn(dataStore);
+      when(pr.isDestroyed()).thenReturn(false);
+      KeyInfo keyInfo0 = mock(KeyInfo.class);
+      when(keyInfo0.getBucketId()).thenReturn(0);
+      when(pr.getKeyInfo(any(), any())).thenReturn(keyInfo0);
+
+      when(mockContext.getDataSet()).thenReturn(pr);
+      when(mockIndex.getRegionPath()).thenReturn(REGION_PATH);
+      when(mockIndex.getName()).thenReturn(INDEX_NAME);
+      when(mockRepoManager.getIndex()).thenReturn(mockIndex);
+
+      listener = new Tier0VectorBucketListener<>(INDEX_NAME, pair -> (float[]) pair[0],
+          pair -> Map.of("category", (String) pair[1]));
+      partitionListener = listener.createPartitionListener();
+      partitionListener.afterRegionCreate(pr);
+
+      LuceneSerializer<Object[]> serializer = (idx, pair) -> {
+        Document doc = new Document();
+        doc.add(new KnnFloatVectorField(VECTOR_FIELD, (float[]) pair[0],
+            VectorSimilarityFunction.COSINE));
+        doc.add(new StringField("category", (String) pair[1], Field.Store.NO));
+        return Collections.singletonList(doc);
+      };
+      writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()));
+      repo = new IndexRepositoryImpl(
+          bucketB1, writer, serializer, mockStats, bucketB1, null, "lock", mockIndex);
+      when(mockRepoManager.getRepositoriesByBucket(eq(mockContext), eq(false)))
+          .thenReturn(Map.of(0, repo));
+    }
+
+    private BucketRegion replica(Map<Object, Object[]> live, Set<Object> tombs, List<String> keys,
+        BucketAdvisor advisor) {
+      BucketRegion bucket = mock(BucketRegion.class);
+      when(bucket.getId()).thenReturn(0);
+      when(bucket.isDestroyed()).thenReturn(false);
+      when(bucket.isEmpty()).thenReturn(false);
+      when(bucket.getBucketAdvisor()).thenReturn(advisor);
+      when(bucket.keySet()).thenAnswer(inv -> new HashSet<>(live.keySet()));
+      List<RegionEntry> tombEntries = new ArrayList<>();
+      for (String key : keys) {
+        RegionEntry re = mock(RegionEntry.class);
+        when(re.getKey()).thenReturn(key);
+        when(re.isTombstone()).thenAnswer(inv -> tombs.contains(key));
+        tombEntries.add(re);
+        EntrySnapshot es = mock(EntrySnapshot.class);
+        when(es.getRawValue(true)).thenAnswer(inv -> live.get(key));
+        when(bucket.getRegionEntry(key)).thenReturn(re);
+        when(bucket.getEntry(key)).thenAnswer(inv -> live.containsKey(key) ? es : null);
+      }
+      RegionMap regionMap = mock(RegionMap.class);
+      when(regionMap.regionEntries()).thenAnswer(inv -> {
+        List<RegionEntry> result = new ArrayList<>();
+        for (RegionEntry re : tombEntries) {
+          if (tombs.contains(re.getKey())) {
+            result.add(re);
+          }
+        }
+        return result;
+      });
+      when(bucket.getRegionMap()).thenReturn(regionMap);
+      return bucket;
+    }
+
+    /** Promotes {@code bucket} (after demoting/crashing the current primary, if any). */
+    void promote(BucketRegion bucket, boolean crashPrevious) {
+      if (crashPrevious) {
+        partitionListener.afterSecondary(0);
+      }
+      active.set(bucket);
+      partitionListener.afterPrimary(0);
+    }
+
+    /** Acknowledged write on the current primary: Tier-0 listener callback for put/destroy. */
+    @SuppressWarnings("unchecked")
+    void listenerEvent(String key, Object[] newValue) {
+      EntryEventImpl event = mock(EntryEventImpl.class);
+      when(event.getRegion()).thenReturn(pr);
+      when(event.getKey()).thenReturn(key);
+      when(event.getNewValue()).thenReturn(newValue);
+      when(event.getEventId()).thenReturn(new EventID(new byte[] {21}, 1L, nextSeq++));
+      if (newValue == null) {
+        listener.afterDestroy(event);
+      } else {
+        listener.afterCreate(event);
+      }
+    }
+
+    List<EntryScore<Object>> queryPathA(float[] queryVec) {
+      return executeContext(HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .addMetadataFilter("category", "books")
+          .exhaustiveFp32(true)
+          .build());
+    }
+
+    List<EntryScore<Object>> queryPathB(float[] queryVec) {
+      return executeContext(HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .filterQuery("category:boks~1", "category")
+          .exhaustiveFp32(true)
+          .build());
+    }
+
+    @Override
+    public void close() throws IOException {
+      partitionListener.afterSecondary(0);
+      writer.close();
+      dir.close();
+    }
+  }
+
+  private static void assertSingleHit(List<EntryScore<Object>> hits, Object key, float score) {
+    assertThat(hits).singleElement().satisfies(h -> {
+      assertThat(h.getKey()).isEqualTo(key);
+      assertThat(Float.floatToRawIntBits(h.getScore()))
+          .isEqualTo(Float.floatToRawIntBits(score));
+    });
+  }
+
+  /**
+   * Verifies Theorem 2(1) v32 (R1 M1 + R2 M1) Class G over the full abstract bucket state
+   * {@code M(t): K -> (V x Meta) U {bot}}, where reads observe keys through absence (empty results,
+   * tombstones) exactly as through presence, under BOTH negative-observation schedules:
+   * <ol>
+   * <li><b>(i) Partially replicated create {@code x}:</b> {@code w(x=v1)} reaches ONLY {@code B1};
+   * {@code B1} promotes and {@code r_1} returns {@code x}; {@code B1} crashes.
+   * <ul>
+   * <li><b>Class L boundary:</b> {@code B2} promotes before {@code w} is transferred or superseded
+   * and {@code r_2} returns empty ({@code M_B2(x) = bot}) on Path A and Path B.</li>
+   * <li><b>Class G (transferred):</b> redundancy recovery transfers {@code x=v1} to {@code B2}
+   * before {@code t_hyd(B2)}; {@code r_2} returns {@code x} with bit-identical score.</li>
+   * <li><b>Class G (superseded):</b> an acknowledged destroy of {@code x} on {@code B1} (tombstone
+   * replicated to {@code B2}, which never received {@code w}) supersedes {@code w}; {@code B1}
+   * reads empty, then {@code B2} reads empty — history {@code w(x) -> r_1(x) -> d(x) ->
+   * r_1'(bot) -> r_2(bot)}.</li>
+   * </ul>
+   * </li>
+   * <li><b>(ii) Acknowledged {@code y} then partially replicated unacknowledged destroy:</b>
+   * {@code y=v0} is acknowledged and flushed to Lucene; {@code d(y)} reaches ONLY {@code B1};
+   * {@code B1} promotes and {@code r_1} returns empty (the Tier-0 tombstone masks Lucene's
+   * {@code y}); {@code B1} crashes.
+   * <ul>
+   * <li><b>Class L boundary:</b> {@code B2} promotes before {@code d(y)} replicates and {@code y}
+   * reappears in {@code r_2} with {@code v0}'s score.</li>
+   * <li><b>Class G (transferred):</b> the tombstone replicates to {@code B2} before
+   * {@code t_hyd(B2)}; {@code r_2} returns empty on Path A and Path B (which flushes the tombstone
+   * and deletes Lucene's {@code y}).</li>
+   * <li><b>Class G (superseded):</b> an acknowledged re-put {@code y=v2} on {@code B1} replicated
+   * to
+   * {@code B2} supersedes {@code d(y)}; {@code r_1'} and {@code r_2} both return {@code y=v2},
+   * never {@code v0} — history {@code w(y=v0) -> d(y) -> r_1(bot) -> w(y=v2) -> r_1'(v2) ->
+   * r_2(v2)}.</li>
+   * </ul>
+   * </li>
+   * </ol>
+   */
+  @Test
+  public void observationsThroughAbsencePartiallyReplicatedCreateAndDestroyShowClassLBoundaryAndClassGPreservation()
+      throws Exception {
+    float[] queryVec = new float[] {1.0f, 0.0f};
+    float[] v0 = new float[] {0.30f, (float) Math.sqrt(1.0 - 0.09)};
+    float[] v1 = new float[] {0.70f, (float) Math.sqrt(1.0 - 0.49)};
+    float[] v2 = new float[] {0.99f, (float) Math.sqrt(1.0 - 0.99 * 0.99)};
+    float scoreV0 = VectorSimilarityScorer.score(queryVec, v0, VectorSimilarityFunction.COSINE);
+    float scoreV1 = VectorSimilarityScorer.score(queryVec, v1, VectorSimilarityFunction.COSINE);
+    float scoreV2 = VectorSimilarityScorer.score(queryVec, v2, VectorSimilarityFunction.COSINE);
+    Object[] payloadV0 = new Object[] {v0, "books"};
+    Object[] payloadV1 = new Object[] {v1, "books"};
+    Object[] payloadV2 = new Object[] {v2, "books"};
+    List<String> keys = List.of("x", "y");
+
+    // ---- Schedule (i): partially replicated create x (B1 only) ---------------------------------
+    // (i)-L: Class L boundary — B2 promotes before x is transferred/superseded: r_2 is empty.
+    try (AbsenceHarness h = new AbsenceHarness(keys)) {
+      h.b1Live.put("x", payloadV1);
+      h.promote(h.bucketB1, false);
+      assertSingleHit(h.queryPathA(queryVec), "x", scoreV1);
+      h.promote(h.bucketB2, true);
+      assertThat(h.queryPathA(queryVec)).isEmpty();
+      assertThat(h.queryPathB(queryVec)).isEmpty();
+    }
+    Tier0VectorRegistry.removeCache(mockCache);
+
+    // (i)-G transferred: redundancy recovery copies x=v1 to B2 strictly before t_hyd(B2).
+    try (AbsenceHarness h = new AbsenceHarness(keys)) {
+      h.b1Live.put("x", payloadV1);
+      h.promote(h.bucketB1, false);
+      assertSingleHit(h.queryPathA(queryVec), "x", scoreV1);
+      h.b2Live.put("x", payloadV1);
+      h.promote(h.bucketB2, true);
+      assertSingleHit(h.queryPathA(queryVec), "x", scoreV1);
+      assertSingleHit(h.queryPathB(queryVec), "x", scoreV1);
+    }
+    Tier0VectorRegistry.removeCache(mockCache);
+
+    // (i)-G superseded: acknowledged destroy d(x) on B1 replicates its tombstone to B2.
+    try (AbsenceHarness h = new AbsenceHarness(keys)) {
+      h.b1Live.put("x", payloadV1);
+      h.promote(h.bucketB1, false);
+      assertSingleHit(h.queryPathA(queryVec), "x", scoreV1);
+      h.b1Live.remove("x");
+      h.b1Tombs.add("x");
+      h.b2Tombs.add("x");
+      h.listenerEvent("x", null);
+      assertThat(h.queryPathA(queryVec)).isEmpty();
+      h.promote(h.bucketB2, true);
+      assertThat(h.queryPathA(queryVec)).isEmpty();
+      assertThat(h.queryPathB(queryVec)).isEmpty();
+    }
+    Tier0VectorRegistry.removeCache(mockCache);
+
+    // ---- Schedule (ii): acknowledged y=v0, then partially replicated unacked destroy (B1 only) --
+    // (ii)-L: Class L boundary — B2 promotes before d(y) replicates: y reappears with v0.
+    try (AbsenceHarness h = new AbsenceHarness(keys)) {
+      h.repo.update("y", payloadV0);
+      h.repo.commitAndRefreshBlocking();
+      h.b1Tombs.add("y");
+      h.b2Live.put("y", payloadV0);
+      h.promote(h.bucketB1, false);
+      assertThat(h.queryPathA(queryVec)).isEmpty();
+      h.promote(h.bucketB2, true);
+      assertSingleHit(h.queryPathA(queryVec), "y", scoreV0);
+      assertSingleHit(h.queryPathB(queryVec), "y", scoreV0);
+    }
+    Tier0VectorRegistry.removeCache(mockCache);
+
+    // (ii)-G transferred: the tombstone for d(y) replicates to B2 strictly before t_hyd(B2).
+    try (AbsenceHarness h = new AbsenceHarness(keys)) {
+      h.repo.update("y", payloadV0);
+      h.repo.commitAndRefreshBlocking();
+      h.b1Tombs.add("y");
+      h.b2Live.put("y", payloadV0);
+      h.promote(h.bucketB1, false);
+      assertThat(h.queryPathA(queryVec)).isEmpty();
+      h.b2Live.remove("y");
+      h.b2Tombs.add("y");
+      h.promote(h.bucketB2, true);
+      assertThat(h.queryPathA(queryVec)).isEmpty();
+      assertThat(h.queryPathB(queryVec)).isEmpty();
+      assertThat(h.repo.collectIndexedKeys()).doesNotContain("y");
+    }
+    Tier0VectorRegistry.removeCache(mockCache);
+
+    // (ii)-G superseded: acknowledged re-put y=v2 on B1 replicates to B2 and supersedes d(y).
+    try (AbsenceHarness h = new AbsenceHarness(keys)) {
+      h.repo.update("y", payloadV0);
+      h.repo.commitAndRefreshBlocking();
+      h.b1Tombs.add("y");
+      h.b2Live.put("y", payloadV0);
+      h.promote(h.bucketB1, false);
+      assertThat(h.queryPathA(queryVec)).isEmpty();
+      h.b1Tombs.remove("y");
+      h.b1Live.put("y", payloadV2);
+      h.b2Live.put("y", payloadV2);
+      h.listenerEvent("y", payloadV2);
+      assertSingleHit(h.queryPathA(queryVec), "y", scoreV2);
+      h.promote(h.bucketB2, true);
+      assertSingleHit(h.queryPathA(queryVec), "y", scoreV2);
+      assertSingleHit(h.queryPathB(queryVec), "y", scoreV2);
     }
   }
 
