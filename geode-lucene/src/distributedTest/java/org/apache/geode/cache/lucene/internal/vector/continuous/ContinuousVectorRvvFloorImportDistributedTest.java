@@ -571,6 +571,179 @@ public class ContinuousVectorRvvFloorImportDistributedTest implements Serializab
     }
   }
 
+  /**
+   * R1 M3 3-server {@code rf=2} DUnit test: verifies that each replicated {@code TailMutation}
+   * retains its immutable admission match set across failover with intervening subscription churn
+   * ({@code unregisterSubscription("sub-old")} + {@code registerSubscription("sub-new")} strictly
+   * between original mutation admission on primary/backups and promoted-backup replay). Pre-churn
+   * mutations replayed from the promoted backup reproduce the EXACT admission-time tuple set
+   * ({@code sub-persist} + {@code sub-old}, ZERO spurious {@code sub-new}), whereas post-promotion
+   * live writes reproduce the updated subscription set ({@code sub-persist} + {@code sub-new},
+   * ZERO {@code sub-old}).
+   */
+  @Test
+  public void promotedBackupReplayReproducesExactAdmissionMatchSetUnderInterveningSubscriptionChurn()
+      throws Exception {
+    RvvClientGate clientGate = new RvvClientGate();
+    clientGate.registerSubscription("sub-persist");
+    clientGate.registerSubscription("sub-old");
+    clientGate.registerSubscription("sub-new");
+    List<ContinuousVectorEvent> delivered = new CopyOnWriteArrayList<>();
+    clientGate.addListener(delivered::add);
+    receiver = new ClientEventReceiver(clientGate);
+    int receiverPort = receiver.getPort();
+
+    MemberVM locator = cluster.startLocatorVM(0);
+    int locatorPort = locator.getPort();
+    MemberVM server1 = cluster.startServerVM(1, locatorPort);
+    MemberVM server2 = cluster.startServerVM(2, locatorPort);
+    MemberVM server3 = cluster.startServerVM(3, locatorPort);
+    MemberVM[] servers = new MemberVM[] {server1, server2, server3};
+    boolean[] alive = new boolean[] {true, true, true};
+
+    try {
+      Random rng = new Random(20261229L);
+      float[] queryVec = randomUnitVector(rng, VECTOR_DIM);
+      List<VectorSubscription> initialSubs = new ArrayList<>();
+      initialSubs.add(new VectorSubscription("sub-persist", queryVec, 0.90f));
+      initialSubs.add(new VectorSubscription("sub-old", queryVec, 0.90f));
+
+      for (MemberVM server : servers) {
+        server.invoke(() -> initializeServerNode(initialSubs, receiverPort));
+      }
+
+      // Admit 10 mutations across primary P and both rf=2 backups (B1, B2)
+      server1.invoke(() -> {
+        Region<String, float[]> region = ClusterStartupRule.getCache().getRegion(REGION_NAME);
+        for (int i = 1; i <= 10; i++) {
+          region.put("churn-doc-" + i, queryVec);
+        }
+      });
+
+      int primaryIdx = -1;
+      String primaryMemberId = null;
+      for (int idx = 0; idx < servers.length; idx++) {
+        String candidate = servers[idx].invoke(() -> {
+          PartitionedRegion pr =
+              (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+          if (pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)) {
+            return pr.getDataStore().getLocalBucketById(0).getVersionMember().toString();
+          }
+          return null;
+        });
+        if (candidate != null) {
+          primaryIdx = idx;
+          primaryMemberId = candidate;
+          break;
+        }
+      }
+      assertThat(primaryIdx).isGreaterThanOrEqualTo(0);
+      final String mP = primaryMemberId;
+
+      int backupIdxA = (primaryIdx + 1) % 3;
+      int backupIdxB = (primaryIdx + 2) % 3;
+      MemberVM backupAVm = servers[backupIdxA];
+      MemberVM backupBVm = servers[backupIdxB];
+
+      await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> {
+        assertThat(backupAVm.invoke(() -> serverService.getTailSize(0, mP)))
+            .isGreaterThanOrEqualTo(10);
+        assertThat(backupBVm.invoke(() -> serverService.getTailSize(0, mP)))
+            .isGreaterThanOrEqualTo(10);
+      });
+
+      // Intervening subscription churn on BOTH backups strictly BEFORE primary crash & promotion!
+      for (MemberVM backup : new MemberVM[] {backupAVm, backupBVm}) {
+        backup.invoke(() -> {
+          assertThat(serverService.unregisterSubscription("sub-old")).isTrue();
+          serverService.registerSubscription("sub-new", queryVec, 0.90f);
+        });
+      }
+
+      // Crash primary P -> one surviving backup promotes to B1
+      alive[primaryIdx] = false;
+      cluster.crashVM(primaryIdx + 1);
+
+      await().atMost(30, TimeUnit.SECONDS).until(() -> {
+        boolean aPrim = backupAVm.invoke(() -> {
+          PartitionedRegion pr =
+              (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+          return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)
+              && serverService.getDispatcher().getTotalPromotionsHandled() >= 1L;
+        });
+        boolean bPrim = backupBVm.invoke(() -> {
+          PartitionedRegion pr =
+              (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+          return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)
+              && serverService.getDispatcher().getTotalPromotionsHandled() >= 1L;
+        });
+        return aPrim || bPrim;
+      });
+
+      boolean aIsPromoted = backupAVm.invoke(() -> {
+        PartitionedRegion pr =
+            (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+        return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0);
+      });
+      MemberVM promotedB1 = aIsPromoted ? backupAVm : backupBVm;
+
+      // Verify reconnect replay on promoted B1 for pre-churn versions (5, 10] reproduces EXACT
+      // admission match set {sub-persist, sub-old} with ZERO spurious sub-new!
+      List<String> replayedTuples = promotedB1.invoke(() -> {
+        List<ContinuousVectorEvent> replayed = serverService.admitAndReplayForReconnect(
+            "churn-reconnect-client", 0, Collections.singletonMap(mP, 5L));
+        List<String> tuples = new ArrayList<>();
+        for (ContinuousVectorEvent ev : replayed) {
+          if (!ev.isHeartbeat()) {
+            tuples.add(ev.getSubscriptionId() + "|" + ev.getKey() + "|" + ev.getRegionVersion());
+          }
+        }
+        return tuples;
+      });
+      List<String> expectedPreChurnTuples = new ArrayList<>();
+      for (int i = 6; i <= 10; i++) {
+        expectedPreChurnTuples.add("sub-persist|churn-doc-" + i + "|" + i);
+        expectedPreChurnTuples.add("sub-old|churn-doc-" + i + "|" + i);
+      }
+      assertThat(replayedTuples).containsExactlyInAnyOrderElementsOf(expectedPreChurnTuples);
+      assertThat(replayedTuples).noneMatch(t -> t.startsWith("sub-new|"));
+
+      // Verify live TCP delivery from promotion replay ALSO never emitted sub-new for pre-churn
+      // churn-doc-1..10
+      await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> {
+        assertThat(delivered).anyMatch(
+            ev -> "sub-persist".equals(ev.getSubscriptionId()) && "churn-doc-10".equals(
+                ev.getKey()));
+      });
+      assertThat(delivered)
+          .noneMatch(ev -> "sub-new".equals(ev.getSubscriptionId())
+              && String.valueOf(ev.getKey()).startsWith("churn-doc-"));
+
+      // Post-promotion live writes reflect updated subscriptions: sub-persist + sub-new (NOT
+      // sub-old)
+      promotedB1.invoke(() -> {
+        Region<String, float[]> region = ClusterStartupRule.getCache().getRegion(REGION_NAME);
+        region.put("post-churn-doc-1", queryVec);
+        region.put("post-churn-doc-2", queryVec);
+      });
+      await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> {
+        assertThat(delivered).anyMatch(ev -> "sub-persist".equals(ev.getSubscriptionId())
+            && "post-churn-doc-2".equals(ev.getKey()));
+        assertThat(delivered).anyMatch(ev -> "sub-new".equals(ev.getSubscriptionId())
+            && "post-churn-doc-2".equals(ev.getKey()));
+      });
+      assertThat(delivered)
+          .noneMatch(ev -> "sub-old".equals(ev.getSubscriptionId())
+              && String.valueOf(ev.getKey()).startsWith("post-churn-doc-"));
+    } finally {
+      for (int idx = 0; idx < servers.length; idx++) {
+        if (alive[idx]) {
+          servers[idx].invoke(ContinuousVectorRvvFloorImportDistributedTest::shutdownServerNode);
+        }
+      }
+    }
+  }
+
   private static void initializeServerNode(List<VectorSubscription> subscriptions,
       int receiverPort) throws IOException {
     RouterConfig config = RouterConfig.builder(VECTOR_DIM)

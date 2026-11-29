@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -5626,27 +5627,45 @@ public class RvvMonotonicVectorDispatcherTest {
         .containsExactly(64L);
     assertThat(b2.isResyncRequired(bucketId, memberId)).isFalse();
 
-    // Also verify non-crash B1 admission caps replay strictly at V_enq_dur=64 until 65 replicates
+    // Surviving-B1 branch (R1 M2): with B1 at V_enq=65 and B2 at V_enq=64, B1 still reports
+    // durableReplayFrontier=64 (crash-safe prefix guaranteed across all promotable replicas), but
+    // atomically enqueues (63, 65] = [64, 65] BEFORE attaching live dispatch at 66 -> when 66
+    // arrives, subscriber receives strictly [64, 65, 66] with ZERO 64->66 skip!
     b1.getDispatcher().setAfterLowerPinAckBeforeDispatchHookForTest(null);
+    List<ContinuousVectorEvent> survivingDelivered = new ArrayList<>();
+    ContinuousVectorEventSink survivingSink = ev -> {
+      if (!ev.isHeartbeat()) {
+        survivingDelivered.add(ev);
+      }
+    };
     RvvMonotonicVectorDispatcher.ReconnectAdmissionResult b1Healthy =
         b1.admitAndReplayForReconnectWithResult("S_ret_2", bucketId,
-            Collections.singletonMap(memberId, 63L));
+            Collections.singletonMap(memberId, 63L), survivingSink,
+            () -> b1.addEventSink(survivingSink));
     assertThat(b1Healthy.isAdmitted()).isTrue();
     assertThat(b1Healthy.getDurableReplayFrontier()).isEqualTo(64L);
+    assertThat(b1Healthy.getLocalContiguousEnq(memberId)).isEqualTo(65L);
     assertThat(b1Healthy.getReplayedEvents())
         .extracting(ContinuousVectorEvent::getRegionVersion)
-        .containsExactly(64L);
+        .containsExactly(64L, 65L);
 
-    // Once version 65 replicates to B2, V_enq_dur advances to 65!
+    b1.onBucketMutation(bucketId, memberId, 66L, "k-66-live", vec, true);
+    assertThat(survivingDelivered)
+        .extracting(ContinuousVectorEvent::getRegionVersion)
+        .containsExactly(64L, 65L, 66L);
+    b1.removeEventSink(survivingSink);
+
+    // Once versions 65 and 66 replicate to B2, V_enq_dur advances to 66!
     b2.onBucketMutation(bucketId, memberId, 65L, "k-65-replicated", vec, false);
+    b2.onBucketMutation(bucketId, memberId, 66L, "k-66-replicated", vec, false);
     RvvMonotonicVectorDispatcher.ReconnectAdmissionResult b1AfterRep =
         b1.admitAndReplayForReconnectWithResult("S_ret_3", bucketId,
             Collections.singletonMap(memberId, 63L));
     assertThat(b1AfterRep.isAdmitted()).isTrue();
-    assertThat(b1AfterRep.getDurableReplayFrontier()).isEqualTo(65L);
+    assertThat(b1AfterRep.getDurableReplayFrontier()).isEqualTo(66L);
     assertThat(b1AfterRep.getReplayedEvents())
         .extracting(ContinuousVectorEvent::getRegionVersion)
-        .containsExactly(64L, 65L);
+        .containsExactly(64L, 65L, 66L);
   }
 
   /**
@@ -5904,6 +5923,475 @@ public class RvvMonotonicVectorDispatcherTest {
         assertThat(gate2.getHighWaterVersion("sub-1", bucketId, memberId)).isEqualTo(8L);
         assertThat(consumer2.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 8L);
         assertThat(acksOnRecovery).containsExactly(8L);
+      } finally {
+        wal2.close();
+      }
+    } finally {
+      Files.deleteIfExists(walPath);
+    }
+  }
+
+  /**
+   * Proves R2 M1 (Held acknowledged version {@code v + 1} above open gap {@code v} both without
+   * promotion on {@code B1} and after promotion to {@code B2}): a mutation ACK guarantees
+   * {@code v + 1} is shadow-buffered on all promotable replicas (NOT contiguous enqueue while
+   * earlier {@code v} is transiently missing). Reconnect at {@code v - 1} (or earlier) replays
+   * strictly {@code (V_client, v - 1]}, and once {@code v} arrives ({@code < T_gap}), {@code v}
+   * and {@code v + 1} drain contiguously in strict ascending order into live dispatch both on
+   * surviving primary {@code B1} and on promoted backup {@code B2}.
+   */
+  @Test
+  public void heldAcknowledgedVersionAboveOpenGapDrainsInOrderAfterReconnectOnPrimaryAndPromotedBackup() {
+    final int bucketId = 284;
+    final String memberId = "member-held-gap";
+    final long missingV = 10L;
+    final long heldVPlus1 = 11L;
+    float[] vec = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+
+    // --- Schedule (b1): Without promotion (on surviving primary B1) ---
+    {
+      ContinuousVectorQueryService b1 = new ContinuousVectorQueryService(4);
+      ContinuousVectorQueryService b2 = new ContinuousVectorQueryService(4);
+      b1.registerSubscription("sub-main", vec, 0.90f);
+      b2.registerSubscription("sub-main", vec, 0.90f);
+
+      for (long v = 1L; v <= missingV - 1L; v++) {
+        b1.onBucketMutation(bucketId, memberId, v, "k-" + v, vec, true);
+        b2.onBucketMutation(bucketId, memberId, v, "k-" + v, vec, false);
+      }
+      // v=10 transiently missing; acknowledged v+1=11 shadow-buffered on BOTH B1 and B2!
+      assertThat(b1.onBucketMutation(bucketId, memberId, heldVPlus1, "k-11", vec, true)).isEmpty();
+      b2.onBucketMutation(bucketId, memberId, heldVPlus1, "k-11", vec, false);
+
+      assertThat(b1.getEnqueuedHeadVersion(bucketId, memberId)).isEqualTo(9L);
+      assertThat(b2.getEnqueuedHeadVersion(bucketId, memberId)).isEqualTo(9L);
+      assertThat(b1.getReceivedHeadVersion(bucketId, memberId)).isEqualTo(11L);
+      assertThat(b2.getReceivedHeadVersion(bucketId, memberId)).isEqualTo(11L);
+      assertThat(b1.getDispatcher().getHoldbackSize(bucketId)).isEqualTo(1);
+
+      b1.setCheckpointPinReplicator((RvvMonotonicVectorDispatcher.AckCheckpointPinReplicator) (b, m,
+          sub, floor, pinnedCkpt) -> b2.applyReplicatedLowerPinWithAck(b, m, sub, floor,
+              pinnedCkpt));
+
+      List<ContinuousVectorEvent> deliveredB1 = new ArrayList<>();
+      ContinuousVectorEventSink sinkB1 = ev -> {
+        if (!ev.isHeartbeat()) {
+          deliveredB1.add(ev);
+        }
+      };
+      // Reconnect at v-1=9 (attaching live sink) -> replay is empty (9, 9], V_enq_dur=9
+      RvvMonotonicVectorDispatcher.ReconnectAdmissionResult res =
+          b1.admitAndReplayForReconnectWithResult("sub-client-b1", bucketId,
+              Collections.singletonMap(memberId, missingV - 1L), sinkB1,
+              () -> b1.addEventSink(sinkB1));
+      assertThat(res.isAdmitted()).isTrue();
+      assertThat(res.getDurableReplayFrontier(memberId)).isEqualTo(9L);
+      assertThat(res.getLocalContiguousEnq(memberId)).isEqualTo(9L);
+      assertThat(res.getReplayedEvents()).isEmpty();
+      assertThat(deliveredB1).isEmpty();
+
+      // Missing v=10 arrives (< T_gap) -> drains v=10 then held v+1=11 in strict ascending order!
+      b1.onBucketMutation(bucketId, memberId, missingV, "k-10", vec, true);
+      assertThat(deliveredB1)
+          .extracting(ContinuousVectorEvent::getRegionVersion)
+          .containsExactly(10L, 11L);
+      assertThat(b1.getEnqueuedHeadVersion(bucketId, memberId)).isEqualTo(11L);
+      assertThat(b1.getDispatcher().getHoldbackSize(bucketId)).isZero();
+      assertThat(b1.isResyncRequired(bucketId, memberId)).isFalse();
+    }
+
+    // --- Schedule (b2): After promotion to backup B2 while v=10 is still transiently missing ---
+    {
+      ContinuousVectorQueryService b1 = new ContinuousVectorQueryService(4);
+      ContinuousVectorQueryService b2 = new ContinuousVectorQueryService(4);
+      b1.registerSubscription("sub-main", vec, 0.90f);
+      b2.registerSubscription("sub-main", vec, 0.90f);
+
+      for (long v = 1L; v <= missingV - 1L; v++) {
+        b1.onBucketMutation(bucketId, memberId, v, "k-" + v, vec, true);
+        b2.onBucketMutation(bucketId, memberId, v, "k-" + v, vec, false);
+      }
+      // v=10 transiently missing; acknowledged v+1=11 shadow-buffered on BOTH B1 and B2!
+      b1.onBucketMutation(bucketId, memberId, heldVPlus1, "k-11", vec, true);
+      b2.onBucketMutation(bucketId, memberId, heldVPlus1, "k-11", vec, false);
+
+      // B1 crashes -> B2 promotes while v=10 is still open -> B2 replays 1..9 and holds 11!
+      List<ContinuousVectorEvent> promoReplayed = b2.onPrimaryPromotion(bucketId);
+      assertThat(promoReplayed)
+          .extracting(ContinuousVectorEvent::getRegionVersion)
+          .containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L);
+      assertThat(b2.getEnqueuedHeadVersion(bucketId, memberId)).isEqualTo(9L);
+      assertThat(b2.getNextExpectedVersion(bucketId, memberId)).isEqualTo(10L);
+      assertThat(b2.getDispatcher().getHoldbackSize(bucketId)).isEqualTo(1);
+
+      List<ContinuousVectorEvent> deliveredB2 = new ArrayList<>();
+      ContinuousVectorEventSink sinkB2 = ev -> {
+        if (!ev.isHeartbeat()) {
+          deliveredB2.add(ev);
+        }
+      };
+      // Client reconnects to promoted B2 at v-1=9 and attaches live sink
+      RvvMonotonicVectorDispatcher.ReconnectAdmissionResult resB2 =
+          b2.admitAndReplayForReconnectWithResult("sub-client-b2", bucketId,
+              Collections.singletonMap(memberId, missingV - 1L), sinkB2,
+              () -> b2.addEventSink(sinkB2));
+      assertThat(resB2.isAdmitted()).isTrue();
+      assertThat(resB2.getDurableReplayFrontier(memberId)).isEqualTo(9L);
+      assertThat(resB2.getReplayedEvents()).isEmpty();
+      assertThat(deliveredB2).isEmpty();
+
+      // Missing v=10 arrives (< T_gap) on promoted B2 -> drains v=10 then held v+1=11 in order!
+      b2.onBucketMutation(bucketId, memberId, missingV, "k-10", vec, true);
+      assertThat(deliveredB2)
+          .extracting(ContinuousVectorEvent::getRegionVersion)
+          .containsExactly(10L, 11L);
+      assertThat(b2.getEnqueuedHeadVersion(bucketId, memberId)).isEqualTo(11L);
+      assertThat(b2.getDispatcher().getHoldbackSize(bucketId)).isZero();
+      assertThat(b2.isResyncRequired(bucketId, memberId)).isFalse();
+    }
+  }
+
+  /**
+   * Proves R1 M3 (Replay match-set retention under intervening subscription churn): each
+   * {@link RvvMonotonicVectorDispatcher.TailMutation} captures its immutable admission match set
+   * at mutation admission time on both primary and backup replicas. When {@code sub-old} is
+   * unregistered and {@code sub-new} is registered between original mutation admission and
+   * promoted-backup replay, BOTH promotion replay and reconnect replay reproduce the exact
+   * admission-time tuple set ({@code sub-persist + sub-old}, zero spurious {@code sub-new}),
+   * whereas subsequent post-churn mutations match {@code sub-persist + sub-new} (zero
+   * {@code sub-old}).
+   */
+  @Test
+  public void promotedBackupReplayPreservesExactAdmissionMatchSetUnderInterveningSubscriptionChurn() {
+    final int bucketId = 285;
+    final String memberP = "member-churn-P";
+    final String memberS = "member-churn-S";
+    float[] matchVec = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+    float[] orthogonalVec = new float[] {0.0f, 0.0f, 0.0f, 1.0f};
+
+    ContinuousVectorQueryService primary = new ContinuousVectorQueryService(4);
+    ContinuousVectorQueryService backup = new ContinuousVectorQueryService(4);
+    for (ContinuousVectorQueryService svc : new ContinuousVectorQueryService[] {primary, backup}) {
+      svc.registerSubscription("sub-persist", matchVec, 0.90f);
+      svc.registerSubscription("sub-old", matchVec, 0.90f);
+      svc.registerSubscription("sub-zero", orthogonalVec, 0.95f);
+    }
+
+    // Admit v=1..10 on primary and backup; record exact admission tuples for unreceived tail 6..10
+    List<String> expectedPreCrashTuples6To10 = new ArrayList<>();
+    for (long v = 1L; v <= 10L; v++) {
+      List<ContinuousVectorEvent> emitted =
+          primary.onBucketMutation(bucketId, memberP, v, "doc-" + v, matchVec, true);
+      backup.onBucketMutation(bucketId, memberP, v, "doc-" + v, matchVec, false);
+      if (v >= 6L) {
+        for (ContinuousVectorEvent ev : emitted) {
+          expectedPreCrashTuples6To10.add(ev.getSubscriptionId() + "|" + ev.getKey() + "|"
+              + ev.getBucketId() + "|" + ev.getMemberId() + "|" + ev.getRegionVersion() + "|"
+              + ev.getSimilarityScore());
+        }
+      }
+    }
+    assertThat(expectedPreCrashTuples6To10).hasSize(10); // 5 versions x {sub-persist, sub-old}
+
+    // Intervening subscription churn on backup STRICTLY BETWEEN admission and promotion/replay!
+    assertThat(backup.unregisterSubscription("sub-old")).isTrue();
+    backup.registerSubscription("sub-new", matchVec, 0.90f);
+
+    // Primary crashes -> backup promotes and replays v=1..10: MUST reproduce exact admission set!
+    List<ContinuousVectorEvent> promoReplayed = backup.onPrimaryPromotion(bucketId);
+    List<String> promoTuples6To10 = new ArrayList<>();
+    for (ContinuousVectorEvent ev : promoReplayed) {
+      assertThat(ev.isReplayed()).isTrue();
+      assertThat(ev.getSubscriptionId()).isNotEqualTo("sub-new");
+      if (ev.getRegionVersion() >= 6L) {
+        promoTuples6To10.add(ev.getSubscriptionId() + "|" + ev.getKey() + "|" + ev.getBucketId()
+            + "|" + ev.getMemberId() + "|" + ev.getRegionVersion() + "|" + ev.getSimilarityScore());
+      }
+    }
+    assertThat(promoTuples6To10).containsExactlyInAnyOrderElementsOf(expectedPreCrashTuples6To10);
+
+    // Reconnect replay from V_client=5 on promoted backup ALSO reproduces exact admission tuples!
+    List<ContinuousVectorEvent> reconnectReplayed = backup.admitAndReplayForReconnect("client-sub",
+        bucketId, Collections.singletonMap(memberP, 5L));
+    List<String> reconnectTuples = new ArrayList<>();
+    for (ContinuousVectorEvent ev : reconnectReplayed) {
+      assertThat(ev.getSubscriptionId()).isNotEqualTo("sub-new");
+      reconnectTuples.add(ev.getSubscriptionId() + "|" + ev.getKey() + "|" + ev.getBucketId() + "|"
+          + ev.getMemberId() + "|" + ev.getRegionVersion() + "|" + ev.getSimilarityScore());
+    }
+    assertThat(reconnectTuples).containsExactlyInAnyOrderElementsOf(expectedPreCrashTuples6To10);
+
+    // Post-churn live mutations on promoted backup reflect updated set: sub-persist + sub-new ONLY
+    List<String> expectedPostChurnTuples = new ArrayList<>();
+    for (long v = 1L; v <= 3L; v++) {
+      List<ContinuousVectorEvent> live =
+          backup.onBucketMutation(bucketId, memberS, v, "post-" + v, matchVec, true);
+      assertThat(live).extracting(ContinuousVectorEvent::getSubscriptionId)
+          .containsExactlyInAnyOrder("sub-persist", "sub-new");
+      for (ContinuousVectorEvent ev : live) {
+        expectedPostChurnTuples.add(ev.getSubscriptionId() + "|" + ev.getKey() + "|"
+            + ev.getBucketId() + "|" + ev.getMemberId() + "|" + ev.getRegionVersion() + "|"
+            + ev.getSimilarityScore());
+      }
+    }
+
+    // Second round of subscription churn after post-churn admission still preserves m_S tuples!
+    assertThat(backup.unregisterSubscription("sub-new")).isTrue();
+    backup.registerSubscription("sub-later", matchVec, 0.90f);
+    List<ContinuousVectorEvent> postChurnReconnect = backup.replayUncheckpointedForReconnect(
+        bucketId, Collections.singletonMap(memberP, 10L));
+    List<String> replayedPostChurnTuples = new ArrayList<>();
+    for (ContinuousVectorEvent ev : postChurnReconnect) {
+      if (memberS.equals(ev.getMemberId())) {
+        replayedPostChurnTuples.add(ev.getSubscriptionId() + "|" + ev.getKey() + "|"
+            + ev.getBucketId() + "|" + ev.getMemberId() + "|" + ev.getRegionVersion() + "|"
+            + ev.getSimilarityScore());
+      }
+    }
+    assertThat(replayedPostChurnTuples)
+        .containsExactlyInAnyOrderElementsOf(expectedPostChurnTuples);
+  }
+
+  /**
+   * Proves R1 M4 + R2 M4 (Integrated mid-frame client crash &amp; reconnect with
+   * {@code OP_COVERING_WM(12)} crash-prefix classification across intact-unforced, torn, and
+   * absent WAL variants): exercises multi-subscription frame {@code v=10}
+   * ({@code sub-1, sub-2, sub-3}) + covering watermark {@code OP_COVERING_WM(12)} where the client
+   * applies {@code sub-1} to an idempotent sink and crashes strictly partway through the
+   * multi-subscription frame BEFORE {@code OP_APPLIED} force, reopens WAL from disk, proves
+   * {@code V_client} stays capped {@code < 10} while any blocker remains, reconnects to the server
+   * RVV dispatcher while replay + covering {@code HB(12)} are pending, drains/deduplicates through
+   * the idempotent sink, and reconciles
+   * {@code ACK-time oracle == recovered WAL == committed idempotent sink effects == final ACK(12)}.
+   */
+  @Test
+  public void integratedMidFrameClientCrashAndReconnectWithCoveringWatermarkReconcilesAllOracles()
+      throws Exception {
+    runIntegratedMidFrameCrashWithCoveringWatermarkVariant("INTACT_UNFORCED", 286);
+    runIntegratedMidFrameCrashWithCoveringWatermarkVariant("TORN", 287);
+    runIntegratedMidFrameCrashWithCoveringWatermarkVariant("ABSENT", 288);
+  }
+
+  private void runIntegratedMidFrameCrashWithCoveringWatermarkVariant(String coveringMode,
+      int bucketId) throws Exception {
+    final String memberId = "member-integrated-" + coveringMode;
+    float[] matchVec = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+    List<String> subIds = java.util.Arrays.asList("sub-1", "sub-2", "sub-3");
+
+    Path walPath = Files.createTempFile("geode-pr4-integrated-" + coveringMode + "-", ".wal");
+    try {
+      // Server RVV dispatcher with 3 matching subscriptions
+      ContinuousVectorQueryService server = new ContinuousVectorQueryService(4);
+      server.setHeartbeatIntervalEvents(64);
+      for (String subId : subIds) {
+        server.registerSubscription(subId, matchVec, 0.90f);
+      }
+
+      // ACK-time oracle & idempotent external sink
+      Set<IdempotentRvvConsumer.EventDeliveryId> ackTimeOracle = new HashSet<>();
+      Map<IdempotentRvvConsumer.EventDeliveryId, AtomicInteger> sinkApplyCounts =
+          new ConcurrentHashMap<>();
+      Set<IdempotentRvvConsumer.EventDeliveryId> committedSinkEffects =
+          Collections.synchronizedSet(new HashSet<>());
+
+      IdempotentRvvConsumer.FileBackedDurableDeliveryStore wal1 =
+          IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+      RvvClientGate gate1 = new RvvClientGate();
+      subIds.forEach(gate1::registerSubscription);
+
+      AtomicBoolean sub1AppliedForV10 = new AtomicBoolean(false);
+      IdempotentRvvConsumer consumer1 = new IdempotentRvvConsumer(gate1, wal1, (ev, id) -> {
+        // Idempotent external sink keyed by EventDeliveryId
+        committedSinkEffects.add(id);
+        sinkApplyCounts.computeIfAbsent(id, ignored -> new AtomicInteger()).incrementAndGet();
+        if (ev.getRegionVersion() == 10L && "sub-1".equals(id.getSubscriptionId())) {
+          sub1AppliedForV10.set(true);
+        }
+      }, (phase, ev, id) -> {
+        // Crash strictly partway through multi-sub frame v=10: AFTER sub-1 applied to idempotent
+        // sink, BEFORE sub-2 executes and BEFORE batched OP_APPLIED force!
+        if (phase == IdempotentRvvConsumer.CrashPhase.AFTER_WATERMARK_PERSIST_BEFORE_EFFECT
+            && ev.getRegionVersion() == 10L
+            && "sub-2".equals(id.getSubscriptionId())) {
+          throw new IllegalStateException("Mid-frame crash before sub-2 and OP_APPLIED force");
+        }
+      });
+
+      ContinuousVectorEventSink sink1 =
+          consumer1.createOrderedSessionSink(bucketId, consumer1.getActiveSessionEpoch(bucketId));
+      server.addEventSink(sink1);
+
+      // Healthy frames v=1..9 -> 27 tuples committed and ACKed to server
+      for (long v = 1L; v <= 9L; v++) {
+        List<ContinuousVectorEvent> matched =
+            server.onBucketMutation(bucketId, memberId, v, "ki-" + v, matchVec, true);
+        for (ContinuousVectorEvent ev : matched) {
+          ackTimeOracle.add(IdempotentRvvConsumer.EventDeliveryId.fromEvent(ev));
+        }
+      }
+      assertThat(ackTimeOracle).hasSize(27);
+      assertThat(committedSinkEffects).isEqualTo(ackTimeOracle);
+      assertThat(consumer1.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 9L);
+      wal1.forceAppliedAndWatermarkDurability();
+      server.acknowledgeCheckpoint(bucketId, memberId, 9L);
+
+      // Frame v=10 matches all 3 subs -> Phase-1 atomic PENDING force succeeds, sub-1 applies to
+      // idempotent sink, then process crashes strictly before sub-2 and before OP_APPLIED force!
+      long appliedForcesBeforeV10 = wal1.getAppliedForceCount();
+      boolean crashedMidFrame = false;
+      try {
+        server.onBucketMutation(bucketId, memberId, 10L, "ki-10", matchVec, true);
+      } catch (IllegalStateException expected) {
+        crashedMidFrame = true;
+      }
+      assertThat(crashedMidFrame).isTrue();
+      assertThat(sub1AppliedForV10.get()).isTrue();
+      assertThat(wal1.getAppliedForceCount()).isEqualTo(appliedForcesBeforeV10);
+      for (String subId : subIds) {
+        ackTimeOracle.add(new IdempotentRvvConsumer.EventDeliveryId(subId, bucketId, memberId,
+            10L));
+      }
+      assertThat(ackTimeOracle).hasSize(30);
+      assertThat(committedSinkEffects).hasSize(28); // 27 + sub-1(v=10) only!
+
+      // Detach crashed sink; server also admits non-matching v=11, 12 so HB(12) covers v=10..12
+      server.removeEventSink(sink1);
+      server.onNonMatchingBucketVersion(bucketId, memberId, 11L);
+      server.onNonMatchingBucketVersion(bucketId, memberId, 12L);
+      assertThat(server.getEnqueuedHeadVersion(bucketId, memberId)).isEqualTo(12L);
+
+      // Drop unforced OP_APPLIED(sub-1, 10) and inject exact OP_COVERING_WM(12) crash prefix:
+      if ("INTACT_UNFORCED".equals(coveringMode)) {
+        // Re-open channel state without flushing OP_APPLIED, then append intact unforced
+        // OP_COVERING_WM(12) to channel without force(true)
+        wal1.simulateCrashCloseWithoutFlush();
+        IdempotentRvvConsumer.FileBackedDurableDeliveryStore preCrashCov =
+            IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+        preCrashCov.persistCoveringWatermark(bucketId, memberId, 12L);
+        preCrashCov.flushBufferToChannelWithoutForce();
+        preCrashCov.simulateCrashCloseWithoutFlush();
+      } else if ("TORN".equals(coveringMode)) {
+        wal1.simulateCrashCloseWithoutFlush();
+        IdempotentRvvConsumer.FileBackedDurableDeliveryStore preCrashCov =
+            IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+        preCrashCov.persistCoveringWatermark(bucketId, memberId, 12L);
+        int tornBytes = Math.max(4, preCrashCov.getBufferedUnforcedBytes() / 2);
+        preCrashCov.simulateCrashWithPartialUnforcedAppend(tornBytes);
+      } else {
+        // ABSENT: OP_COVERING_WM(12) never flushed to disk before crash
+        wal1.persistCoveringWatermark(bucketId, memberId, 12L);
+        wal1.simulateCrashCloseWithoutFlush();
+      }
+
+      // Reopen WAL from disk on restarted client
+      IdempotentRvvConsumer.FileBackedDurableDeliveryStore wal2 =
+          IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+      try {
+        // Verify exact OP_COVERING_WM(12) crash-prefix classification on open()
+        if ("INTACT_UNFORCED".equals(coveringMode)) {
+          assertThat(wal2.getTruncatedTailBytesOnOpen()).isZero();
+          assertThat(wal2.getCoveringWatermark(bucketId, memberId)).isEqualTo(12L);
+        } else if ("TORN".equals(coveringMode)) {
+          assertThat(wal2.getTruncatedTailBytesOnOpen()).isGreaterThan(0L);
+          assertThat(wal2.getCoveringWatermark(bucketId, memberId)).isZero();
+        } else {
+          assertThat(wal2.getTruncatedTailBytesOnOpen()).isZero();
+          assertThat(wal2.getCoveringWatermark(bucketId, memberId)).isZero();
+        }
+
+        // All 3 durable PENDING(10) blockers survive and V_client stays STRICTLY capped < 10!
+        assertThat(wal2.getPendingIntentsOrdered()).hasSize(3);
+        assertThat(wal2.getCommittedHighWaterByMember(bucketId, subIds)).containsEntry(memberId,
+            9L);
+
+        RvvClientGate gate2 = new RvvClientGate();
+        subIds.forEach(gate2::registerSubscription);
+        List<Long> emittedAcks = new CopyOnWriteArrayList<>();
+        List<Long> hwObservedDuringMidRecovery = new CopyOnWriteArrayList<>();
+        AtomicInteger recoveryOrderIdx = new AtomicInteger();
+
+        IdempotentRvvConsumer[] consumerHolder = new IdempotentRvvConsumer[1];
+        IdempotentRvvConsumer consumer2 = new IdempotentRvvConsumer(gate2, wal2, (ev, id) -> {
+          int step = recoveryOrderIdx.incrementAndGet();
+          if (step <= 3) {
+            // While ANY blocker of frame v=10 is still unretired, V_client MUST stay < 10 and
+            // ZERO ACK(12) may have been emitted!
+            long currentHw = consumerHolder[0].getCommittedHighWaterByMember(bucketId)
+                .getOrDefault(memberId, 0L);
+            hwObservedDuringMidRecovery.add(currentHw);
+            assertThat(currentHw).isLessThan(10L);
+            assertThat(emittedAcks).doesNotContain(12L);
+          }
+          // Idempotent external sink: deduplicates sub-1(v=10), commits sub-2 & sub-3 once!
+          committedSinkEffects.add(id);
+          sinkApplyCounts.computeIfAbsent(id, ignored -> new AtomicInteger()).incrementAndGet();
+        });
+        consumerHolder[0] = consumer2;
+        consumer2.setCheckpointAckListener((b, m, hw) -> emittedAcks.add(hw));
+
+        // Prove V_client < 10 BEFORE recover()
+        assertThat(consumer2.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 9L);
+
+        // Drain durable PENDING(10) blockers through recover()
+        assertThat(consumer2.recover()).isEqualTo(3);
+        assertThat(hwObservedDuringMidRecovery).containsExactly(9L, 9L, 9L);
+        assertThat(wal2.getPendingIntentsOrdered()).isEmpty();
+
+        if ("INTACT_UNFORCED".equals(coveringMode)) {
+          // Intact W_cov=12 immediately emits deferred ACK(12) strictly AFTER last blocker retires!
+          assertThat(consumer2.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId,
+              12L);
+          assertThat(emittedAcks).containsExactly(12L);
+        } else {
+          // Torn / absent W_cov -> V_client stops at 10 (ACK(10)) until reconnect HB(12) arrives!
+          assertThat(consumer2.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId,
+              10L);
+          assertThat(emittedAcks).containsExactly(10L);
+        }
+
+        // Reconnect to server RVV dispatcher while replay + covering HB(12) are pending!
+        // (For INTACT_UNFORCED, also replay from pre-crash 9 to verify duplicate suppression!)
+        Map<String, Long> reconnectHw = "INTACT_UNFORCED".equals(coveringMode)
+            ? Collections.singletonMap(memberId, 9L)
+            : consumer2.getCommittedHighWaterByMember(bucketId);
+        ContinuousVectorEventSink sink2 =
+            consumer2.createOrderedSessionSink(bucketId, consumer2.getActiveSessionEpoch(bucketId));
+        server.admitAndReplayForReconnect("sub-client-" + coveringMode, bucketId, reconnectHw,
+            sink2, () -> server.addEventSink(sink2));
+
+        // Reconcile ALL 4 ORACLES:
+        // 1. Committed idempotent sink effects == ACK-time oracle (exact 30 unique tuples, 0 miss)
+        assertThat(committedSinkEffects).isEqualTo(ackTimeOracle);
+        assertThat(committedSinkEffects).hasSize(30);
+        // sub-2 and sub-3 executed strictly once; sub-1(v=10) deduplicated in idempotent sink
+        // (zero duplicate committed effects, and replay of v=10 produced ZERO extra executions!)
+        for (IdempotentRvvConsumer.EventDeliveryId id : ackTimeOracle) {
+          if (id.getRegionVersion() == 10L && "sub-1".equals(id.getSubscriptionId())) {
+            // Executed once before crash + once on Window-A WAL recovery (deduped by idempotent
+            // sink), NEVER a 3rd time on server replay!
+            assertThat(sinkApplyCounts.get(id).get()).isEqualTo(2);
+          } else {
+            assertThat(sinkApplyCounts.get(id).get()).isEqualTo(1);
+          }
+        }
+
+        // 2. Recovered WAL == ACK-time oracle & final committed watermark == 12 across all 3 subs
+        assertThat(wal2.getPendingIntentsOrdered()).isEmpty();
+        assertThat(wal2.getCoveringWatermark(bucketId, memberId)).isEqualTo(12L);
+        for (IdempotentRvvConsumer.EventDeliveryId id : ackTimeOracle) {
+          assertThat(wal2.isEffectApplied(id)).isTrue();
+        }
+        for (String subId : subIds) {
+          assertThat(wal2.getCommittedWatermark(subId, bucketId, memberId)).isEqualTo(12L);
+          assertThat(gate2.getHighWaterVersion(subId, bucketId, memberId)).isEqualTo(12L);
+        }
+
+        // 3. Final checkpoint ACK(12) reconciles cleanly on server (V_ckpt == 12, tail == 0)
+        assertThat(consumer2.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 12L);
+        assertThat(emittedAcks.get(emittedAcks.size() - 1)).isEqualTo(12L);
+        server.acknowledgeCheckpoint(bucketId, memberId, emittedAcks.get(emittedAcks.size() - 1));
+        assertThat(server.getCheckpointVersion(bucketId, memberId)).isEqualTo(12L);
+        assertThat(server.getTailSize(bucketId, memberId)).isZero();
       } finally {
         wal2.close();
       }

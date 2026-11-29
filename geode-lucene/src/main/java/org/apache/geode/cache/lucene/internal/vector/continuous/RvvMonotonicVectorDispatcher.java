@@ -170,7 +170,9 @@ public class RvvMonotonicVectorDispatcher {
 
   /**
    * Result of {@link #admitAndReplayForReconnectWithResult} exposing admission status, replayed
-   * events, and the shared durable replay frontier
+   * events enqueued up to {@code V_enq^(local)} (atomically closing the replay-to-live handoff so
+   * a surviving primary never skips versions in {@code (V_enq_dur, V_enq^(local)]} before attaching
+   * live dispatch at {@code V_enq^(local) + 1}), and the shared durable replay frontier
    * {@code V_enq_dur = min(localContiguousEnq, min_{r in P(b)} V_enq^(r))} guaranteed to survive
    * a post-admission primary failure prior to replay dispatch.
    */
@@ -317,6 +319,19 @@ public class RvvMonotonicVectorDispatcher {
 
   /**
    * Immutable mutation record stored in a bucket's replayable delta tail buffer.
+   *
+   * <p>
+   * When admitted via {@link #onBucketMutation}, each {@code TailMutation} retains an immutable
+   * snapshot of its admission match set ({@link #getAdmissionMatches()}, computed under
+   * {@link ChordalVoronoiRouter}'s linearizable read lock at admission time on both primary and
+   * backup replicas). Promoted-backup and reconnect replay reuse this immutable admission match
+   * set directly so persistent subscribers observe the exact admission-time tuple set
+   * {@code (subscriptionId, key, similarityScore, bucketId, memberId, regionVersion, entryVersion,
+   * timestamp)} regardless of intervening {@code addSubscription}/{@code removeSubscription} churn
+   * between admission and replay. Subscription mutations linearize strictly with respect to
+   * mutation admission: subscriptions added before admission appear in the admission match set;
+   * subscriptions added after admission appear only on subsequent mutations; subscriptions removed
+   * after admission remain in already-admitted tail entries for faithful replay.
    */
   public static final class TailMutation {
     private static final float[] NO_VECTOR_MARKER = new float[0];
@@ -329,9 +344,16 @@ public class RvvMonotonicVectorDispatcher {
     private final int entryVersion;
     private final long timestamp;
     private final boolean nonMatchingMarker;
+    private final List<ChordalVoronoiRouter.MatchResult> admissionMatches;
 
     public TailMutation(Object key, float[] normalizedVector, int bucketId, String memberId,
         long regionVersion, int entryVersion, long timestamp) {
+      this(key, normalizedVector, bucketId, memberId, regionVersion, entryVersion, timestamp, null);
+    }
+
+    public TailMutation(Object key, float[] normalizedVector, int bucketId, String memberId,
+        long regionVersion, int entryVersion, long timestamp,
+        List<ChordalVoronoiRouter.MatchResult> admissionMatches) {
       if (memberId == null || memberId.isEmpty()) {
         throw new IllegalArgumentException("memberId must not be null or empty");
       }
@@ -347,6 +369,9 @@ public class RvvMonotonicVectorDispatcher {
       this.entryVersion = entryVersion;
       this.timestamp = timestamp;
       this.nonMatchingMarker = false;
+      this.admissionMatches = admissionMatches == null
+          ? null
+          : Collections.unmodifiableList(new ArrayList<>(admissionMatches));
     }
 
     private TailMutation(int bucketId, String memberId, long regionVersion, long timestamp) {
@@ -364,6 +389,7 @@ public class RvvMonotonicVectorDispatcher {
       this.entryVersion = 0;
       this.timestamp = timestamp;
       this.nonMatchingMarker = true;
+      this.admissionMatches = Collections.emptyList();
     }
 
     static TailMutation nonMatchingMarker(int bucketId, String memberId, long regionVersion,
@@ -373,6 +399,23 @@ public class RvvMonotonicVectorDispatcher {
 
     boolean isNonMatchingMarker() {
       return nonMatchingMarker;
+    }
+
+    public boolean hasAdmissionMatches() {
+      return admissionMatches != null;
+    }
+
+    /**
+     * Returns the immutable admission-time routing match set captured when this mutation was
+     * admitted (or an empty list if this record was constructed from a state snapshot without a
+     * pre-computed match set, in which case {@link #hasAdmissionMatches()} is {@code false}).
+     */
+    public List<ChordalVoronoiRouter.MatchResult> getAdmissionMatches() {
+      return admissionMatches == null ? Collections.emptyList() : admissionMatches;
+    }
+
+    List<ChordalVoronoiRouter.MatchResult> getAdmissionMatchesUnsafe() {
+      return admissionMatches;
     }
 
     public Object getKey() {
@@ -705,6 +748,7 @@ public class RvvMonotonicVectorDispatcher {
       List<TailMutation> replay = new ArrayList<>();
       Set<String> allMembers = new HashSet<>(tailByMember.keySet());
       allMembers.addAll(replayFloorByMember.keySet());
+      allMembers.addAll(lastDispatchedVersionByMember.keySet());
       List<String> sortedMembers = new ArrayList<>(allMembers);
       Collections.sort(sortedMembers);
       for (String memberId : sortedMembers) {
@@ -728,10 +772,6 @@ public class RvvMonotonicVectorDispatcher {
         } else {
           lowerExclusive = Math.max(ckpt, floor);
         }
-        TreeMap<Long, TailMutation> stream = tailByMember.get(memberId);
-        if (stream == null || stream.isEmpty()) {
-          continue;
-        }
         long streamHighWater = getContiguousHeadVersion(memberId, respectHoldbackCeiling);
         if (durableFrontierCeilingByMember != null
             && durableFrontierCeilingByMember.containsKey(memberId)) {
@@ -740,9 +780,12 @@ public class RvvMonotonicVectorDispatcher {
         }
         if (lowerExclusive < streamHighWater) {
           maxVersionByMemberOut.put(memberId, streamHighWater);
-          NavigableMap<Long, TailMutation> tail =
-              stream.subMap(lowerExclusive, false, streamHighWater, true);
-          replay.addAll(tail.values());
+          TreeMap<Long, TailMutation> stream = tailByMember.get(memberId);
+          if (stream != null && !stream.isEmpty()) {
+            NavigableMap<Long, TailMutation> tail =
+                stream.subMap(lowerExclusive, false, streamHighWater, true);
+            replay.addAll(tail.values());
+          }
         }
       }
       return replay;
@@ -1381,9 +1424,16 @@ public class RvvMonotonicVectorDispatcher {
    * Handles a bucket mutation on either a primary or secondary replica.
    *
    * <p>
-   * Both primaries and secondaries record the normalized mutation into the bucket's replayable
-   * delta tail buffer. Only primaries evaluate subscriptions and emit {@link ContinuousVectorEvent}
-   * notifications immediately. When an asynchronous primary-promotion replay is pending for
+   * Both primaries and secondaries compute the immutable admission match set
+   * ({@link ChordalVoronoiRouter#routeNormalized(float[])}) under the router's linearizable read
+   * lock at admission time and store it in the bucket's replayable delta tail buffer
+   * ({@link TailMutation}). Only primaries emit {@link ContinuousVectorEvent} notifications
+   * immediately. A mutation acknowledgement guarantees that an acknowledged version {@code v + 1}
+   * is shadow-buffered on all promotable replicas (NOT contiguous enqueue while an earlier version
+   * {@code v} is transiently missing): while {@code v} is open, {@code v + 1} remains held above
+   * {@code V_enq = v - 1} until {@code v} arrives ({@code < T_gap}), at which point {@code v} and
+   * {@code v + 1} drain contiguously in strict ascending order into live dispatch (both without
+   * promotion and after promotion). When an asynchronous primary-promotion replay is pending for
    * {@code bucketId}, live primary mutations are buffered until replay completes so they cannot
    * overtake earlier tail versions in {@link RvvClientGate}.
    */
@@ -1393,6 +1443,7 @@ public class RvvMonotonicVectorDispatcher {
       throw new IllegalArgumentException("memberId must not be null or empty");
     }
     float[] normalized = VectorSubscription.normalize(embedding);
+    List<ChordalVoronoiRouter.MatchResult> admissionMatches = router.routeNormalized(normalized);
     BucketState state = bucketStates.computeIfAbsent(bucketId, ignored -> new BucketState());
 
     long effectiveVersion;
@@ -1404,7 +1455,7 @@ public class RvvMonotonicVectorDispatcher {
     }
 
     TailMutation mutation = new TailMutation(key, normalized, bucketId, memberId, effectiveVersion,
-        entryVersion, System.currentTimeMillis());
+        entryVersion, System.currentTimeMillis(), admissionMatches);
 
     List<TailOverflowRecord> overflows = null;
     List<HoldbackGapRecord> gapRecords = null;
@@ -1509,6 +1560,27 @@ public class RvvMonotonicVectorDispatcher {
   }
 
   /**
+   * Records a replicated non-matching bucket RVV version (e.g., {@code destroy},
+   * {@code invalidate}, or a non-vector entry mutation) in a secondary replica's shadow tail so
+   * contiguous {@code V_enq} tracking and post-promotion replay advance cleanly across non-vector
+   * versions without opening spurious holdback gaps.
+   */
+  public void onSecondaryNonMatchingBucketVersion(int bucketId, String memberId,
+      long regionVersion) {
+    if (memberId == null || memberId.isEmpty() || regionVersion <= 0L) {
+      return;
+    }
+    BucketState state = bucketStates.computeIfAbsent(bucketId, ignored -> new BucketState());
+    state.observeVersion(memberId, regionVersion);
+    TailMutation marker =
+        TailMutation.nonMatchingMarker(bucketId, memberId, regionVersion,
+            System.currentTimeMillis());
+    synchronized (state) {
+      state.append(marker, maxTailPerStream);
+    }
+  }
+
+  /**
    * Marks the start of an asynchronous primary-promotion replay on {@code bucketId}. Live primary
    * mutations arriving before {@link #completeAsyncPromotion(int, Collection)} are buffered and
    * drained strictly after tail replay finishes.
@@ -1537,13 +1609,8 @@ public class RvvMonotonicVectorDispatcher {
         List<TailMutation> toReplay = state.collectReplayableTail(recoveredBucketEntries,
             maxTailPerStream, overflows);
         reconcileOverflowRecordsLocked(state, overflows);
-        for (TailMutation mutation : toReplay) {
-          emitted.addAll(dispatchSingleVersionLocked(state, mutation, true));
-          state.nextExpectedVersionByMember.merge(mutation.memberId, mutation.regionVersion + 1L,
-              Math::max);
-        }
-        List<TailMutation> allReplayed = new ArrayList<>(toReplay);
-        drainAllHoldbackOnPromotionLocked(state, emitted, allReplayed);
+        List<TailMutation> allReplayed = new ArrayList<>(toReplay.size());
+        replayTailOnPromotionLocked(state, bucketId, toReplay, emitted, allReplayed, gapRecords);
         emitPromotionWatermarksLocked(state, bucketId, allReplayed);
         if (state.pendingAsyncPromotions > 0) {
           state.pendingAsyncPromotions--;
@@ -1616,24 +1683,23 @@ public class RvvMonotonicVectorDispatcher {
     totalPromotionsHandled.incrementAndGet();
     BucketState state = bucketStates.computeIfAbsent(bucketId, ignored -> new BucketState());
     List<TailOverflowRecord> overflows = new ArrayList<>();
+    List<HoldbackGapRecord> gapRecords = new ArrayList<>();
     List<ContinuousVectorEvent> emitted = new ArrayList<>();
     synchronized (subscriberRegistryLock) {
       synchronized (state) {
         List<TailMutation> toReplay = state.collectReplayableTail(recoveredBucketEntries,
             maxTailPerStream, overflows);
         reconcileOverflowRecordsLocked(state, overflows);
-        for (TailMutation mutation : toReplay) {
-          emitted.addAll(dispatchSingleVersionLocked(state, mutation, true));
-          state.nextExpectedVersionByMember.merge(mutation.memberId, mutation.regionVersion + 1L,
-              Math::max);
-        }
-        List<TailMutation> allReplayed = new ArrayList<>(toReplay);
-        drainAllHoldbackOnPromotionLocked(state, emitted, allReplayed);
+        List<TailMutation> allReplayed = new ArrayList<>(toReplay.size());
+        replayTailOnPromotionLocked(state, bucketId, toReplay, emitted, allReplayed, gapRecords);
         emitPromotionWatermarksLocked(state, bucketId, allReplayed);
       }
     }
     if (!overflows.isEmpty()) {
       notifyOverflows(overflows);
+    }
+    if (!gapRecords.isEmpty()) {
+      notifyHoldbackGaps(gapRecords);
     }
     return emitted;
   }
@@ -1727,9 +1793,27 @@ public class RvvMonotonicVectorDispatcher {
    * Executes reconnect admission and replay, returning a {@link ReconnectAdmissionResult} exposing
    * the shared durable replay frontier
    * {@code V_enq_dur[b, m] = min(localContiguousEnq, min_{r in P(b)} V_enq^(r))} reported by
-   * backup {@link LowerPinAck}s (which equals {@code V_enq} for every acknowledged write while
-   * excluding any primary-only unacknowledged version not yet replicated to every eligible
-   * successor).
+   * backup {@link LowerPinAck}s (the crash-safe prefix guaranteed on all promotable replicas
+   * {@code P(b)}).
+   *
+   * <p>
+   * To eliminate any replay-to-live handoff gap when this primary holds local contiguous versions
+   * strictly above {@code V_enq_dur} ({@code V_enq^(local) > V_enq_dur}), this method atomically
+   * enqueues the full local contiguous replay suffix {@code (V_client, V_enq^(local)]} onto the
+   * per-bucket FIFO queue strictly BEFORE invoking {@code onReplayedUnderLock} (which attaches
+   * live dispatch at {@code V_enq^(local) + 1}). Thus:
+   * <ul>
+   * <li>If this primary survives, the subscriber receives {@code (V_client, V_enq^(local)]}
+   * followed seamlessly by live {@code V_enq^(local) + 1} with zero skipped versions.</li>
+   * <li>If this primary crashes after lower-pin ACK and before dispatch, every promotable backup
+   * {@code r in P(b)} honors the lower pin and losslessly replays {@code (V_client, V_enq_dur]}.
+   * </li>
+   * <li>If an earlier version {@code v} is transiently missing while an acknowledged {@code v + 1}
+   * is shadow-buffered in holdback on primary and backups, {@code V_enq^(local) = V_enq_dur = v -
+   * 1}; reconnect replays {@code (V_client, v - 1]}, and once {@code v} arrives ({@code < T_gap}),
+   * {@code v} and {@code v + 1} drain contiguously in strict ascending order into live dispatch.
+   * </li>
+   * </ul>
    */
   public ReconnectAdmissionResult admitAndReplayForReconnectWithResult(String subscriberId,
       int bucketId, Map<String, Long> clientHighWaterByMember) {
@@ -1835,10 +1919,14 @@ public class RvvMonotonicVectorDispatcher {
                   durableFrontierByMember, localEnqByMember));
             }
             TreeMap<String, Long> maxVersionByMember = new TreeMap<>();
+            // Atomically enqueue the full local contiguous suffix (V_client, V_enq^(local)]
+            // strictly BEFORE attaching live dispatch at V_enq^(local) + 1 via onReplayedUnderLock,
+            // preventing any (V_enq_dur, V_enq^(local)] handoff gap when this primary survives
+            // while ReconnectAdmissionResult.durableReplayFrontier still reports V_enq_dur.
             List<TailMutation> toReplay = state.collectReplayableTailForReconnect(bucketId,
                 clientHighWaterByMember != null ? clientHighWaterByMember : Collections.emptyMap(),
                 enforceContiguousVersions,
-                minBackupEnqByMember != null ? durableFrontierByMember : null,
+                null,
                 maxVersionByMember, floorViolations);
             for (TailMutation mutation : toReplay) {
               emitted.addAll(evaluateAndDispatch(state, mutation, true, targetSink));
@@ -2826,6 +2914,99 @@ public class RvvMonotonicVectorDispatcher {
     return fallbackNowMs;
   }
 
+  /**
+   * Replays retained tail entries on primary promotion. When {@code enforceContiguousVersions} is
+   * enabled, replays strictly the contiguous prefix starting from {@code V_floor + 1} for each
+   * member stream and preserves any shadow-buffered entries strictly above an open gap {@code v}
+   * (such as an acknowledged {@code v + 1} held while earlier {@code v} is transiently in flight)
+   * inside {@code state.holdbackByMember} with {@code nextExpectedVersion = v}. Once {@code v}
+   * arrives ({@code < T_gap}), {@code v} and {@code v + 1} drain contiguously in strict ascending
+   * order into live dispatch.
+   */
+  private void replayTailOnPromotionLocked(BucketState state, int bucketId,
+      List<TailMutation> toReplay, List<ContinuousVectorEvent> emitted,
+      List<TailMutation> replayedOut, List<HoldbackGapRecord> gapRecords) {
+    if (!enforceContiguousVersions) {
+      for (TailMutation mutation : toReplay) {
+        emitted.addAll(dispatchSingleVersionLocked(state, mutation, true));
+        state.nextExpectedVersionByMember.merge(mutation.memberId, mutation.regionVersion + 1L,
+            Math::max);
+        replayedOut.add(mutation);
+      }
+      drainAllHoldbackOnPromotionLocked(state, emitted, replayedOut);
+      return;
+    }
+
+    Map<String, Long> expectedByMember = new HashMap<>();
+    Set<String> membersWithOpenGap = new HashSet<>();
+    for (TailMutation mutation : toReplay) {
+      String memberId = mutation.memberId;
+      long expected = expectedByMember.computeIfAbsent(memberId,
+          m -> state.getReplayFloor(m) + 1L);
+      if (!membersWithOpenGap.contains(memberId) && mutation.regionVersion == expected) {
+        emitted.addAll(dispatchSingleVersionLocked(state, mutation, true));
+        replayedOut.add(mutation);
+        expectedByMember.put(memberId, mutation.regionVersion + 1L);
+      } else if (mutation.regionVersion > expected) {
+        membersWithOpenGap.add(memberId);
+        state.nextExpectedVersionByMember.put(memberId, expected);
+        TreeMap<Long, TailMutation> holdback =
+            state.holdbackByMember.computeIfAbsent(memberId, ignored -> new TreeMap<>());
+        boolean wasEmpty = holdback.isEmpty();
+        if (holdback.putIfAbsent(mutation.regionVersion, mutation) == null) {
+          totalHoldbackBufferedCount.incrementAndGet();
+        }
+        long ts = mutation.timestamp > 0L ? mutation.timestamp : System.currentTimeMillis();
+        if (wasEmpty) {
+          state.holdbackGapStartTimeMsByMember.put(memberId, ts);
+        } else {
+          state.holdbackGapStartTimeMsByMember.putIfAbsent(memberId, ts);
+        }
+      }
+    }
+    for (Map.Entry<String, Long> entry : expectedByMember.entrySet()) {
+      String memberId = entry.getKey();
+      long expected = entry.getValue();
+      if (!membersWithOpenGap.contains(memberId)) {
+        state.nextExpectedVersionByMember.merge(memberId, expected, Math::max);
+      }
+    }
+    if (!state.holdbackByMember.isEmpty()) {
+      long nowMs = System.currentTimeMillis();
+      List<String> heldMembers = new ArrayList<>(state.holdbackByMember.keySet());
+      Collections.sort(heldMembers);
+      for (String memberId : heldMembers) {
+        TreeMap<Long, TailMutation> holdback = state.holdbackByMember.get(memberId);
+        if (holdback != null && !holdback.isEmpty()) {
+          while (!holdback.isEmpty()) {
+            long nextExpected = state.nextExpectedVersionByMember.getOrDefault(memberId, 1L);
+            long first = holdback.firstKey();
+            if (first < nextExpected) {
+              holdback.pollFirstEntry();
+              continue;
+            }
+            if (first > nextExpected) {
+              break;
+            }
+            TailMutation ready = holdback.pollFirstEntry().getValue();
+            emitted.addAll(dispatchSingleVersionLocked(state, ready, true));
+            if (!ready.isNonMatchingMarker()) {
+              replayedOut.add(ready);
+            }
+          }
+          if (holdback.isEmpty()) {
+            state.holdbackByMember.remove(memberId);
+            state.holdbackGapStartTimeMsByMember.remove(memberId);
+          } else {
+            long oldestTs = holdback.firstEntry().getValue().timestamp;
+            state.holdbackGapStartTimeMsByMember.putIfAbsent(memberId,
+                oldestTs > 0L ? oldestTs : nowMs);
+          }
+        }
+      }
+    }
+  }
+
   private void drainAllHoldbackOnPromotionLocked(BucketState state,
       List<ContinuousVectorEvent> emitted, List<TailMutation> replayedOut) {
     if (state.holdbackByMember.isEmpty()) {
@@ -3127,8 +3308,12 @@ public class RvvMonotonicVectorDispatcher {
 
   private List<ContinuousVectorEvent> evaluateAndDispatch(BucketState state, TailMutation mutation,
       boolean replayed, ContinuousVectorEventSink targetSink) {
-    List<ChordalVoronoiRouter.MatchResult> matches =
-        router.routeNormalized(mutation.getNormalizedVectorUnsafe());
+    if (mutation.isNonMatchingMarker()) {
+      return Collections.emptyList();
+    }
+    List<ChordalVoronoiRouter.MatchResult> matches = mutation.hasAdmissionMatches()
+        ? mutation.getAdmissionMatchesUnsafe()
+        : router.routeNormalized(mutation.getNormalizedVectorUnsafe());
     boolean emitHeartbeat =
         !replayed && state.shouldEmitPeriodicHeartbeat(mutation.memberId, heartbeatIntervalEvents,
             mutation.timestamp);

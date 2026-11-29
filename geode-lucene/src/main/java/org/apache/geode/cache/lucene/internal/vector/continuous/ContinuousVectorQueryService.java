@@ -77,6 +77,14 @@ public class ContinuousVectorQueryService {
     return clientGates.remove(gate);
   }
 
+  /**
+   * Registers a subscription in {@link ChordalVoronoiRouter} and synchronizes attached
+   * {@link RvvClientGate} instances. Subscription registration linearizes strictly with mutation
+   * admission: mutations admitted after this call retain this subscription in their immutable
+   * {@link RvvMonotonicVectorDispatcher.TailMutation#getAdmissionMatches() admission match set},
+   * whereas already-admitted tail entries retain their original admission match set across
+   * promoted-backup and reconnect replay.
+   */
   public void registerSubscription(VectorSubscription subscription) {
     router.addSubscription(subscription);
     for (RvvClientGate gate : clientGates) {
@@ -98,6 +106,12 @@ public class ContinuousVectorQueryService {
     }
   }
 
+  /**
+   * Unregisters a subscription from {@link ChordalVoronoiRouter} and attached
+   * {@link RvvClientGate} instances. Mutations admitted after this call exclude
+   * {@code subscriptionId}, whereas already-admitted tail entries retain their immutable admission
+   * match set so promoted-backup replay reproduces the exact pre-churn admission tuples.
+   */
   public boolean unregisterSubscription(String subscriptionId) {
     boolean removed = router.removeSubscription(subscriptionId);
     if (subscriptionId != null) {
@@ -574,8 +588,10 @@ public class ContinuousVectorQueryService {
    * <ol>
    * <li>Attaches a lightweight per-bucket shadow-tail {@link CacheListener} to every local
    * {@link BucketRegion} so secondary replicas capture every replicated vector mutation version
-   * (preserving per-version history even under repeated overwrites to the same key, which
-   * region-state snapshots alone coalesce); and</li>
+   * together with its immutable admission match set (preserving both per-version history under
+   * repeated overwrites to the same key and exact admission-time match tuples across intervening
+   * subscription churn), as well as non-vector/destroy markers to keep contiguous RVV sequencing
+   * intact across promotion; and</li>
    * <li>Snapshots and merges the promoted bucket on {@code afterPrimary(bucketId)}, dispatching
    * replay either synchronously (when {@code replayExecutor == null}) or via the supplied
    * {@code replayExecutor} to avoid blocking Geode's bucket promotion lock during network I/O.</li>
@@ -597,6 +613,16 @@ public class ContinuousVectorQueryService {
             handleSecondaryEvent(event);
           }
 
+          @Override
+          public void afterDestroy(EntryEvent<Object, Object> event) {
+            handleSecondaryNonVectorEvent(event);
+          }
+
+          @Override
+          public void afterInvalidate(EntryEvent<Object, Object> event) {
+            handleSecondaryNonVectorEvent(event);
+          }
+
           private void handleSecondaryEvent(EntryEvent<Object, Object> event) {
             RvvMonotonicVectorDispatcher.ExtractedRvvStamp stamp =
                 RvvMonotonicVectorDispatcher.extractFromEntryEvent(event);
@@ -605,12 +631,26 @@ public class ContinuousVectorQueryService {
             }
             Object newValue = event.getNewValue();
             if (newValue == null) {
+              dispatcher.onSecondaryNonMatchingBucketVersion(stamp.getBucketId(),
+                  stamp.getMemberId(), stamp.getRegionVersion());
               return;
             }
             float[] embedding = vectorExtractor.apply(newValue);
             if (embedding != null) {
               onBucketMutation(stamp.getBucketId(), stamp.getMemberId(), stamp.getRegionVersion(),
                   stamp.getEntryVersion(), event.getKey(), embedding, false);
+            } else {
+              dispatcher.onSecondaryNonMatchingBucketVersion(stamp.getBucketId(),
+                  stamp.getMemberId(), stamp.getRegionVersion());
+            }
+          }
+
+          private void handleSecondaryNonVectorEvent(EntryEvent<Object, Object> event) {
+            RvvMonotonicVectorDispatcher.ExtractedRvvStamp stamp =
+                RvvMonotonicVectorDispatcher.extractFromEntryEvent(event);
+            if (!stamp.isPrimary() && stamp.getRegionVersion() > 0L) {
+              dispatcher.onSecondaryNonMatchingBucketVersion(stamp.getBucketId(),
+                  stamp.getMemberId(), stamp.getRegionVersion());
             }
           }
         };

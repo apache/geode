@@ -519,7 +519,27 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
    * ACK-eligible committed watermarks.</li>
    * </ol>
    * On restart, {@link #open(Path)} replays every valid CRC32-checked record from offset {@code 0}
-   * and truncates any torn/incomplete tail left by an abrupt mid-write crash.
+   * and truncates any torn/incomplete tail (or uncommitted {@code OP_FRAME_BEGIN} transaction) left
+   * by an abrupt mid-write crash.
+   *
+   * <p>
+   * <b>Crash-prefix classification for {@code OP_COVERING_WM(v_h)}</b>:
+   * <ul>
+   * <li><b>Absent</b> (buffered only in memory prior to crash): {@code W_cov} remains at its prior
+   * durable value; subsequent reconnect replay and trailing {@code HB(v_h)} advance
+   * {@code V_client}
+   * cleanly.</li>
+   * <li><b>Torn / CRC32-invalid</b> (partial bytes or corrupt payload at EOF): truncated cleanly on
+   * {@link #open(Path)} back to the last valid record boundary ({@code W_cov} unchanged;
+   * {@link #getTruncatedTailBytesOnOpen()} {@code > 0}).</li>
+   * <li><b>Intact checksum-valid unforced</b> (complete CRC32-valid {@code OP_COVERING_WM(v_h)}
+   * landed on disk via OS writeback prior to {@code force(true)}): recovered as
+   * {@code W_cov = v_h},
+   * but NEVER advances {@code committedWatermark} past any recovered durable {@code PENDING}
+   * blocker because {@code V_client = min(max(V_comp, W_cov), lowPend - 1)} holds unconditionally
+   * both before and during {@link #recover()}, emitting deferred {@code ACK(v_h)} strictly AFTER
+   * every blocker {@code <= v_h} retires and forces durability.</li>
+   * </ul>
    */
   public static class FileBackedDurableDeliveryStore extends InMemoryDurableDeliveryStore
       implements AutoCloseable {
@@ -2291,6 +2311,7 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
 
     // Also restore committed watermarks for streams with no remaining pending intents (including
     // 0%-match subscribers updated via heartbeats) so gate.getSafeHighWaterByMember stays exact.
+    boolean extraWatermarkAdvanced = false;
     for (Map.Entry<EventDeliveryId, Long> entry : store.getCommittedWatermarkSnapshot()
         .entrySet()) {
       EventDeliveryId key = entry.getKey();
@@ -2298,14 +2319,22 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
         continue;
       }
       synchronized (getStreamStageLock(key.getBucketId(), key.getMemberId())) {
+        long prevCommitted = store.getCommittedWatermark(key.getSubscriptionId(), key.getBucketId(),
+            key.getMemberId());
         long committed = advanceContiguousCommittedWatermarkLocked(key.getSubscriptionId(),
             key.getBucketId(), key.getMemberId(), entry.getValue());
+        if (committed > prevCommitted) {
+          extraWatermarkAdvanced = true;
+        }
         gate.restoreHighWaterVersion(key.getSubscriptionId(), key.getBucketId(),
             key.getMemberId(), committed);
         if (recoveredStreamsOut != null && committed > 0L) {
           recoveredStreamsOut.add(key.getBucketId() + "|" + key.getMemberId());
         }
       }
+    }
+    if (extraWatermarkAdvanced) {
+      store.forceAppliedAndWatermarkDurability();
     }
     return recovered;
   }
