@@ -76,6 +76,27 @@ import org.apache.geode.internal.cache.wan.parallel.ParallelGatewaySenderQueue;
  * {@link Tier0VectorDeltaBuffer}s via {@link Tier0VectorRegistry} and maintain Tier-0 consistency
  * across bucket rebalancing without forcing PDX domain-class deserialization.
  *
+ * <p>
+ * <b>Theorem 2(1) Promotion &amp; Redundancy-Recovery Ordering:</b>
+ * <ul>
+ * <li><b>Fully-replicated unpinned writes:</b> If primary {@code P} completes synchronous
+ * {@code rf}-backup replication of write {@code w} to all {@code rf} backups and crashes strictly
+ * before {@code P}'s {@code recordPut}/{@code recordDestroy}, {@code w} is already durable on
+ * every surviving backup ({@code B1} and {@code B2}). {@code B1}'s {@code afterPrimary} hydration
+ * linearizes {@code w} into the single global history {@code H} at {@code t_hyd}
+ * ({@code inv(w) < t_hyd}), and {@code w} survives up to {@code rf} chained promotions
+ * unconditionally without needing redundancy recovery.</li>
+ * <li><b>Redundancy-recovery ordering against successor-term writes:</b> When Geode redundancy
+ * recovery ({@code B1 -> B2} GII via {@code AbstractRegionMap.initialImagePut}) copies bucket
+ * entries, each concurrency-checked {@link BucketRegion} entry carries a Geode
+ * {@code VersionTag} ({@code entryVersion}/{@code regionVersion}). Any newer write {@code w_new}
+ * admitted in {@code B1}'s term carries a strictly higher {@code VersionTag} than adopted old-term
+ * {@code w_old} (and a strictly higher Tier-0 sequence on {@code B1}); Geode's
+ * {@code VersionStamp.processVersionTag} / {@code AbstractRegionEntry.checkForConflict} rejects
+ * any stale {@code w_old} recovery chunk with {@code ConcurrentCacheModificationException}, so
+ * {@code B1 -> B2} recovery preserves {@code w_new} and never regresses to {@code w_old}.</li>
+ * </ul>
+ *
  * @param <K> region key type
  * @param <V> region value type
  */

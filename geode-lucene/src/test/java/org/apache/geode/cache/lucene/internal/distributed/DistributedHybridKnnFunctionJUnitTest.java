@@ -96,9 +96,11 @@ import org.apache.geode.cache.lucene.internal.vector.Tier0VectorDeltaBuffer;
 import org.apache.geode.cache.lucene.internal.vector.Tier0VectorRegistry;
 import org.apache.geode.cache.lucene.internal.vector.VectorSimilarityScorer;
 import org.apache.geode.cache.partition.PartitionListener;
+import org.apache.geode.distributed.internal.membership.InternalDistributedMember;
 import org.apache.geode.internal.cache.BucketAdvisor;
 import org.apache.geode.internal.cache.BucketNotFoundException;
 import org.apache.geode.internal.cache.BucketRegion;
+import org.apache.geode.internal.cache.CachePerfStats;
 import org.apache.geode.internal.cache.EntryEventImpl;
 import org.apache.geode.internal.cache.EntrySnapshot;
 import org.apache.geode.internal.cache.EventID;
@@ -109,8 +111,12 @@ import org.apache.geode.internal.cache.PartitionedRegionDataStore;
 import org.apache.geode.internal.cache.PrimaryBucketException;
 import org.apache.geode.internal.cache.RegionEntry;
 import org.apache.geode.internal.cache.RegionMap;
+import org.apache.geode.internal.cache.entries.VersionedThinRegionEntryHeapObjectKey;
 import org.apache.geode.internal.cache.execute.InternalFunctionInvocationTargetException;
 import org.apache.geode.internal.cache.execute.InternalRegionFunctionContext;
+import org.apache.geode.internal.cache.versions.ConcurrentCacheModificationException;
+import org.apache.geode.internal.cache.versions.RegionVersionVector;
+import org.apache.geode.internal.cache.versions.VMVersionTag;
 import org.apache.geode.internal.cache.wan.GatewaySenderEventImpl;
 import org.apache.geode.test.junit.categories.LuceneTest;
 
@@ -5112,6 +5118,469 @@ public class DistributedHybridKnnFunctionJUnitTest {
       assertThat(r2Hits.get(0).getScore()).isCloseTo(scoreBase, within(1e-4f));
       assertThat(r2Hits.get(1).getScore()).isCloseTo(scoreV1, within(1e-4f));
       assertThat(r2Hits.get(2).getScore()).isCloseTo(scoreV1, within(1e-4f));
+    }
+  }
+
+  /**
+   * Verifies Theorem 2(1) v29 (R1 M1 + R2 M2) Case (i) — <b>fully-replicated unpinned write</b>
+   * in History Class G:
+   * <ol>
+   * <li>Primary {@code P} commits {@code (k-ov=v1, k-del=v1, k-base=vBase)} to Lucene, then
+   * completes synchronous {@code rf=2} replication of overwrite ({@code k-ov: v1 -> v2}) and
+   * destroy ({@code k-del -> tombstone}) to BOTH backups {@code B1} and {@code B2}, and crashes
+   * strictly BEFORE {@code P} executes {@code recordPut}/{@code recordDestroy}.</li>
+   * <li>{@code B1} promotes ({@code afterPrimary}), linearizes both unpinned writes into the
+   * single global history {@code H} at {@code t_hyd} ({@code inv(w) < t_hyd}), unblocks a
+   * concurrent reader on {@code hydrationLatch}, and serves {@code r_1} observing strictly
+   * {@code (k-ov=v2, k-base=vBase)} with {@code k-del} absent.</li>
+   * <li>{@code B1} crashes IMMEDIATELY ({@code afterSecondary}) with ZERO re-replication and
+   * without flushing Lucene; {@code B2} promotes ({@code afterPrimary}) and serves {@code r_2}
+   * observing strictly {@code (k-ov=v2, k-base=vBase)} with {@code k-del} absent on both Path A
+   * and Path B, draining Tier-0 cleanly to {@code 0}.</li>
+   * </ol>
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void fullyReplicatedUnpinnedWriteSurvivesChainedPromotionsWithZeroReReplication()
+      throws Exception {
+    float[] queryVec = new float[] {1.0f, 0.0f};
+    float[] v1 = new float[] {0.30f, (float) Math.sqrt(1.0 - 0.09)};
+    float[] vBase = new float[] {0.72f, (float) Math.sqrt(1.0 - 0.72 * 0.72)};
+    float[] v2 = new float[] {0.99f, (float) Math.sqrt(1.0 - 0.99 * 0.99)};
+    float scoreBase =
+        VectorSimilarityScorer.score(queryVec, vBase, VectorSimilarityFunction.COSINE);
+    float scoreV2 = VectorSimilarityScorer.score(queryVec, v2, VectorSimilarityFunction.COSINE);
+
+    Object[] payloadV1 = new Object[] {v1, "books"};
+    Object[] payloadBase = new Object[] {vBase, "books"};
+    Object[] payloadV2 = new Object[] {v2, "books"};
+
+    LuceneSerializer<Object[]> serializer = (idx, pair) -> {
+      Document doc = new Document();
+      doc.add(new KnnFloatVectorField(VECTOR_FIELD, (float[]) pair[0],
+          VectorSimilarityFunction.COSINE));
+      doc.add(new StringField("category", (String) pair[1], Field.Store.NO));
+      return Collections.singletonList(doc);
+    };
+
+    BucketAdvisor advisor = mock(BucketAdvisor.class);
+    when(advisor.isPrimary()).thenReturn(true);
+
+    // BOTH B1 and B2 already received P's synchronous rf=2 replication of (k-ov=v2, k-del=tomb)
+    // before P crashed prior to P's recordPut/recordDestroy. Zero B1 -> B2 re-replication occurs.
+    RegionEntry reB1Ov = mock(RegionEntry.class);
+    RegionEntry reB1Base = mock(RegionEntry.class);
+    RegionEntry reB1TombDel = mock(RegionEntry.class);
+    when(reB1TombDel.isTombstone()).thenReturn(true);
+    when(reB1TombDel.getKey()).thenReturn("k-del");
+    RegionMap regionMapB1 = mock(RegionMap.class);
+    when(regionMapB1.regionEntries()).thenReturn(Collections.singleton(reB1TombDel));
+
+    EntrySnapshot esB1Ov = mock(EntrySnapshot.class);
+    when(esB1Ov.getRawValue(true)).thenReturn(payloadV2);
+    EntrySnapshot esB1Base = mock(EntrySnapshot.class);
+    when(esB1Base.getRawValue(true)).thenReturn(payloadBase);
+
+    CountDownLatch b1HydrationEntered = new CountDownLatch(1);
+    CountDownLatch allowB1HydrationFinish = new CountDownLatch(1);
+
+    BucketRegion bucketB1 = mock(BucketRegion.class);
+    when(bucketB1.getId()).thenReturn(0);
+    when(bucketB1.isDestroyed()).thenReturn(false);
+    when(bucketB1.isEmpty()).thenReturn(false);
+    when(bucketB1.getBucketAdvisor()).thenReturn(advisor);
+    when(bucketB1.getRegionEntry("k-ov")).thenReturn(reB1Ov);
+    when(bucketB1.getRegionEntry("k-base")).thenReturn(reB1Base);
+    when(bucketB1.getEntry("k-ov")).thenReturn(esB1Ov);
+    when(bucketB1.getEntry("k-base")).thenReturn(esB1Base);
+    when(bucketB1.getEntry("k-del")).thenReturn(null);
+    when(bucketB1.getRegionMap()).thenReturn(regionMapB1);
+    when(bucketB1.keySet()).thenAnswer(inv -> {
+      b1HydrationEntered.countDown();
+      allowB1HydrationFinish.await(5, TimeUnit.SECONDS);
+      return Set.of("k-ov", "k-base");
+    });
+
+    // B2 is immutable from t=0: already holds (k-ov=v2, k-del=tomb, k-base=vBase) with zero GII.
+    RegionEntry reB2Ov = mock(RegionEntry.class);
+    RegionEntry reB2Base = mock(RegionEntry.class);
+    RegionEntry reB2TombDel = mock(RegionEntry.class);
+    when(reB2TombDel.isTombstone()).thenReturn(true);
+    when(reB2TombDel.getKey()).thenReturn("k-del");
+    RegionMap regionMapB2 = mock(RegionMap.class);
+    when(regionMapB2.regionEntries()).thenReturn(Collections.singleton(reB2TombDel));
+
+    EntrySnapshot esB2Ov = mock(EntrySnapshot.class);
+    when(esB2Ov.getRawValue(true)).thenReturn(payloadV2);
+    EntrySnapshot esB2Base = mock(EntrySnapshot.class);
+    when(esB2Base.getRawValue(true)).thenReturn(payloadBase);
+
+    BucketRegion bucketB2 = mock(BucketRegion.class);
+    when(bucketB2.getId()).thenReturn(0);
+    when(bucketB2.isDestroyed()).thenReturn(false);
+    when(bucketB2.isEmpty()).thenReturn(false);
+    when(bucketB2.getBucketAdvisor()).thenReturn(advisor);
+    when(bucketB2.getRegionEntry("k-ov")).thenReturn(reB2Ov);
+    when(bucketB2.getRegionEntry("k-base")).thenReturn(reB2Base);
+    when(bucketB2.getEntry("k-ov")).thenReturn(esB2Ov);
+    when(bucketB2.getEntry("k-base")).thenReturn(esB2Base);
+    when(bucketB2.getEntry("k-del")).thenReturn(null);
+    when(bucketB2.getRegionMap()).thenReturn(regionMapB2);
+    when(bucketB2.keySet()).thenReturn(Set.of("k-ov", "k-base"));
+
+    java.util.concurrent.atomic.AtomicReference<BucketRegion> activeBucketRef =
+        new java.util.concurrent.atomic.AtomicReference<>(bucketB1);
+    PartitionedRegionDataStore dataStore = mock(PartitionedRegionDataStore.class);
+    when(dataStore.getLocalBucketById(0)).thenAnswer(inv -> activeBucketRef.get());
+
+    PartitionedRegion pr = mock(PartitionedRegion.class);
+    when(pr.getFullPath()).thenReturn(REGION_PATH);
+    when(pr.getRegionService()).thenReturn(mockCache);
+    when(pr.getDataStore()).thenReturn(dataStore);
+    when(pr.isDestroyed()).thenReturn(false);
+
+    when(mockContext.getDataSet()).thenReturn(pr);
+    when(mockIndex.getRegionPath()).thenReturn(REGION_PATH);
+    when(mockIndex.getName()).thenReturn(INDEX_NAME);
+    when(mockRepoManager.getIndex()).thenReturn(mockIndex);
+
+    Tier0VectorBucketListener<String, Object[]> listener = new Tier0VectorBucketListener<>(
+        INDEX_NAME, pair -> (float[]) pair[0], pair -> Map.of("category", (String) pair[1]));
+    PartitionListener partitionListener = listener.createPartitionListener();
+    partitionListener.afterRegionCreate(pr);
+
+    Tier0VectorRegistry registry = Tier0VectorRegistry.forCache(mockCache);
+
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try (ByteBuffersDirectory dir = new ByteBuffersDirectory();
+        IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+      IndexRepositoryImpl repo = new IndexRepositoryImpl(
+          bucketB1, writer, serializer, mockStats, bucketB1, null, "lock", mockIndex);
+      // Pre-crash committed Lucene still holds stale v1 for k-ov and k-del, plus k-base.
+      repo.update("k-ov", payloadV1);
+      repo.update("k-del", payloadV1);
+      repo.update("k-base", payloadBase);
+      repo.commitAndRefreshBlocking();
+      when(mockRepoManager.getRepositoriesByBucket(eq(mockContext), eq(false)))
+          .thenReturn(Map.of(0, repo));
+
+      HybridKnnQueryContext hybridCtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .addMetadataFilter("category", "books")
+          .build();
+
+      // 1. B1 promotes after P crashed before recordPut/recordDestroy; concurrent read r_1 blocks
+      // on hydrationLatch until t_hyd and then observes (k-ov=v2, k-base=vBase), k-del absent.
+      Future<?> b1PromoFuture = pool.submit(() -> partitionListener.afterPrimary(0));
+      assertThat(b1HydrationEntered.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(registry.isHydrating(REGION_PATH, INDEX_NAME, 0)).isTrue();
+
+      ResultSender<TopEntriesCollector> r1Sender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(r1Sender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      Future<?> r1Future =
+          pool.submit(() -> new DistributedHybridKnnFunction().execute(mockContext));
+      Thread.sleep(30L);
+      assertThat(r1Future.isDone()).isFalse();
+
+      allowB1HydrationFinish.countDown();
+      b1PromoFuture.get(5, TimeUnit.SECONDS);
+      r1Future.get(5, TimeUnit.SECONDS);
+
+      ArgumentCaptor<TopEntriesCollector> r1Captor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(r1Sender).lastResult(r1Captor.capture());
+      List<EntryScore<Object>> r1Hits = r1Captor.getValue().getEntries().getHits();
+      assertThat(r1Hits).extracting(EntryScore::getKey).containsExactly("k-ov", "k-base");
+      assertThat(r1Hits.get(0).getScore()).isCloseTo(scoreV2, within(1e-4f));
+      assertThat(r1Hits.get(1).getScore()).isCloseTo(scoreBase, within(1e-4f));
+
+      // 2. B1 crashes IMMEDIATELY with ZERO B1 -> B2 re-replication and without flushing Lucene.
+      // B2 promotes and serves r_2 observing strictly (k-ov=v2, k-base=vBase), k-del absent!
+      partitionListener.afterSecondary(0);
+      activeBucketRef.set(bucketB2);
+      partitionListener.afterPrimary(0);
+
+      ResultSender<TopEntriesCollector> r2PathASender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(r2PathASender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> r2PathACaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(r2PathASender).lastResult(r2PathACaptor.capture());
+      List<EntryScore<Object>> r2PathAHits = r2PathACaptor.getValue().getEntries().getHits();
+      assertThat(r2PathAHits).extracting(EntryScore::getKey).containsExactly("k-ov", "k-base");
+      assertThat(r2PathAHits.get(0).getScore()).isCloseTo(scoreV2, within(1e-4f));
+      assertThat(r2PathAHits.get(1).getScore()).isCloseTo(scoreBase, within(1e-4f));
+
+      // Path B unsupported-filter flush on B2 also observes (k-ov=v2, k-base=vBase) and drains to 0
+      ResultSender<TopEntriesCollector> r2PathBSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(r2PathBSender);
+      HybridKnnQueryContext fuzzyCtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .filterQuery("category:boks~1", "category")
+          .build();
+      when(mockContext.getArguments()).thenReturn(fuzzyCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      assertThat(registry.getBuffer(REGION_PATH, INDEX_NAME, 0).getTotalSize()).isEqualTo(0);
+      ArgumentCaptor<TopEntriesCollector> r2PathBCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(r2PathBSender).lastResult(r2PathBCaptor.capture());
+      List<EntryScore<Object>> r2PathBHits = r2PathBCaptor.getValue().getEntries().getHits();
+      assertThat(r2PathBHits).extracting(EntryScore::getKey).containsExactly("k-ov", "k-base");
+      assertThat(r2PathBHits.get(0).getScore()).isCloseTo(scoreV2, within(1e-4f));
+      assertThat(r2PathBHits.get(1).getScore()).isCloseTo(scoreBase, within(1e-4f));
+    } finally {
+      allowB1HydrationFinish.countDown();
+      pool.shutdownNow();
+    }
+  }
+
+  /**
+   * Verifies Theorem 2(1) v29 (R1 M1 + R2 M2) Case (ii) — <b>redundancy-recovery ordering against
+   * successor-term writes</b>:
+   * <ol>
+   * <li>Old-term unpinned write {@code w_old} ({@code k-ord=vOld}, {@code VersionTag}
+   * {@code entryVersion=2, regionVersion=2}) is adopted on {@code B1} during {@code B1}'s
+   * {@code afterPrimary}, so {@code B1} initially serves {@code vOld}.</li>
+   * <li>In {@code B1}'s ownership term, a newer write {@code w_new} ({@code k-ord=vNew}, strictly
+   * higher {@code VersionTag} {@code entryVersion=3, regionVersion=3}) is admitted on {@code B1}
+   * (updating both {@code B1}'s {@code BucketRegion} and {@code Tier0VectorDeltaBuffer} via
+   * {@code afterUpdate}) and replicated onto {@code B2}'s real Geode versioned
+   * {@link VersionedThinRegionEntryHeapObjectKey}.</li>
+   * <li>During {@code B1 -> B2} redundancy recovery (GII), any stale/delayed chunk carrying
+   * adopted old-term {@code w_old} ({@code entryVersion=2 < 3}) is rejected by Geode's real
+   * {@code VersionStamp.processVersionTag} with {@link ConcurrentCacheModificationException}
+   * (the exact check invoked by {@code AbstractRegionMap.initialImagePut}), so {@code B2}'s
+   * {@code BucketRegion} preserves {@code w_new} ({@code entryVersion=3}) and never regresses to
+   * {@code w_old}.</li>
+   * <li>After {@code B1} crashes ({@code afterSecondary}) prior to Lucene flush, {@code B2}
+   * promotes ({@code afterPrimary}) and serves strictly {@code (k-ord=vNew)} on both Path A and
+   * Path B (draining Tier-0 cleanly to {@code 0}).</li>
+   * </ol>
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void redundancyRecoveryVersionTagOrderingPreservesNewerB1TermWriteOverAdoptedOldTermWrite()
+      throws Exception {
+    float[] queryVec = new float[] {1.0f, 0.0f};
+    float[] vBase = new float[] {0.25f, (float) Math.sqrt(1.0 - 0.0625)};
+    float[] vOld = new float[] {0.65f, (float) Math.sqrt(1.0 - 0.65 * 0.65)};
+    float[] vNew = new float[] {0.98f, (float) Math.sqrt(1.0 - 0.98 * 0.98)};
+    float scoreOld = VectorSimilarityScorer.score(queryVec, vOld, VectorSimilarityFunction.COSINE);
+    float scoreNew = VectorSimilarityScorer.score(queryVec, vNew, VectorSimilarityFunction.COSINE);
+
+    Object[] payloadBase = new Object[] {vBase, "books"};
+    Object[] payloadOld = new Object[] {vOld, "books"};
+    Object[] payloadNew = new Object[] {vNew, "books"};
+
+    LuceneSerializer<Object[]> serializer = (idx, pair) -> {
+      Document doc = new Document();
+      doc.add(new KnnFloatVectorField(VECTOR_FIELD, (float[]) pair[0],
+          VectorSimilarityFunction.COSINE));
+      doc.add(new StringField("category", (String) pair[1], Field.Store.NO));
+      return Collections.singletonList(doc);
+    };
+
+    BucketAdvisor advisor = mock(BucketAdvisor.class);
+    when(advisor.isPrimary()).thenReturn(true);
+
+    // Real Geode VersionTag / VersionStamp members for P (old term), B1 (term 2), and B2 (backup)
+    InternalDistributedMember memberP = mock(InternalDistributedMember.class);
+    InternalDistributedMember memberB1 = mock(InternalDistributedMember.class);
+    InternalDistributedMember memberB2 = mock(InternalDistributedMember.class);
+
+    VMVersionTag tagOld = new VMVersionTag();
+    tagOld.setEntryVersion(2);
+    tagOld.setRegionVersion(2L);
+    tagOld.setMemberID(memberP);
+    tagOld.setVersionTimeStamp(1_000L);
+
+    VMVersionTag tagNew = new VMVersionTag();
+    tagNew.setEntryVersion(3);
+    tagNew.setRegionVersion(3L);
+    tagNew.setMemberID(memberB1);
+    tagNew.setVersionTimeStamp(2_000L);
+
+    RegionVersionVector<InternalDistributedMember> rvv = mock(RegionVersionVector.class);
+    when(rvv.getCanonicalId(any())).thenAnswer(inv -> inv.getArgument(0));
+    CachePerfStats perfStats = mock(CachePerfStats.class);
+
+    // B1 starts with adopted old-term w_old, then receives newer B1-term write w_new.
+    java.util.concurrent.atomic.AtomicReference<Object[]> b1OrdValueRef =
+        new java.util.concurrent.atomic.AtomicReference<>(payloadOld);
+    RegionEntry reB1Ord = mock(RegionEntry.class);
+    EntrySnapshot esB1Ord = mock(EntrySnapshot.class);
+    when(esB1Ord.getRawValue(true)).thenAnswer(inv -> b1OrdValueRef.get());
+
+    BucketRegion bucketB1 = mock(BucketRegion.class);
+    when(bucketB1.getId()).thenReturn(0);
+    when(bucketB1.isDestroyed()).thenReturn(false);
+    when(bucketB1.isEmpty()).thenReturn(false);
+    when(bucketB1.getBucketAdvisor()).thenReturn(advisor);
+    when(bucketB1.getRegionEntry("k-ord")).thenReturn(reB1Ord);
+    when(bucketB1.getEntry("k-ord")).thenReturn(esB1Ord);
+    when(bucketB1.keySet()).thenReturn(Set.of("k-ord"));
+    when(bucketB1.getRegionMap()).thenReturn(mock(RegionMap.class));
+
+    // B2 uses a REAL Geode VersionedThinRegionEntryHeapObjectKey carrying real VersionStamp state!
+    BucketRegion bucketB2 = mock(BucketRegion.class);
+    when(bucketB2.getId()).thenReturn(0);
+    when(bucketB2.isDestroyed()).thenReturn(false);
+    when(bucketB2.isEmpty()).thenReturn(false);
+    when(bucketB2.getBucketAdvisor()).thenReturn(advisor);
+    when(bucketB2.getVersionVector()).thenReturn(rvv);
+    when(bucketB2.getCachePerfStats()).thenReturn(perfStats);
+    when(bucketB2.getRegionMap()).thenReturn(mock(RegionMap.class));
+
+    VersionedThinRegionEntryHeapObjectKey reB2Ord =
+        new VersionedThinRegionEntryHeapObjectKey(bucketB2, "k-ord", payloadBase);
+    EntrySnapshot esB2Ord = mock(EntrySnapshot.class);
+    when(esB2Ord.getRawValue(true)).thenAnswer(inv -> reB2Ord.getValueInVM(bucketB2));
+    when(bucketB2.getRegionEntry("k-ord")).thenReturn(reB2Ord);
+    when(bucketB2.getEntry("k-ord")).thenReturn(esB2Ord);
+    when(bucketB2.keySet()).thenReturn(Set.of("k-ord"));
+
+    java.util.concurrent.atomic.AtomicReference<BucketRegion> activeBucketRef =
+        new java.util.concurrent.atomic.AtomicReference<>(bucketB1);
+    PartitionedRegionDataStore dataStore = mock(PartitionedRegionDataStore.class);
+    when(dataStore.getLocalBucketById(0)).thenAnswer(inv -> activeBucketRef.get());
+
+    PartitionedRegion pr = mock(PartitionedRegion.class);
+    when(pr.getFullPath()).thenReturn(REGION_PATH);
+    when(pr.getRegionService()).thenReturn(mockCache);
+    when(pr.getDataStore()).thenReturn(dataStore);
+    when(pr.isDestroyed()).thenReturn(false);
+    KeyInfo keyInfo0 = mock(KeyInfo.class);
+    when(keyInfo0.getBucketId()).thenReturn(0);
+    when(pr.getKeyInfo(eq("k-ord"), any())).thenReturn(keyInfo0);
+
+    when(mockContext.getDataSet()).thenReturn(pr);
+    when(mockIndex.getRegionPath()).thenReturn(REGION_PATH);
+    when(mockIndex.getName()).thenReturn(INDEX_NAME);
+    when(mockRepoManager.getIndex()).thenReturn(mockIndex);
+
+    Tier0VectorBucketListener<String, Object[]> listener = new Tier0VectorBucketListener<>(
+        INDEX_NAME, pair -> (float[]) pair[0], pair -> Map.of("category", (String) pair[1]));
+    PartitionListener partitionListener = listener.createPartitionListener();
+    partitionListener.afterRegionCreate(pr);
+
+    Tier0VectorRegistry registry = Tier0VectorRegistry.forCache(mockCache);
+
+    try (ByteBuffersDirectory dir = new ByteBuffersDirectory();
+        IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+      IndexRepositoryImpl repo = new IndexRepositoryImpl(
+          bucketB1, writer, serializer, mockStats, bucketB1, null, "lock", mockIndex);
+      // Pre-crash committed Lucene still holds stale vBase.
+      repo.update("k-ord", payloadBase);
+      repo.commitAndRefreshBlocking();
+      when(mockRepoManager.getRepositoriesByBucket(eq(mockContext), eq(false)))
+          .thenReturn(Map.of(0, repo));
+
+      HybridKnnQueryContext hybridCtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .addMetadataFilter("category", "books")
+          .build();
+
+      // 1. B1 promotes and adopts old-term w_old (entryVersion=2) into Tier-0 -> serves vOld.
+      partitionListener.afterPrimary(0);
+      long adoptedSeq = registry.getBuffer(REGION_PATH, INDEX_NAME, 0).getKeySequence("k-ord");
+      assertThat(adoptedSeq).isGreaterThanOrEqualTo(Tier0VectorDeltaBuffer.LIVE_SEQUENCE_START);
+
+      ResultSender<TopEntriesCollector> rOldSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(rOldSender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> rOldCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(rOldSender).lastResult(rOldCaptor.capture());
+      List<EntryScore<Object>> rOldHits = rOldCaptor.getValue().getEntries().getHits();
+      assertThat(rOldHits).singleElement().satisfies(h -> {
+        assertThat(h.getKey()).isEqualTo("k-ord");
+        assertThat(h.getScore()).isCloseTo(scoreOld, within(1e-4f));
+      });
+
+      // 2. B1 admits newer write w_new (entryVersion=3, regionVersion=3) in B1's term, updates
+      // B1's BucketRegion + Tier-0 via afterUpdate, and replicates tagNew to B2's VersionStamp.
+      b1OrdValueRef.set(payloadNew);
+      EntryEventImpl b1UpdateEvent = mock(EntryEventImpl.class);
+      when(b1UpdateEvent.getRegion()).thenReturn(pr);
+      when(b1UpdateEvent.getKey()).thenReturn("k-ord");
+      when(b1UpdateEvent.getNewValue()).thenReturn(payloadNew);
+      when(b1UpdateEvent.getEventId()).thenReturn(new EventID(new byte[] {9}, 1L, 3L));
+      listener.afterUpdate(b1UpdateEvent);
+
+      long newTermSeq = registry.getBuffer(REGION_PATH, INDEX_NAME, 0).getKeySequence("k-ord");
+      assertThat(newTermSeq).isGreaterThan(adoptedSeq);
+
+      // Replicate w_new (entryVersion=3) onto B2's real VersionedThinRegionEntryHeapObjectKey
+      reB2Ord.processVersionTag(bucketB2, tagNew, false, false, memberB2, memberB1, true);
+      reB2Ord.setValue(bucketB2, payloadNew);
+      assertThat(reB2Ord.getEntryVersion()).isEqualTo(3);
+      assertThat(reB2Ord.getRegionVersion()).isEqualTo(3L);
+
+      // B1 read immediately observes w_new (never w_old)
+      ResultSender<TopEntriesCollector> rB1NewSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(rB1NewSender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> rB1NewCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(rB1NewSender).lastResult(rB1NewCaptor.capture());
+      List<EntryScore<Object>> rB1NewHits = rB1NewCaptor.getValue().getEntries().getHits();
+      assertThat(rB1NewHits).singleElement()
+          .satisfies(h -> assertThat(h.getScore()).isCloseTo(scoreNew, within(1e-4f)));
+
+      // 3. Simulate B1 -> B2 redundancy recovery (GII) carrying stale adopted w_old
+      // (entryVersion=2 < stampVersion=3): Geode's real VersionStamp.processVersionTag throws
+      // ConcurrentCacheModificationException (caught by AbstractRegionMap.initialImagePut),
+      // so B2 preserves w_new (entryVersion=3) and NEVER regresses to w_old!
+      assertThatThrownBy(
+          () -> reB2Ord.processVersionTag(bucketB2, tagOld, false, false, memberB2, memberB1, true))
+              .isInstanceOf(ConcurrentCacheModificationException.class);
+      assertThat(reB2Ord.getEntryVersion()).isEqualTo(3);
+      assertThat(reB2Ord.getRegionVersion()).isEqualTo(3L);
+      assertThat(reB2Ord.getValueInVM(bucketB2)).isSameAs(payloadNew);
+
+      // 4. B1 crashes before Lucene flushes; B2 promotes and serves w_new on BOTH Path A & Path B!
+      partitionListener.afterSecondary(0);
+      activeBucketRef.set(bucketB2);
+      partitionListener.afterPrimary(0);
+
+      ResultSender<TopEntriesCollector> rB2PathASender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(rB2PathASender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> rB2PathACaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(rB2PathASender).lastResult(rB2PathACaptor.capture());
+      List<EntryScore<Object>> rB2PathAHits = rB2PathACaptor.getValue().getEntries().getHits();
+      assertThat(rB2PathAHits).singleElement().satisfies(h -> {
+        assertThat(h.getKey()).isEqualTo("k-ord");
+        assertThat(h.getScore()).isCloseTo(scoreNew, within(1e-4f));
+      });
+
+      ResultSender<TopEntriesCollector> rB2PathBSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(rB2PathBSender);
+      HybridKnnQueryContext fuzzyCtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .filterQuery("category:boks~1", "category")
+          .build();
+      when(mockContext.getArguments()).thenReturn(fuzzyCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      assertThat(registry.getBuffer(REGION_PATH, INDEX_NAME, 0).getTotalSize()).isEqualTo(0);
+      ArgumentCaptor<TopEntriesCollector> rB2PathBCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(rB2PathBSender).lastResult(rB2PathBCaptor.capture());
+      List<EntryScore<Object>> rB2PathBHits = rB2PathBCaptor.getValue().getEntries().getHits();
+      assertThat(rB2PathBHits).singleElement().satisfies(h -> {
+        assertThat(h.getKey()).isEqualTo("k-ord");
+        assertThat(h.getScore()).isCloseTo(scoreNew, within(1e-4f));
+      });
     }
   }
 

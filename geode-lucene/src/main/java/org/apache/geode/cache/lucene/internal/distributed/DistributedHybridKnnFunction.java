@@ -105,6 +105,16 @@ import org.apache.geode.security.ResourcePermission;
  * precedence (masking tombstoned and superseded docIDs), reduced locally and across members via
  * {@link TopEntriesCollectorManager} / {@link TopEntriesFunctionCollector}.</li>
  * </ol>
+ *
+ * <p>
+ * <b>Theorem 2(1) Observable Read Contract:</b> On each bucket, a read linearized at {@code t_r}
+ * observes the per-bucket cut/representation {@code Base(t_r) U Tier0(t_r)}: exact top-{@code k}
+ * for exact-filter/exact-scan queries and for all Tier-0 entries ({@code S_live} +
+ * {@code T_mask}), and index-snapshot consistency for approximate Lucene HNSW queries
+ * ({@link KnnFloatVectorQuery}) over flushed segments ({@code Base}). Because superseded and
+ * deleted keys are masked out and all flushed commits up to {@code t_r} are visible in
+ * {@code Base(t_r)}, any omission of a flushed entry is approximate HNSW recall error, never stale
+ * visibility.
  */
 public class DistributedHybridKnnFunction implements InternalFunction<HybridKnnQueryContext> {
   private static final long serialVersionUID = 1L;

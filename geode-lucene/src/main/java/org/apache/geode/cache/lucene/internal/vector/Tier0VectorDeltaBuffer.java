@@ -60,6 +60,16 @@ import org.apache.geode.internal.cache.ha.ThreadIdentifier;
  * superseded or tombstoned HNSW docIDs in committed Lucene segments.</li>
  * </ol>
  *
+ * <p>
+ * <b>Theorem 2(1) Observable Read Contract (per-bucket cut/representation linearizability):</b>
+ * Every hybrid read linearized at {@code t_r} evaluates the single consistent logical cut
+ * {@code Base(t_r) U Tier0(t_r)}. Queries execute exact top-{@code k} scoring over all Tier-0
+ * entries ({@code S_live} + {@code T_mask}) and for exact-filter/exact-scan queries, while
+ * approximate Lucene HNSW queries ({@code KnnFloatVectorQuery}) over flushed {@code Base} segments
+ * satisfy index-snapshot consistency: every flushed write up to {@code t_r} is present in
+ * {@code Base(t_r)} and every overwritten or tombstoned key is masked out, so any omission of a
+ * flushed entry is approximate HNSW recall error and never stale visibility.
+ *
  * @param <K> region key type
  */
 public class Tier0VectorDeltaBuffer<K> {
@@ -1346,8 +1356,9 @@ public class Tier0VectorDeltaBuffer<K> {
     }
 
     /**
-     * Executes an exact SIMD-friendly batch vector scan over live Tier-0 entries satisfying the
-     * optional {@code metadataFilter}, returning up to {@code k} hits in descending score order.
+     * Executes an exact SIMD-friendly batch vector scan over live Tier-0 entries ({@code S_live})
+     * satisfying the optional {@code metadataFilter}, returning exact top-{@code k} hits in
+     * descending score order under the Theorem 2(1) observable read contract.
      */
     public List<EntryScore<K>> search(float[] queryVector, int k,
         VectorSimilarityFunction similarity, Predicate<Map<String, Object>> metadataFilter) {

@@ -367,21 +367,42 @@ public class Tier0VectorRegistry {
    *
    * <p>
    * Establishes the Theorem 2(1) promotion cut linearization instant {@code t_hyd} strictly before
-   * {@code latch.countDown()}:
+   * {@code latch.countDown()}.
+   *
+   * <p>
+   * <b>Observable Read Contract:</b> Theorem 2(1) establishes per-bucket cut/representation
+   * linearizability ({@code Base(t_r) U Tier0(t_r)}): exact top-{@code k} for exact-filter/exact-
+   * scan queries and for all Tier-0 entries ({@code S_live} + {@code T_mask}), and index-snapshot
+   * consistency for approximate Lucene HNSW queries over flushed segments ({@code Base}) — any
+   * omission of a flushed entry is approximate HNSW recall error, never stale visibility.
+   *
+   * <p>
+   * <b>Clean Partition of Cross-Promotion Histories:</b>
    * <ol>
-   * <li><b>Global cross-promotion per-bucket linearizability</b> holds across up to
-   * {@code f <= rf} failures for every <i>successor-durable</i> write — unconditionally including
-   * 100% of acknowledged writes (replicated to all {@code rf} backups before primary
-   * {@code recordPut}/{@code recordDestroy} and client ACK) and partially replicated
-   * unacknowledged writes once redundancy recovery replicates {@code B1 -> B2} prior to the next
-   * failure.</li>
-   * <li><b>Ownership-term-local linearizability</b> holds within each primary term for all writes
-   * present on that primary (including partially replicated unacknowledged writes entering
-   * {@code B1}'s term history at {@code t_hyd} inside {@code [inv(w), +inf)}). Cross-term
-   * boundary: because Tier-0 reads do not perform a quorum-read fence across backups, if
-   * {@code B1} exposes a {@code B1}-only unacknowledged write and crashes strictly <i>before</i>
-   * {@code B1 -> B2} redundancy recovery completes, {@code B2} reverts cleanly to the last write
-   * durable on {@code B2}.</li>
+   * <li><b>History Class G (Global cross-promotion linearizability):</b> All executions in which
+   * no promoted primary exposes a {@code B1}-only partially replicated unacknowledged write and
+   * crashes strictly before {@code B1 -> B2} redundancy recovery completes. Class G admits a
+   * single global per-bucket linearized history {@code H} across up to {@code f <= rf} failures,
+   * unconditionally covering: (a) 100% of acknowledged writes (replicated to all {@code rf}
+   * backups before primary {@code recordPut}/{@code recordDestroy} and client ACK); (b) 100% of
+   * <i>fully-replicated unpinned writes</i> (primary {@code P} completes synchronous
+   * {@code rf}-backup replication of {@code w} to all {@code rf} backups and crashes before
+   * {@code P}'s {@code recordPut}/{@code recordDestroy}: {@code w} is already durable on every
+   * surviving backup {@code B1} and {@code B2}, enters {@code H} at the first promoted primary's
+   * {@code t_hyd} with {@code inv(w) < t_hyd}, and survives up to {@code rf} chained promotions
+   * unconditionally without needing redundancy recovery); and (c) post-recovery unacknowledged
+   * writes once Geode redundancy recovery replicates {@code B1 -> B2} prior to the next failure
+   * (where per-entry Geode {@code VersionTag}/{@code regionVersion} conflict checks in
+   * {@code AbstractRegionMap.initialImagePut} ensure any newer {@code B1}-term write
+   * {@code w_new} carries a strictly higher version than adopted old-term {@code w_old} and is
+   * never overwritten by recovery).</li>
+   * <li><b>History Class L (Ownership-term-local linearizability with explicit pre-recovery
+   * rollback boundary):</b> Executions in which {@code B1} exposes a {@code B1}-only partially
+   * replicated unacknowledged write (linearized within {@code B1}'s ownership term at
+   * {@code t_hyd} inside {@code [inv(w), +inf)}) and crashes strictly <i>before</i>
+   * {@code B1 -> B2} redundancy recovery finishes. Because Tier-0 reads do not perform a
+   * quorum-read fence across backups, {@code B2} promotes cleanly to the last write durable on
+   * {@code B2}.</li>
    * </ol>
    */
   public void completeHydration(String regionPath, String indexName, int bucketId,
