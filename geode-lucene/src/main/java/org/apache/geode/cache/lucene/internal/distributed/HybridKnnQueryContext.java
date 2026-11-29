@@ -45,6 +45,7 @@ public class HybridKnnQueryContext implements Serializable {
   private final boolean includeTier0;
   private final int rerankOversampleFactor;
   private final boolean rerankBeamCandidates;
+  private final boolean exhaustiveFp32;
 
   private HybridKnnQueryContext(Builder builder) {
     this.indexName = builder.indexName;
@@ -58,6 +59,7 @@ public class HybridKnnQueryContext implements Serializable {
     this.includeTier0 = builder.includeTier0;
     this.rerankOversampleFactor = builder.rerankOversampleFactor;
     this.rerankBeamCandidates = builder.rerankBeamCandidates;
+    this.exhaustiveFp32 = builder.exhaustiveFp32;
   }
 
   public static Builder builder(String indexName, String vectorFieldName, float[] queryVector,
@@ -126,6 +128,16 @@ public class HybridKnnQueryContext implements Serializable {
     return rerankBeamCandidates;
   }
 
+  /**
+   * Returns {@code true} if Lucene {@code Base(t_r)} candidate collection should execute an
+   * exhaustive exact FP32 scan across every eligible live document in all leaves under
+   * deterministic {@code (score DESC, String.valueOf(key) ASC)} tie-breaking prior to base top-k
+   * truncation.
+   */
+  public boolean isExhaustiveFp32() {
+    return exhaustiveFp32;
+  }
+
   public static final class Builder {
     private final String indexName;
     private final String vectorFieldName;
@@ -138,6 +150,7 @@ public class HybridKnnQueryContext implements Serializable {
     private boolean includeTier0 = true;
     private int rerankOversampleFactor = DEFAULT_RERANK_OVERSAMPLE_FACTOR;
     private boolean rerankBeamCandidates = false;
+    private boolean exhaustiveFp32 = false;
 
     private Builder(String indexName, String vectorFieldName, float[] queryVector, int k) {
       this.indexName = Objects.requireNonNull(indexName, "indexName must not be null");
@@ -198,6 +211,11 @@ public class HybridKnnQueryContext implements Serializable {
 
     public Builder rerankBeamCandidates(boolean rerankBeamCandidates) {
       this.rerankBeamCandidates = rerankBeamCandidates;
+      return this;
+    }
+
+    public Builder exhaustiveFp32(boolean exhaustiveFp32) {
+      this.exhaustiveFp32 = exhaustiveFp32;
       return this;
     }
 

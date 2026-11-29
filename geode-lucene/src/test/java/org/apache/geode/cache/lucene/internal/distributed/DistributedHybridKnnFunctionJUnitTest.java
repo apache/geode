@@ -58,8 +58,11 @@ import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.KnnFloatVectorField;
 import org.apache.lucene.document.StringField;
+import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
@@ -70,6 +73,7 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.SearcherManager;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.store.ByteBuffersDirectory;
+import org.apache.lucene.util.Bits;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -91,6 +95,7 @@ import org.apache.geode.cache.lucene.internal.PartitionedRepositoryManager;
 import org.apache.geode.cache.lucene.internal.repository.IndexRepository;
 import org.apache.geode.cache.lucene.internal.repository.IndexRepositoryImpl;
 import org.apache.geode.cache.lucene.internal.repository.IndexResultCollector;
+import org.apache.geode.cache.lucene.internal.repository.serializer.SerializerUtil;
 import org.apache.geode.cache.lucene.internal.vector.Tier0VectorBucketListener;
 import org.apache.geode.cache.lucene.internal.vector.Tier0VectorDeltaBuffer;
 import org.apache.geode.cache.lucene.internal.vector.Tier0VectorRegistry;
@@ -6223,6 +6228,397 @@ public class DistributedHybridKnnFunctionJUnitTest {
       List<EntryScore<Object>> tieHits = captor.getValue().getEntries().getHits();
       assertThat(tieHits).extracting(EntryScore::getKey)
           .containsExactly("k-0", "k-a", "k-b");
+    }
+  }
+
+  /**
+   * Verifies Theorem 2(1) v31 (R1 M2 + R2 M2) exhaustive FP32 pre-truncation deterministic
+   * tie-breaking {@code (score DESC, String.valueOf(key) ASC)} and the 1-visible-document-per-key
+   * invariant across multiple Lucene leaves and Tier-0:
+   * <ol>
+   * <li>Two Lucene segments (multiple leaves) hold equal-score documents where key {@code "b"} has
+   * strictly lower {@code docId} than key {@code "a"} (after an update to {@code "b"} confirming
+   * atomic term-delete preserves exactly 1 live Lucene document per key), plus a higher-scoring
+   * Lucene key {@code "0-masked"} tombstoned in Tier-0 and a tied Tier-0 live entry {@code "c"}.
+   * </li>
+   * <li>With {@code k = 1}, Lucene's default {@code KnnFloatVectorQuery} /
+   * {@code TopScoreDocCollector}
+   * breaks ties by {@code docId ASC} and truncates {@code "a"} in favor of {@code "b"} before the
+   * final merge ever sees {@code "a"}.</li>
+   * <li>In exhaustive FP32 mode ({@code exhaustiveFp32(true)}), {@link IndexRepositoryImpl} scores
+   * every eligible live document across all leaves and applies
+   * {@code (score DESC, String.valueOf(key) ASC)} BEFORE truncating the base top-{@code k'} heap,
+   * so {@code "a"} strictly wins on Path A (both inline-mask and oversample-fallback
+   * {@code k' = k + |T_mask|}) AND on Path B (unsupported {@code FuzzyQuery} draining Tier-0 to
+   * {@code 0}).</li>
+   * </ol>
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void exhaustiveFp32TieBreakAppliesScoreDescKeyAscBeforeBaseTruncationAcrossLeavesAndTier0()
+      throws Exception {
+    float[] queryVec = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+    float[] tieVec = new float[] {0.9f, (float) Math.sqrt(1.0 - 0.81), 0.0f, 0.0f};
+    float[] maskedHigherVec = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+    float[] oldBVec = new float[] {0.2f, (float) Math.sqrt(1.0 - 0.04), 0.0f, 0.0f};
+    float expectedTieScore =
+        VectorSimilarityScorer.score(queryVec, tieVec, VectorSimilarityFunction.COSINE);
+
+    Object[] payloadOldB = new Object[] {oldBVec, "books"};
+    Object[] payloadTie = new Object[] {tieVec, "books"};
+    Object[] payloadMaskedHigher = new Object[] {maskedHigherVec, "books"};
+
+    LuceneSerializer<Object[]> serializer = (idx, pair) -> {
+      Document doc = new Document();
+      doc.add(new KnnFloatVectorField(VECTOR_FIELD, (float[]) pair[0],
+          VectorSimilarityFunction.COSINE));
+      doc.add(new StringField("category", (String) pair[1], Field.Store.NO));
+      return Collections.singletonList(doc);
+    };
+
+    Tier0VectorRegistry registry = Tier0VectorRegistry.forCache(mockCache);
+    Tier0VectorDeltaBuffer<Object> buffer = registry.getOrCreateBuffer(REGION_PATH, INDEX_NAME, 0);
+
+    try (ByteBuffersDirectory dir = new ByteBuffersDirectory();
+        IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+      IndexRepositoryImpl repo = new IndexRepositoryImpl(
+          mockRegion, writer, serializer, mockStats, mockRegion, null, "lock", mockIndex);
+
+      // Leaf 0: initial "b" (then overwritten in Leaf 1 to verify 1-visible-doc-per-key invariant)
+      // plus "0-masked" with higher score 1.0.
+      repo.update("b", payloadOldB);
+      repo.update("0-masked", payloadMaskedHigher);
+      repo.commitAndRefreshBlocking();
+
+      // Leaf 1: atomic update("b") replaces prior live doc for "b" with tieVec (lower docId than
+      // "a").
+      repo.update("b", payloadTie);
+      repo.commitAndRefreshBlocking();
+
+      // Leaf 2: key "a" with identical tieVec (strictly higher global docId than "b").
+      repo.update("a", payloadTie);
+      repo.commitAndRefreshBlocking();
+
+      // Verify multiple Lucene leaves, 1-visible-doc-per-key invariant, and docId("b") < docId("a")
+      int docIdA = -1;
+      int docIdB = -1;
+      int liveCountB = 0;
+      try (DirectoryReader reader = DirectoryReader.open(dir)) {
+        assertThat(reader.leaves().size()).isGreaterThanOrEqualTo(2);
+        StoredFields sf = reader.storedFields();
+        for (LeafReaderContext leaf : reader.leaves()) {
+          Bits liveDocs = leaf.reader().getLiveDocs();
+          for (int d = 0; d < leaf.reader().maxDoc(); d++) {
+            if (liveDocs != null && !liveDocs.get(d)) {
+              continue;
+            }
+            Object key = SerializerUtil.getKey(sf.document(leaf.docBase + d));
+            if ("b".equals(key)) {
+              liveCountB++;
+              docIdB = leaf.docBase + d;
+            } else if ("a".equals(key)) {
+              docIdA = leaf.docBase + d;
+            }
+          }
+        }
+      }
+      assertThat(liveCountB).isEqualTo(1);
+      assertThat(docIdB).isGreaterThanOrEqualTo(0);
+      assertThat(docIdA).isGreaterThan(docIdB);
+
+      // Tier-0 holds a tombstone masking "0-masked" and a tied live entry "c" (same tieVec).
+      buffer.destroy("0-masked");
+      buffer.put("c", tieVec, Map.of("category", "books"), payloadTie);
+
+      when(mockRepoManager.getRepositoriesByBucket(eq(mockContext), eq(false)))
+          .thenReturn(Map.of(0, repo));
+
+      // Sanity check: default non-exhaustive KnnFloatVectorQuery (k=1) truncates by docId ASC,
+      // returning "b" instead of "a".
+      ResultSender<TopEntriesCollector> nonExhaustiveSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(nonExhaustiveSender);
+      HybridKnnQueryContext nonExhaustiveCtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 1)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .addMetadataFilter("category", "books")
+          .build();
+      when(mockContext.getArguments()).thenReturn(nonExhaustiveCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> nonExCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(nonExhaustiveSender).lastResult(nonExCaptor.capture());
+      List<EntryScore<Object>> nonExHits = nonExCaptor.getValue().getEntries().getHits();
+      assertThat(nonExHits).extracting(EntryScore::getKey).containsExactly("b");
+
+      // 1. Path A (inline mask, exhaustiveFp32=true, k=1): "a" strictly beats lower-docId "b" and
+      // tied Tier-0 "c"!
+      ResultSender<TopEntriesCollector> pathAInlineSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(pathAInlineSender);
+      HybridKnnQueryContext pathACtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 1)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .addMetadataFilter("category", "books")
+          .exhaustiveFp32(true)
+          .build();
+      when(mockContext.getArguments()).thenReturn(pathACtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> pathAInlineCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(pathAInlineSender).lastResult(pathAInlineCaptor.capture());
+      List<EntryScore<Object>> pathAInlineHits =
+          pathAInlineCaptor.getValue().getEntries().getHits();
+      assertThat(pathAInlineHits).singleElement().satisfies(h -> {
+        assertThat(h.getKey()).isEqualTo("a");
+        assertThat(h.getScore()).isCloseTo(expectedTieScore, within(1e-5f));
+      });
+
+      // 2. Path A (oversample fallback k' = k + |T_mask|, exhaustiveFp32=true, k=1): force
+      // oversample path via maxClauseCount=2 so T_mask={"0-masked","c"} triggers k'=1+2=3.
+      // 1-visible-doc-per-key guarantees "a" survives top-k' before post-masking!
+      int savedMaxClauses = IndexSearcher.getMaxClauseCount();
+      IndexSearcher.setMaxClauseCount(2);
+      try {
+        DistributedHybridKnnFunction.resetMaskTelemetry();
+        ResultSender<TopEntriesCollector> pathAOversampleSender = mock(ResultSender.class);
+        when(mockContext.getResultSender()).thenReturn(pathAOversampleSender);
+        when(mockContext.getArguments()).thenReturn(pathACtx);
+        new DistributedHybridKnnFunction().execute(mockContext);
+        assertThat(DistributedHybridKnnFunction.getOversampleFallbackQueryCount()).isEqualTo(1L);
+        ArgumentCaptor<TopEntriesCollector> pathAOversampleCaptor =
+            ArgumentCaptor.forClass(TopEntriesCollector.class);
+        verify(pathAOversampleSender).lastResult(pathAOversampleCaptor.capture());
+        List<EntryScore<Object>> pathAOversampleHits =
+            pathAOversampleCaptor.getValue().getEntries().getHits();
+        assertThat(pathAOversampleHits).singleElement().satisfies(h -> {
+          assertThat(h.getKey()).isEqualTo("a");
+          assertThat(h.getScore()).isCloseTo(expectedTieScore, within(1e-5f));
+        });
+      } finally {
+        IndexSearcher.setMaxClauseCount(savedMaxClauses);
+      }
+
+      // 3. Path B (unsupported FuzzyQuery draining Tier-0 "c" & tombstone "0-masked" into Lucene,
+      // exhaustiveFp32=true, k=1): "a" strictly wins across all leaves and Tier-0 drains to 0!
+      ResultSender<TopEntriesCollector> pathBSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(pathBSender);
+      HybridKnnQueryContext pathBCtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 1)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .filterQuery("category:boks~1", "category")
+          .exhaustiveFp32(true)
+          .build();
+      when(mockContext.getArguments()).thenReturn(pathBCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      assertThat(buffer.getTotalSize()).isEqualTo(0);
+      ArgumentCaptor<TopEntriesCollector> pathBCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(pathBSender).lastResult(pathBCaptor.capture());
+      List<EntryScore<Object>> pathBHits = pathBCaptor.getValue().getEntries().getHits();
+      assertThat(pathBHits).singleElement().satisfies(h -> {
+        assertThat(h.getKey()).isEqualTo("a");
+        assertThat(h.getScore()).isCloseTo(expectedTieScore, within(1e-5f));
+      });
+    }
+  }
+
+  /**
+   * Verifies Theorem 2(1) v31 (R1 M3 + R2 M1) Class G sufficiency overwrite schedule:
+   * <ol>
+   * <li>Unacknowledged partial write {@code w_1(x=v1)} reaches ONLY backup {@code B1} ({@code B2}
+   * retains stale {@code x=v0} and NEVER receives {@code v1}). {@code B1} promotes, hydrates
+   * {@code x=v1}, and serves {@code r_1(v1)}.</li>
+   * <li>An acknowledged overwrite {@code w_2(x=v2)} on {@code B1} synchronously replicates
+   * {@code x=v2} (strictly higher {@code VersionTag}) directly to {@code B2} (without {@code B2}
+   * ever receiving {@code x=v1}) and updates {@code B1}'s Tier-0 via {@code afterUpdate}.</li>
+   * <li>{@code B1} crashes prior to Lucene flush (committed Lucene still holds stale {@code v0});
+   * {@code B2} promotes and serves {@code r_2(v2)} on BOTH Path A and Path B (draining Tier-0 to
+   * {@code 0}), yielding the single valid global linearized history
+   * {@code w_0(x=v0) -> w_1(x=v1) -> r_1(v1) -> w_2(x=v2) -> r_2(v2)} with zero rollback.</li>
+   * </ol>
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void observedPartiallyReplicatedWriteSupersededByAckedOverwritePreservesGlobalLinearizability()
+      throws Exception {
+    float[] queryVec = new float[] {1.0f, 0.0f};
+    float[] v0 = new float[] {0.30f, (float) Math.sqrt(1.0 - 0.09)};
+    float[] v1 = new float[] {0.70f, (float) Math.sqrt(1.0 - 0.49)};
+    float[] v2 = new float[] {0.99f, (float) Math.sqrt(1.0 - 0.99 * 0.99)};
+    float scoreV1 = VectorSimilarityScorer.score(queryVec, v1, VectorSimilarityFunction.COSINE);
+    float scoreV2 = VectorSimilarityScorer.score(queryVec, v2, VectorSimilarityFunction.COSINE);
+
+    Object[] payloadV0 = new Object[] {v0, "books"};
+    Object[] payloadV1 = new Object[] {v1, "books"};
+    Object[] payloadV2 = new Object[] {v2, "books"};
+
+    LuceneSerializer<Object[]> serializer = (idx, pair) -> {
+      Document doc = new Document();
+      doc.add(new KnnFloatVectorField(VECTOR_FIELD, (float[]) pair[0],
+          VectorSimilarityFunction.COSINE));
+      doc.add(new StringField("category", (String) pair[1], Field.Store.NO));
+      return Collections.singletonList(doc);
+    };
+
+    BucketAdvisor advisor = mock(BucketAdvisor.class);
+    when(advisor.isPrimary()).thenReturn(true);
+
+    InternalDistributedMember memberB1 = mock(InternalDistributedMember.class);
+    InternalDistributedMember memberB2 = mock(InternalDistributedMember.class);
+    RegionVersionVector<InternalDistributedMember> rvv = mock(RegionVersionVector.class);
+    when(rvv.getCanonicalId(any())).thenAnswer(inv -> inv.getArgument(0));
+    CachePerfStats perfStats = mock(CachePerfStats.class);
+
+    // B1 received partially replicated unacked w_1(x=v1) before P crashed.
+    java.util.concurrent.atomic.AtomicReference<Object[]> b1ValueRef =
+        new java.util.concurrent.atomic.AtomicReference<>(payloadV1);
+    RegionEntry reB1X = mock(RegionEntry.class);
+    EntrySnapshot esB1X = mock(EntrySnapshot.class);
+    when(esB1X.getRawValue(true)).thenAnswer(inv -> b1ValueRef.get());
+
+    BucketRegion bucketB1 = mock(BucketRegion.class);
+    when(bucketB1.getId()).thenReturn(0);
+    when(bucketB1.isDestroyed()).thenReturn(false);
+    when(bucketB1.isEmpty()).thenReturn(false);
+    when(bucketB1.getBucketAdvisor()).thenReturn(advisor);
+    when(bucketB1.getRegionEntry("x")).thenReturn(reB1X);
+    when(bucketB1.getEntry("x")).thenReturn(esB1X);
+    when(bucketB1.keySet()).thenReturn(Set.of("x"));
+    when(bucketB1.getRegionMap()).thenReturn(mock(RegionMap.class));
+
+    // B2 starts at v0 and NEVER receives v1!
+    BucketRegion bucketB2 = mock(BucketRegion.class);
+    when(bucketB2.getId()).thenReturn(0);
+    when(bucketB2.isDestroyed()).thenReturn(false);
+    when(bucketB2.isEmpty()).thenReturn(false);
+    when(bucketB2.getBucketAdvisor()).thenReturn(advisor);
+    when(bucketB2.getVersionVector()).thenReturn(rvv);
+    when(bucketB2.getCachePerfStats()).thenReturn(perfStats);
+    when(bucketB2.getRegionMap()).thenReturn(mock(RegionMap.class));
+
+    VersionedThinRegionEntryHeapObjectKey reB2X =
+        new VersionedThinRegionEntryHeapObjectKey(bucketB2, "x", payloadV0);
+    EntrySnapshot esB2X = mock(EntrySnapshot.class);
+    when(esB2X.getRawValue(true)).thenAnswer(inv -> reB2X.getValueInVM(bucketB2));
+    when(bucketB2.getRegionEntry("x")).thenReturn(reB2X);
+    when(bucketB2.getEntry("x")).thenReturn(esB2X);
+    when(bucketB2.keySet()).thenReturn(Set.of("x"));
+
+    java.util.concurrent.atomic.AtomicReference<BucketRegion> activeBucketRef =
+        new java.util.concurrent.atomic.AtomicReference<>(bucketB1);
+    PartitionedRegionDataStore dataStore = mock(PartitionedRegionDataStore.class);
+    when(dataStore.getLocalBucketById(0)).thenAnswer(inv -> activeBucketRef.get());
+
+    PartitionedRegion pr = mock(PartitionedRegion.class);
+    when(pr.getFullPath()).thenReturn(REGION_PATH);
+    when(pr.getRegionService()).thenReturn(mockCache);
+    when(pr.getDataStore()).thenReturn(dataStore);
+    when(pr.isDestroyed()).thenReturn(false);
+    KeyInfo keyInfo0 = mock(KeyInfo.class);
+    when(keyInfo0.getBucketId()).thenReturn(0);
+    when(pr.getKeyInfo(eq("x"), any())).thenReturn(keyInfo0);
+
+    when(mockContext.getDataSet()).thenReturn(pr);
+    when(mockIndex.getRegionPath()).thenReturn(REGION_PATH);
+    when(mockIndex.getName()).thenReturn(INDEX_NAME);
+    when(mockRepoManager.getIndex()).thenReturn(mockIndex);
+
+    Tier0VectorBucketListener<String, Object[]> listener = new Tier0VectorBucketListener<>(
+        INDEX_NAME, pair -> (float[]) pair[0], pair -> Map.of("category", (String) pair[1]));
+    PartitionListener partitionListener = listener.createPartitionListener();
+    partitionListener.afterRegionCreate(pr);
+
+    Tier0VectorRegistry registry = Tier0VectorRegistry.forCache(mockCache);
+
+    try (ByteBuffersDirectory dir = new ByteBuffersDirectory();
+        IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+      IndexRepositoryImpl repo = new IndexRepositoryImpl(
+          bucketB1, writer, serializer, mockStats, bucketB1, null, "lock", mockIndex);
+      // Pre-crash committed Lucene still holds stale x=v0.
+      repo.update("x", payloadV0);
+      repo.commitAndRefreshBlocking();
+      when(mockRepoManager.getRepositoriesByBucket(eq(mockContext), eq(false)))
+          .thenReturn(Map.of(0, repo));
+
+      HybridKnnQueryContext pathACtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .addMetadataFilter("category", "books")
+          .exhaustiveFp32(true)
+          .build();
+
+      // 1. B1 promotes, hydrates partially replicated x=v1, and serves r_1(v1).
+      partitionListener.afterPrimary(0);
+      ResultSender<TopEntriesCollector> r1Sender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(r1Sender);
+      when(mockContext.getArguments()).thenReturn(pathACtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> r1Captor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(r1Sender).lastResult(r1Captor.capture());
+      List<EntryScore<Object>> r1Hits = r1Captor.getValue().getEntries().getHits();
+      assertThat(r1Hits).singleElement().satisfies(h -> {
+        assertThat(h.getKey()).isEqualTo("x");
+        assertThat(h.getScore()).isCloseTo(scoreV1, within(1e-4f));
+      });
+      // Confirm B2 still holds stale v0 and has never seen v1.
+      assertThat(reB2X.getValueInVM(bucketB2)).isSameAs(payloadV0);
+
+      // 2. Acknowledged overwrite w_2(x=v2) runs on B1: synchronously replicates v2 directly to B2
+      // (B2 transitions v0 -> v2 without ever receiving v1!) and pins v2 in B1's Tier-0.
+      b1ValueRef.set(payloadV2);
+      VMVersionTag tagV2 = new VMVersionTag();
+      tagV2.setEntryVersion(3);
+      tagV2.setRegionVersion(3L);
+      tagV2.setMemberID(memberB1);
+      tagV2.setVersionTimeStamp(3_000L);
+      reB2X.processVersionTag(bucketB2, tagV2, false, false, memberB2, memberB1, true);
+      reB2X.setValue(bucketB2, payloadV2);
+
+      EntryEventImpl b1OverwriteEvent = mock(EntryEventImpl.class);
+      when(b1OverwriteEvent.getRegion()).thenReturn(pr);
+      when(b1OverwriteEvent.getKey()).thenReturn("x");
+      when(b1OverwriteEvent.getNewValue()).thenReturn(payloadV2);
+      when(b1OverwriteEvent.getEventId()).thenReturn(new EventID(new byte[] {11}, 1L, 3L));
+      listener.afterUpdate(b1OverwriteEvent);
+
+      // 3. B1 crashes strictly BEFORE Lucene flushes; B2 promotes and serves r_2(v2) on Path A!
+      partitionListener.afterSecondary(0);
+      activeBucketRef.set(bucketB2);
+      partitionListener.afterPrimary(0);
+
+      ResultSender<TopEntriesCollector> r2PathASender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(r2PathASender);
+      when(mockContext.getArguments()).thenReturn(pathACtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> r2PathACaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(r2PathASender).lastResult(r2PathACaptor.capture());
+      List<EntryScore<Object>> r2PathAHits = r2PathACaptor.getValue().getEntries().getHits();
+      assertThat(r2PathAHits).singleElement().satisfies(h -> {
+        assertThat(h.getKey()).isEqualTo("x");
+        assertThat(h.getScore()).isCloseTo(scoreV2, within(1e-4f));
+      });
+
+      // 4. Path B unsupported FuzzyQuery on B2 also observes x=v2 and drains Tier-0 cleanly to 0!
+      ResultSender<TopEntriesCollector> r2PathBSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(r2PathBSender);
+      HybridKnnQueryContext fuzzyCtx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .filterQuery("category:boks~1", "category")
+          .exhaustiveFp32(true)
+          .build();
+      when(mockContext.getArguments()).thenReturn(fuzzyCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      assertThat(registry.getBuffer(REGION_PATH, INDEX_NAME, 0).getTotalSize()).isEqualTo(0);
+      ArgumentCaptor<TopEntriesCollector> r2PathBCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(r2PathBSender).lastResult(r2PathBCaptor.capture());
+      List<EntryScore<Object>> r2PathBHits = r2PathBCaptor.getValue().getEntries().getHits();
+      assertThat(r2PathBHits).singleElement().satisfies(h -> {
+        assertThat(h.getKey()).isEqualTo("x");
+        assertThat(h.getScore()).isCloseTo(scoreV2, within(1e-4f));
+      });
     }
   }
 

@@ -21,6 +21,7 @@ import java.util.Set;
 
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.VectorSimilarityFunction;
+import org.apache.lucene.search.KnnFloatVectorQuery;
 import org.apache.lucene.search.Query;
 
 import org.apache.geode.cache.Region;
@@ -161,6 +162,38 @@ public interface IndexRepository {
     queryWithFp32Rerank(
         query, k, oversampleK, vectorField, queryVector, similarity, collector,
         onSearcherAcquired);
+    return true;
+  }
+
+  /**
+   * Executes an exhaustive exact FP32 scan across all eligible live documents in every Lucene leaf
+   * matching {@code filterQuery} (or all live documents when {@code filterQuery} is {@code null}),
+   * scoring every eligible document with reference FP32 similarity and applying deterministic
+   * {@code (score DESC, String.valueOf(key) ASC)} ordering BEFORE truncating the base top-{@code k}
+   * heap so lower-{@code docId} ties never evict lexicographically smaller keys.
+   */
+  default void queryExhaustiveFp32(Query filterQuery, int k, String vectorField,
+      float[] queryVector, VectorSimilarityFunction similarity, IndexResultCollector collector,
+      Runnable onSearcherAcquired) throws IOException {
+    KnnFloatVectorQuery fallback = filterQuery == null
+        ? new KnnFloatVectorQuery(vectorField, queryVector, k)
+        : new KnnFloatVectorQuery(vectorField, queryVector, k, filterQuery);
+    query(fallback, k, collector, onSearcherAcquired);
+  }
+
+  /**
+   * Executes {@link #queryExhaustiveFp32} only if {@link #getSearcherEpoch()} equals the even
+   * {@code expectedEpoch} through {@code IndexSearcher} acquisition, invoking
+   * {@code onSearcherAcquired} immediately after confirming the epoch cut.
+   */
+  default boolean tryQueryExhaustiveFp32AtEpoch(long expectedEpoch, Query filterQuery, int k,
+      String vectorField, float[] queryVector, VectorSimilarityFunction similarity,
+      IndexResultCollector collector, Runnable onSearcherAcquired) throws IOException {
+    if ((expectedEpoch & 1L) != 0L || getSearcherEpoch() != expectedEpoch) {
+      return false;
+    }
+    queryExhaustiveFp32(
+        filterQuery, k, vectorField, queryVector, similarity, collector, onSearcherAcquired);
     return true;
   }
 

@@ -115,9 +115,18 @@ import org.apache.geode.security.ResourcePermission;
  * {@code T_mask} override or mask {@code Base(t_r)}), and sorted deterministically by
  * {@code SCORE_DESC_COMPARATOR} (float score descending, {@code String.valueOf(key)} ascending):
  * <ul>
- * <li><b>Exhaustive FP32 mode</b> (unquantized FP32 codec where Lucene scores every eligible
- * unmasked {@code Base(t_r)} document with exact FP32 similarity): yields <b>exact FP32
- * top-{@code k}</b> over {@code Base(t_r) U Tier0(t_r)}.</li>
+ * <li><b>Exhaustive FP32 mode</b> ({@code HybridKnnQueryContext#isExhaustiveFp32()}): scans every
+ * eligible live {@code Base(t_r)} document across all Lucene leaves via
+ * {@code IndexRepository.queryExhaustiveFp32}, scoring with exact FP32
+ * {@code VectorSimilarityScorer} and applying deterministic
+ * {@code (score DESC, String.valueOf(key) ASC)} BEFORE truncating the base top-{@code k'} heap.
+ * Combined with the 1-visible-document-per-key invariant in Lucene
+ * ({@code IndexWriter.updateDocuments}
+ * atomically deletes any prior live doc for {@code key} on flush/commit under
+ * {@code applyAllDeletes=true}, so each key in {@code T_mask} displaces at most 1 live base doc
+ * and oversampling by {@code k' = k + |T_mask|} is strictly sufficient), this yields <b>exact FP32
+ * top-{@code k}</b> over {@code Base(t_r) U Tier0(t_r)} under deterministic tie-breaking on both
+ * Path A and Path B.</li>
  * <li><b>Plain SQ8</b> ({@code rerankOversampleFactor == 1 && !rerankBeamCandidates}): merges exact
  * FP32 Tier-0 scores with SQ8-quantized HNSW {@code Base(t_r)} scores; satisfies cut-consistent
  * visibility, with ranking error strictly from SQ8 quantization, cross-tier score mismatch, and
@@ -742,40 +751,49 @@ public class DistributedHybridKnnFunction implements InternalFunction<HybridKnnQ
       usedOversampleFallback = true;
     }
 
+    boolean exhaustiveFp32 = knnContext.isExhaustiveFp32();
     int rerankFactor = knnContext.getRerankOversampleFactor();
-    boolean executeFp32Rerank =
-        rerankFactor > HybridKnnQueryContext.DEFAULT_RERANK_OVERSAMPLE_FACTOR
-            || knnContext.isRerankBeamCandidates();
+    boolean executeFp32Rerank = !exhaustiveFp32
+        && (rerankFactor > HybridKnnQueryContext.DEFAULT_RERANK_OVERSAMPLE_FACTOR
+            || knnContext.isRerankBeamCandidates());
     int queryK = luceneK;
-    if (rerankFactor > HybridKnnQueryContext.DEFAULT_RERANK_OVERSAMPLE_FACTOR) {
+    if (executeFp32Rerank
+        && rerankFactor > HybridKnnQueryContext.DEFAULT_RERANK_OVERSAMPLE_FACTOR) {
       long targetOversample = usedOversampleFallback
           ? (long) k * rerankFactor + maskedKeys.size()
           : (long) k * rerankFactor;
       queryK = Math.max(luceneK, (int) Math.min(targetOversample, MAX_LUCENE_K));
     }
 
-    KnnFloatVectorQuery knnQuery = effectiveFilterQuery == null
-        ? new KnnFloatVectorQuery(knnContext.getVectorFieldName(), queryVector, queryK)
-        : new KnnFloatVectorQuery(knnContext.getVectorFieldName(), queryVector, queryK,
-            effectiveFilterQuery);
+    KnnFloatVectorQuery knnQuery = exhaustiveFp32
+        ? null
+        : (effectiveFilterQuery == null
+            ? new KnnFloatVectorQuery(knnContext.getVectorFieldName(), queryVector, queryK)
+            : new KnnFloatVectorQuery(knnContext.getVectorFieldName(), queryVector, queryK,
+                effectiveFilterQuery));
 
-    return new PreparedBucketQuery(
-        knnQuery, luceneK, queryK, executeFp32Rerank, usedInlineMask, usedOversampleFallback);
+    return new PreparedBucketQuery(knnQuery, effectiveFilterQuery, luceneK, queryK, exhaustiveFp32,
+        executeFp32Rerank, usedInlineMask, usedOversampleFallback);
   }
 
   private static final class PreparedBucketQuery {
     final KnnFloatVectorQuery knnQuery;
+    final Query effectiveFilterQuery;
     final int luceneK;
     final int queryK;
+    final boolean exhaustiveFp32;
     final boolean executeFp32Rerank;
     final boolean usedInlineMask;
     final boolean usedOversampleFallback;
 
-    PreparedBucketQuery(KnnFloatVectorQuery knnQuery, int luceneK, int queryK,
-        boolean executeFp32Rerank, boolean usedInlineMask, boolean usedOversampleFallback) {
+    PreparedBucketQuery(KnnFloatVectorQuery knnQuery, Query effectiveFilterQuery, int luceneK,
+        int queryK, boolean exhaustiveFp32, boolean executeFp32Rerank, boolean usedInlineMask,
+        boolean usedOversampleFallback) {
       this.knnQuery = knnQuery;
+      this.effectiveFilterQuery = effectiveFilterQuery;
       this.luceneK = luceneK;
       this.queryK = queryK;
+      this.exhaustiveFp32 = exhaustiveFp32;
       this.executeFp32Rerank = executeFp32Rerank;
       this.usedInlineMask = usedInlineMask;
       this.usedOversampleFallback = usedOversampleFallback;
@@ -919,6 +937,11 @@ public class DistributedHybridKnnFunction implements InternalFunction<HybridKnnQ
   private static boolean tryExecuteRepoQueryAtEpoch(IndexRepository repo, long expectedEpoch,
       PreparedBucketQuery prepared, HybridKnnQueryContext knnContext, float[] queryVector,
       RawListResultCollector collector, Runnable onSearcherAcquired) throws IOException {
+    if (prepared.exhaustiveFp32) {
+      return repo.tryQueryExhaustiveFp32AtEpoch(expectedEpoch, prepared.effectiveFilterQuery,
+          prepared.luceneK, knnContext.getVectorFieldName(), queryVector,
+          knnContext.getSimilarityFunction(), collector, onSearcherAcquired);
+    }
     if (prepared.executeFp32Rerank) {
       return repo.tryQueryWithFp32RerankAtEpoch(expectedEpoch, prepared.knnQuery,
           prepared.luceneK, prepared.queryK, knnContext.getVectorFieldName(), queryVector,
@@ -931,7 +954,11 @@ public class DistributedHybridKnnFunction implements InternalFunction<HybridKnnQ
   private static void executeRepoQuery(IndexRepository repo, PreparedBucketQuery prepared,
       HybridKnnQueryContext knnContext, float[] queryVector, RawListResultCollector collector,
       Runnable onSearcherAcquired) throws IOException {
-    if (prepared.executeFp32Rerank) {
+    if (prepared.exhaustiveFp32) {
+      repo.queryExhaustiveFp32(prepared.effectiveFilterQuery, prepared.luceneK,
+          knnContext.getVectorFieldName(), queryVector, knnContext.getSimilarityFunction(),
+          collector, onSearcherAcquired);
+    } else if (prepared.executeFp32Rerank) {
       repo.queryWithFp32Rerank(prepared.knnQuery, prepared.luceneK, prepared.queryK,
           knnContext.getVectorFieldName(), queryVector, knnContext.getSimilarityFunction(),
           collector, onSearcherAcquired);

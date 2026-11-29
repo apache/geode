@@ -19,10 +19,12 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntSupplier;
@@ -39,11 +41,15 @@ import org.apache.lucene.index.ReaderUtil;
 import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.VectorSimilarityFunction;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.SearcherManager;
 import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.util.Bits;
 
@@ -86,6 +92,25 @@ public class IndexRepositoryImpl implements IndexRepository {
 
   private static final Logger logger = LogService.getLogger();
   private static volatile Runnable afterCommitBeforeRefreshHookForTest;
+
+  private static final Comparator<EntryScore<Object>> SCORE_DESC_KEY_ASC_COMPARATOR = (a, b) -> {
+    int cmp = Float.compare(b.getScore(), a.getScore());
+    if (cmp != 0) {
+      return cmp;
+    }
+    return String.valueOf(a.getKey()).compareTo(String.valueOf(b.getKey()));
+  };
+
+  // Min-heap comparator (worst candidate at head): lower score first, then lexicographically
+  // larger String.valueOf(key) first so equal-score ties strictly retain smaller keys before
+  // base top-k' heap truncation.
+  private static final Comparator<EntryScore<Object>> WORST_FIRST_COMPARATOR = (a, b) -> {
+    int cmp = Float.compare(a.getScore(), b.getScore());
+    if (cmp != 0) {
+      return cmp;
+    }
+    return String.valueOf(b.getKey()).compareTo(String.valueOf(a.getKey()));
+  };
 
   /**
    * Test-only hook invoked inside {@link #commitAndRefreshBlocking()} strictly after
@@ -138,6 +163,19 @@ public class IndexRepositoryImpl implements IndexRepository {
     }
   }
 
+  /**
+   * Atomically replaces any prior live Lucene document(s) for {@code key} via
+   * {@code writer.updateDocuments(SerializerUtil.toKeyTerm(key), docs)}.
+   *
+   * <p>
+   * <b>1-Visible-Document-Per-Key Invariant:</b> Because both Path A ({@code LuceneEventListener})
+   * and Path B ({@code Tier0VectorRegistry.flushBuffer}) exclusively mutate via {@link #update}
+   * (atomic term-delete + add) and {@link #delete}, and {@link SearcherManager} refreshes with
+   * {@code applyAllDeletes=true}, single-document-per-entry vector indexes maintain at most one
+   * live visible Lucene document per region key across all leaves of any acquired
+   * {@link IndexSearcher}. Consequently, each key in {@code T_mask} can displace at most one live
+   * base document, making {@code k' = k + |T_mask|} oversampling strictly sufficient.
+   */
   @Override
   public void update(Object key, Object value) throws IOException {
     long start = stats.startUpdate();
@@ -357,13 +395,7 @@ public class IndexRepositoryImpl implements IndexRepository {
         }
       }
 
-      reranked.sort((a, b) -> {
-        int cmp = Float.compare(b.getScore(), a.getScore());
-        if (cmp != 0) {
-          return cmp;
-        }
-        return String.valueOf(a.getKey()).compareTo(String.valueOf(b.getKey()));
-      });
+      reranked.sort(SCORE_DESC_KEY_ASC_COMPARATOR);
 
       int limit = Math.min(k, reranked.size());
       for (int i = 0; i < limit; i++) {
@@ -376,6 +408,165 @@ public class IndexRepositoryImpl implements IndexRepository {
       if (statsStarted) {
         stats.endRepositoryQuery(start, totalHits);
       }
+    }
+  }
+
+  @Override
+  public void queryExhaustiveFp32(Query filterQuery, int k, String vectorField,
+      float[] queryVector, VectorSimilarityFunction similarity, IndexResultCollector collector,
+      Runnable onSearcherAcquired) throws IOException {
+    executeQueryExhaustiveFp32(false, 0L, filterQuery, k, vectorField, queryVector, similarity,
+        collector, onSearcherAcquired);
+  }
+
+  @Override
+  public boolean tryQueryExhaustiveFp32AtEpoch(long expectedEpoch, Query filterQuery, int k,
+      String vectorField, float[] queryVector, VectorSimilarityFunction similarity,
+      IndexResultCollector collector, Runnable onSearcherAcquired) throws IOException {
+    return executeQueryExhaustiveFp32(true, expectedEpoch, filterQuery, k, vectorField,
+        queryVector, similarity, collector, onSearcherAcquired);
+  }
+
+  /**
+   * Executes an exhaustive exact FP32 scan across all eligible live documents in every Lucene leaf,
+   * applying deterministic {@code (score DESC, String.valueOf(key) ASC)} BEFORE truncating the
+   * bounded top-{@code k} base heap (never delegating truncation to Lucene's
+   * {@code TopScoreDocCollector} / {@code docId ASC} tie-breaker).
+   *
+   * <p>
+   * Combined with the 1-visible-document-per-key invariant established by {@link #update}, every
+   * live key appears at most once across all leaves, so {@code k' = k} (inline masking) or
+   * {@code k' = k + |T_mask|} (oversample fallback) is strictly sufficient to retain every true
+   * unmasked top-{@code k} base document under exact FP32 scoring.
+   */
+  private boolean executeQueryExhaustiveFp32(boolean validateEpoch, long expectedEpoch,
+      Query filterQuery, int k, String vectorField, float[] queryVector,
+      VectorSimilarityFunction similarity, IndexResultCollector collector,
+      Runnable onSearcherAcquired) throws IOException {
+    if (k <= 0) {
+      if (validateEpoch && ((expectedEpoch & 1L) != 0L || searcherEpoch.get() != expectedEpoch)) {
+        return false;
+      }
+      if (onSearcherAcquired != null) {
+        onSearcherAcquired.run();
+      }
+      return true;
+    }
+    if (vectorField == null || queryVector == null || similarity == null) {
+      throw new IllegalArgumentException(
+          "vectorField, queryVector, and similarity must not be null for exhaustive FP32 scan");
+    }
+    IndexSearcher searcher = acquireSearcherAtEpoch(validateEpoch, expectedEpoch);
+    if (searcher == null) {
+      return false;
+    }
+    long start = 0L;
+    boolean statsStarted = false;
+    int totalHits = 0;
+    try {
+      if (onSearcherAcquired != null) {
+        onSearcherAcquired.run();
+      }
+      start = stats.startRepositoryQuery();
+      statsStarted = true;
+
+      Weight filterWeight = null;
+      if (filterQuery != null) {
+        Query rewrittenFilter = searcher.rewrite(filterQuery);
+        filterWeight = searcher.createWeight(rewrittenFilter, ScoreMode.COMPLETE_NO_SCORES, 1.0f);
+      }
+
+      List<LeafReaderContext> leaves = searcher.getIndexReader().leaves();
+      StoredFields storedFields = searcher.storedFields();
+      PriorityQueue<EntryScore<Object>> topKHeap =
+          new PriorityQueue<>(Math.min(k, 1024), WORST_FIRST_COMPARATOR);
+
+      for (LeafReaderContext leaf : leaves) {
+        LeafReader reader = leaf.reader();
+        FloatVectorValues vectorValues = reader.getFloatVectorValues(vectorField);
+        if (vectorValues == null) {
+          continue;
+        }
+        Bits liveDocs = reader.getLiveDocs();
+        if (filterWeight != null) {
+          Scorer filterScorer = filterWeight.scorer(leaf);
+          if (filterScorer == null) {
+            continue;
+          }
+          DocIdSetIterator filterIter = filterScorer.iterator();
+          int filterDoc = filterIter.nextDoc();
+          int vecDoc = vectorValues.nextDoc();
+          while (filterDoc != DocIdSetIterator.NO_MORE_DOCS
+              && vecDoc != DocIdSetIterator.NO_MORE_DOCS) {
+            if (filterDoc < vecDoc) {
+              filterDoc = filterIter.advance(vecDoc);
+            } else if (vecDoc < filterDoc) {
+              vecDoc = vectorValues.advance(filterDoc);
+            } else {
+              if (liveDocs == null || liveDocs.get(vecDoc)) {
+                float[] stored = vectorValues.vectorValue();
+                if (stored != null && stored.length == queryVector.length) {
+                  totalHits++;
+                  float score = VectorSimilarityScorer.score(queryVector, stored, similarity);
+                  offerExhaustiveCandidate(topKHeap, k, storedFields, leaf.docBase + vecDoc, score);
+                }
+              }
+              filterDoc = filterIter.nextDoc();
+              vecDoc = vectorValues.nextDoc();
+            }
+          }
+        } else {
+          for (int vecDoc =
+              vectorValues.nextDoc(); vecDoc != DocIdSetIterator.NO_MORE_DOCS; vecDoc =
+                  vectorValues.nextDoc()) {
+            if (liveDocs != null && !liveDocs.get(vecDoc)) {
+              continue;
+            }
+            float[] stored = vectorValues.vectorValue();
+            if (stored != null && stored.length == queryVector.length) {
+              totalHits++;
+              float score = VectorSimilarityScorer.score(queryVector, stored, similarity);
+              offerExhaustiveCandidate(topKHeap, k, storedFields, leaf.docBase + vecDoc, score);
+            }
+          }
+        }
+      }
+
+      List<EntryScore<Object>> sorted = new ArrayList<>(topKHeap);
+      sorted.sort(SCORE_DESC_KEY_ASC_COMPARATOR);
+      for (EntryScore<Object> hit : sorted) {
+        collector.collect(hit.getKey(), hit.getScore());
+      }
+      return true;
+    } finally {
+      searcherManager.release(searcher);
+      if (statsStarted) {
+        stats.endRepositoryQuery(start, totalHits);
+      }
+    }
+  }
+
+  private static void offerExhaustiveCandidate(PriorityQueue<EntryScore<Object>> topKHeap, int k,
+      StoredFields storedFields, int globalDocId, float score) throws IOException {
+    if (topKHeap.size() < k) {
+      Object key = SerializerUtil.getKey(storedFields.document(globalDocId));
+      if (key != null) {
+        topKHeap.offer(new EntryScore<>(key, score));
+      }
+      return;
+    }
+    EntryScore<Object> worst = topKHeap.peek();
+    int scoreCmp = Float.compare(score, worst.getScore());
+    if (scoreCmp < 0) {
+      return;
+    }
+    Object key = SerializerUtil.getKey(storedFields.document(globalDocId));
+    if (key == null) {
+      return;
+    }
+    if (scoreCmp > 0 || String.valueOf(key).compareTo(String.valueOf(worst.getKey())) < 0) {
+      topKHeap.poll();
+      topKHeap.offer(new EntryScore<>(key, score));
     }
   }
 

@@ -380,15 +380,16 @@ public class Tier0VectorRegistry {
    * beam width, or HNSW ANN traversal, never stale or missing index visibility.
    *
    * <p>
-   * <b>Clean Partition of Cross-Promotion Histories (Arbitrary {@code rf >= 2}):</b> Let
-   * {@code P(b)} denote the full replica set of bucket {@code b} (primary plus all {@code rf}
-   * backups) and {@code S subseteq P(b)} the subset of replicas that durably received a write
-   * {@code w} prior to failure:
+   * <b>Sufficient Condition for Class G vs. Observable Rollback Boundary (Class L, Arbitrary
+   * {@code rf >= 2}):</b> Let {@code P(b)} denote the full replica set of bucket {@code b} (primary
+   * plus all {@code rf} backups) and {@code S subseteq P(b)} the subset of replicas that durably
+   * received a write {@code w} prior to failure:
    * <ol>
-   * <li><b>History Class G (Global cross-promotion linearizability):</b> Holds iff every write
-   * {@code w} exposed by a read on any promoted primary {@code r_1} is already durably present on
-   * every eligible successor {@code r_2} strictly <i>before</i> {@code r_2} completes hydration
-   * ({@code t_hyd(r_2)}). Class G admits a single global per-bucket linearized history {@code H}
+   * <li><b>History Class G (Global cross-promotion linearizability — sufficient condition):</b>
+   * Holds whenever every exposed write {@code w} (observed by a read on any promoted primary
+   * {@code p_1}) is either durably present on, or superseded by a higher-versioned durable write
+   * on, every subsequent primary {@code p_2} strictly <i>prior</i> to any read on {@code p_2}
+   * observing the key. Class G admits a single global per-bucket linearized history {@code H}
    * across up to {@code f <= rf} failures and unconditionally covers: (a) 100% of acknowledged
    * writes ({@code S = P(b)}, synchronously replicated to all {@code rf} backups before primary
    * {@code recordPut}/{@code recordDestroy} and client ACK); (b) 100% of <i>fully-replicated
@@ -396,23 +397,29 @@ public class Tier0VectorRegistry {
    * {@code rf}-backup replication of {@code w} to every backup and crashes before {@code P}'s
    * {@code recordPut}/{@code recordDestroy}; {@code w} enters {@code H} at the first promoted
    * primary's {@code t_hyd} with {@code inv(w) < t_hyd} and survives up to {@code rf} chained
-   * promotions unconditionally without requiring redundancy recovery); and (c) partial-subset
-   * unacknowledged writes ({@code S != P(b)}) whenever Geode redundancy recovery from any
-   * surviving holder in {@code S} (e.g., {@code B1 -> B2}, or {@code B3 -> B2} in a 3-backup chain)
-   * replicates {@code w} to {@code r_2} strictly before {@code t_hyd(r_2)} (where per-entry Geode
+   * promotions unconditionally without requiring redundancy recovery); (c) partial-subset
+   * unacknowledged writes ({@code S != P(b)}) whenever Geode redundancy recovery from any surviving
+   * holder in {@code S} (e.g., {@code B1 -> B2}, or {@code B3 -> B2} in a 3-backup chain)
+   * replicates {@code w} to {@code p_2} strictly before {@code t_hyd(p_2)} (where per-entry Geode
    * {@code VersionTag}/{@code regionVersion} conflict checks in
-   * {@code AbstractRegionMap.initialImagePut} ensure any newer {@code r_1}-term write
-   * {@code w_new} carries a strictly higher version than adopted old-term {@code w_old} and is
-   * never overwritten by recovery).</li>
-   * <li><b>History Class L (Ownership-term-local linearizability with explicit pre-recovery
-   * rollback boundary):</b> Applies to ANY proper subset {@code S != P(b)} (including a 2-backup
-   * {@code B1}-only write or a 3-backup chain where {@code w} reached {@code {B1, B3}} but not
-   * {@code B2}) in which a promoted primary {@code r_1 in S} exposes {@code w} (linearized within
-   * {@code r_1}'s ownership term at {@code t_hyd(r_1)} inside {@code [inv(w), +inf)}) and crashes,
-   * and an eligible successor {@code r_2 not in S} completes hydration locally ({@code t_hyd(r_2)})
-   * strictly <i>before</i> receiving {@code w} from any surviving replica in {@code S}. Because
-   * Tier-0 reads do not perform a quorum-read fence across backups, {@code r_2} promotes cleanly
-   * to the last write durable on {@code r_2}.</li>
+   * {@code AbstractRegionMap.initialImagePut} ensure any newer {@code p_1}-term write {@code w_new}
+   * carries a strictly higher version than adopted old-term {@code w_old} and is never overwritten
+   * by recovery); and (d) partial-subset unacknowledged writes ({@code S != P(b)}) exposed by a
+   * read {@code r_1} on {@code p_1} that are subsequently superseded by a higher-versioned durable
+   * write {@code w_new} (e.g., an acknowledged {@code p_1}-term overwrite replicated to {@code p_2}
+   * without {@code p_2} ever receiving {@code w}), preserving the single global linearized history
+   * {@code w -> r_1(w) -> w_new -> r_2(w_new)}.</li>
+   * <li><b>History Class L (Ownership-term-local linearizability — exact observable rollback
+   * boundary):</b> An <b>observable rollback</b> occurs precisely when an unacknowledged write
+   * {@code w} reaches only a proper subset {@code S != P(b)} (including a 2-backup {@code B1}-only
+   * write or a 3-backup chain where {@code w} reached {@code {B1, B3}} but not {@code B2}), a read
+   * {@code r_1} on a promoted primary {@code p_1 in S} observes {@code w} (linearized within
+   * {@code p_1}'s ownership term at {@code t_hyd(p_1)} inside {@code [inv(w), +inf)}), {@code p_1}
+   * crashes, and a subsequent read {@code r_2} on a promoted successor {@code p_2 not in S}
+   * executes strictly <i>before</i> {@code w} is either transferred to {@code p_2} from a surviving
+   * holder in {@code S} or superseded on {@code p_2} by a higher-versioned durable write. Because
+   * Tier-0 reads do not perform a quorum-read fence across backups, {@code p_2} promotes cleanly to
+   * the last write durable on {@code p_2}.</li>
    * </ol>
    */
   public void completeHydration(String regionPath, String indexName, int bucketId,
