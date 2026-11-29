@@ -18,12 +18,10 @@ import static org.apache.geode.cache.Region.SEPARATOR;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
@@ -33,12 +31,6 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
-import org.apache.lucene.codecs.Codec;
-import org.apache.lucene.codecs.lucene912.Lucene912Codec;
-import org.apache.lucene.codecs.lucene99.Lucene99HnswScalarQuantizedVectorsFormat;
-import org.apache.lucene.codecs.lucene99.Lucene99HnswVectorsFormat;
-import org.apache.lucene.index.IndexWriter;
-import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
@@ -49,7 +41,6 @@ import org.apache.geode.DataSerializer;
 import org.apache.geode.cache.lucene.LuceneIndexFactory;
 import org.apache.geode.cache.lucene.VectorIndexMetadata;
 import org.apache.geode.internal.HeapDataOutputStream;
-import org.apache.geode.internal.cache.BucketRegion;
 import org.apache.geode.internal.cache.GemFireCacheImpl;
 import org.apache.geode.internal.serialization.KnownVersion;
 import org.apache.geode.test.junit.categories.LuceneTest;
@@ -64,8 +55,8 @@ public class VectorIndexProfileAndFactoryJUnitTest {
 
     factory
         .addField("category")
-        .addVectorField("embedding", 128, VectorSimilarityFunction.COSINE, true)
-        .addVectorField("dense", 64, VectorSimilarityFunction.EUCLIDEAN, 32, 200, false)
+        .addVectorField("embedding", 128, VectorSimilarityFunction.COSINE)
+        .addVectorField("dense", 64, VectorSimilarityFunction.EUCLIDEAN)
         .create("vecIndex", "documents");
 
     @SuppressWarnings("unchecked")
@@ -78,9 +69,9 @@ public class VectorIndexProfileAndFactoryJUnitTest {
     assertThat(captured).containsKeys("embedding", "dense");
     assertThat(captured.get("embedding"))
         .isEqualTo(
-            new VectorIndexMetadata("embedding", 128, VectorSimilarityFunction.COSINE, true));
+            new VectorIndexMetadata("embedding", 128, VectorSimilarityFunction.COSINE));
     assertThat(captured.get("dense")).isEqualTo(
-        new VectorIndexMetadata("dense", 64, VectorSimilarityFunction.EUCLIDEAN, 32, 200, false));
+        new VectorIndexMetadata("dense", 64, VectorSimilarityFunction.EUCLIDEAN));
   }
 
   @Test
@@ -89,12 +80,12 @@ public class VectorIndexProfileAndFactoryJUnitTest {
     LuceneIndexFactory factory = new LuceneIndexFactoryImpl(service);
 
     assertThatThrownBy(
-        () -> factory.addVectorField("embedding", 0, VectorSimilarityFunction.COSINE, false))
+        () -> factory.addVectorField("embedding", 0, VectorSimilarityFunction.COSINE))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("dimension");
 
     assertThatThrownBy(
-        () -> factory.addVectorField("embedding", -10, VectorSimilarityFunction.DOT_PRODUCT, true))
+        () -> factory.addVectorField("embedding", -10, VectorSimilarityFunction.DOT_PRODUCT))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("dimension");
   }
@@ -108,7 +99,7 @@ public class VectorIndexProfileAndFactoryJUnitTest {
     f.set(service, cache);
 
     service.createIndexFactory()
-        .addVectorField("embedding", 128, VectorSimilarityFunction.COSINE, true)
+        .addVectorField("embedding", 128, VectorSimilarityFunction.COSINE)
         .create("vecOnlyIdx", "vectors");
 
     LuceneIndexCreationProfile profile = service.getDefinedIndex("vecOnlyIdx", "/vectors");
@@ -116,16 +107,15 @@ public class VectorIndexProfileAndFactoryJUnitTest {
     assertThat(profile.getFieldNames()).isEmpty();
     assertThat(profile.getVectorFields()).containsKey("embedding");
     assertThat(profile.getVectorFields().get("embedding").getDimension()).isEqualTo(128);
-    assertThat(profile.getVectorFields().get("embedding").isQuantizeSQ8()).isTrue();
   }
 
   @Test
   public void profileSerializationRoundTripPreservesVectorFields() throws Exception {
     Map<String, VectorIndexMetadata> vectors = new LinkedHashMap<>();
     vectors.put("embedding",
-        new VectorIndexMetadata("embedding", 384, VectorSimilarityFunction.COSINE, 24, 150, true));
+        new VectorIndexMetadata("embedding", 384, VectorSimilarityFunction.COSINE));
     vectors.put("aux",
-        new VectorIndexMetadata("aux", 64, VectorSimilarityFunction.EUCLIDEAN, 16, 100, false));
+        new VectorIndexMetadata("aux", 64, VectorSimilarityFunction.EUCLIDEAN));
 
     LuceneIndexCreationProfile profile = new LuceneIndexCreationProfile("idx", "/region",
         new String[] {"title"}, new StandardAnalyzer(), null, null, vectors);
@@ -148,7 +138,7 @@ public class VectorIndexProfileAndFactoryJUnitTest {
   @Test
   public void profileCompatibilityAcceptsIdenticalVectorDefinitions() {
     VectorIndexMetadata meta =
-        new VectorIndexMetadata("embedding", 128, VectorSimilarityFunction.COSINE, 16, 100, true);
+        new VectorIndexMetadata("embedding", 128, VectorSimilarityFunction.COSINE);
     LuceneIndexCreationProfile p1 = profileWithVector("idx", meta);
     LuceneIndexCreationProfile p2 = profileWithVector("idx", meta);
 
@@ -158,9 +148,9 @@ public class VectorIndexProfileAndFactoryJUnitTest {
   @Test
   public void profileCompatibilityRejectsMismatchedDimensions() {
     LuceneIndexCreationProfile p1 = profileWithVector("idx",
-        new VectorIndexMetadata("embedding", 128, VectorSimilarityFunction.COSINE, true));
+        new VectorIndexMetadata("embedding", 128, VectorSimilarityFunction.COSINE));
     LuceneIndexCreationProfile p2 = profileWithVector("idx",
-        new VectorIndexMetadata("embedding", 256, VectorSimilarityFunction.COSINE, true));
+        new VectorIndexMetadata("embedding", 256, VectorSimilarityFunction.COSINE));
 
     String error = p1.checkCompatibility(SEPARATOR + "region", p2);
     assertThat(error)
@@ -173,9 +163,9 @@ public class VectorIndexProfileAndFactoryJUnitTest {
   @Test
   public void profileCompatibilityRejectsMismatchedSimilarity() {
     LuceneIndexCreationProfile p1 = profileWithVector("idx",
-        new VectorIndexMetadata("embedding", 128, VectorSimilarityFunction.COSINE, true));
+        new VectorIndexMetadata("embedding", 128, VectorSimilarityFunction.COSINE));
     LuceneIndexCreationProfile p2 = profileWithVector("idx",
-        new VectorIndexMetadata("embedding", 128, VectorSimilarityFunction.EUCLIDEAN, true));
+        new VectorIndexMetadata("embedding", 128, VectorSimilarityFunction.EUCLIDEAN));
 
     String error = p1.checkCompatibility(SEPARATOR + "region", p2);
     assertThat(error)
@@ -186,35 +176,9 @@ public class VectorIndexProfileAndFactoryJUnitTest {
   }
 
   @Test
-  public void profileCompatibilityRejectsMismatchedSQ8() {
-    LuceneIndexCreationProfile p1 = profileWithVector("idx",
-        new VectorIndexMetadata("embedding", 128, VectorSimilarityFunction.COSINE, true));
-    LuceneIndexCreationProfile p2 = profileWithVector("idx",
-        new VectorIndexMetadata("embedding", 128, VectorSimilarityFunction.COSINE, false));
-
-    String error = p1.checkCompatibility(SEPARATOR + "region", p2);
-    assertThat(error)
-        .isNotNull()
-        .contains("quantizeSQ8");
-  }
-
-  @Test
-  public void profileCompatibilityRejectsMismatchedHnswParameters() {
-    LuceneIndexCreationProfile p1 = profileWithVector("idx",
-        new VectorIndexMetadata("embedding", 128, VectorSimilarityFunction.COSINE, 16, 100, false));
-    LuceneIndexCreationProfile p2 = profileWithVector("idx",
-        new VectorIndexMetadata("embedding", 128, VectorSimilarityFunction.COSINE, 32, 200, false));
-
-    String error = p1.checkCompatibility(SEPARATOR + "region", p2);
-    assertThat(error)
-        .isNotNull()
-        .contains("HNSW parameters");
-  }
-
-  @Test
   public void profileCompatibilityRejectsMissingVectorFieldOnOneMember() {
     LuceneIndexCreationProfile withVector = profileWithVector("idx",
-        new VectorIndexMetadata("embedding", 128, VectorSimilarityFunction.COSINE, true));
+        new VectorIndexMetadata("embedding", 128, VectorSimilarityFunction.COSINE));
     LuceneIndexCreationProfile withoutVector = new LuceneIndexCreationProfile("idx", "/region",
         new String[] {"title"}, new StandardAnalyzer(), null, null);
 
@@ -225,45 +189,14 @@ public class VectorIndexProfileAndFactoryJUnitTest {
   }
 
   @Test
-  public void indexRepositoryFactoryConfiguresVectorCodecOnlyWhenVectorFieldsPresent()
-      throws Exception {
-    IndexRepositoryFactory factory = spy(new IndexRepositoryFactory());
-    BucketRegion fileBucket = mock(BucketRegion.class);
-    LuceneIndexForPartitionedRegion indexForPR = mock(LuceneIndexForPartitionedRegion.class);
-    when(indexForPR.getAnalyzer()).thenReturn(new StandardAnalyzer());
-
-    Map<String, VectorIndexMetadata> vectors = new LinkedHashMap<>();
-    vectors.put("sq8Vec",
-        new VectorIndexMetadata("sq8Vec", 64, VectorSimilarityFunction.COSINE, 16, 100, true));
-    vectors.put("fp32Vec",
-        new VectorIndexMetadata("fp32Vec", 64, VectorSimilarityFunction.EUCLIDEAN, 24, 120, false));
-    when(indexForPR.getVectorFields()).thenReturn(vectors);
-
-    IndexWriter mockWriter = mock(IndexWriter.class);
-    ArgumentCaptor<IndexWriterConfig> configCaptor =
-        ArgumentCaptor.forClass(IndexWriterConfig.class);
-    doReturn(mockWriter).when(factory).getIndexWriter(any(), configCaptor.capture());
-
-    factory.buildIndexWriter(0, fileBucket, indexForPR);
-
-    Codec codec = configCaptor.getValue().getCodec();
-    assertThat(codec).isInstanceOf(Lucene912Codec.class);
-    Lucene912Codec lucene912Codec = (Lucene912Codec) codec;
-    assertThat(lucene912Codec.getKnnVectorsFormatForField("sq8Vec"))
-        .isInstanceOf(Lucene99HnswScalarQuantizedVectorsFormat.class);
-    assertThat(lucene912Codec.getKnnVectorsFormatForField("fp32Vec"))
-        .isInstanceOf(Lucene99HnswVectorsFormat.class);
-  }
-
-  @Test
   public void factoryRejectsDuplicateVectorFieldAndTextVectorCollisions() {
     LuceneServiceImpl service = mock(LuceneServiceImpl.class);
 
     // Duplicate vector field name
     LuceneIndexFactory factory1 = new LuceneIndexFactoryImpl(service);
-    factory1.addVectorField("emb", 64, VectorSimilarityFunction.COSINE, false);
+    factory1.addVectorField("emb", 64, VectorSimilarityFunction.COSINE);
     assertThatThrownBy(
-        () -> factory1.addVectorField("emb", 128, VectorSimilarityFunction.EUCLIDEAN, true))
+        () -> factory1.addVectorField("emb", 128, VectorSimilarityFunction.EUCLIDEAN))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("Duplicate vector field");
 
@@ -271,16 +204,31 @@ public class VectorIndexProfileAndFactoryJUnitTest {
     LuceneIndexFactory factory2 = new LuceneIndexFactoryImpl(service);
     factory2.addField("emb");
     assertThatThrownBy(
-        () -> factory2.addVectorField("emb", 64, VectorSimilarityFunction.COSINE, false))
+        () -> factory2.addVectorField("emb", 64, VectorSimilarityFunction.COSINE))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("both a text field and a vector field");
 
     // Vector field followed by text field with same name
     LuceneIndexFactory factory3 = new LuceneIndexFactoryImpl(service);
-    factory3.addVectorField("emb", 64, VectorSimilarityFunction.COSINE, false);
+    factory3.addVectorField("emb", 64, VectorSimilarityFunction.COSINE);
     assertThatThrownBy(() -> factory3.addField("emb"))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("both a text field and a vector field");
+  }
+
+  @Test
+  public void conflictingSetFieldsLeavesPreviousTextFieldsIntact() {
+    LuceneServiceImpl service = mock(LuceneServiceImpl.class);
+    LuceneIndexFactory factory = new LuceneIndexFactoryImpl(service);
+    factory.addField("original").addVectorField("embedding", 2, VectorSimilarityFunction.COSINE);
+
+    assertThatThrownBy(() -> factory.setFields("new", "embedding"))
+        .isInstanceOf(IllegalArgumentException.class);
+    factory.create("index", "region");
+
+    verify(service).createIndex(eq("index"), eq("region"),
+        argThat(fields -> fields.keySet().equals(Collections.singleton("original"))),
+        any(), eq(null), eq(false));
   }
 
   @Test

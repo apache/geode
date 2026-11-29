@@ -28,6 +28,7 @@ import java.io.ObjectOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 
+import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
@@ -38,101 +39,65 @@ import org.apache.geode.test.junit.categories.LuceneTest;
 public class VectorIndexMetadataJUnitTest {
 
   @Test
-  public void defaultConstructorPopulatesDefaults() {
+  public void constructorPreservesVectorDefinition() {
     VectorIndexMetadata meta =
-        new VectorIndexMetadata("embedding", 768, VectorSimilarityFunction.COSINE, true);
+        new VectorIndexMetadata("embedding", 768, VectorSimilarityFunction.COSINE);
 
     assertThat(meta.getFieldName()).isEqualTo("embedding");
     assertThat(meta.getDimension()).isEqualTo(768);
     assertThat(meta.getSimilarityFunction()).isEqualTo(VectorSimilarityFunction.COSINE);
-    assertThat(meta.getMaxConnections()).isEqualTo(VectorIndexMetadata.DEFAULT_MAX_CONNECTIONS);
-    assertThat(meta.getBeamWidth()).isEqualTo(VectorIndexMetadata.DEFAULT_BEAM_WIDTH);
-    assertThat(meta.isQuantizeSQ8()).isTrue();
-  }
-
-  @Test
-  public void explicitConstructorPopulatesAllFields() {
-    VectorIndexMetadata meta = new VectorIndexMetadata("vec", 128,
-        VectorSimilarityFunction.DOT_PRODUCT, 32, 200, false);
-
-    assertThat(meta.getFieldName()).isEqualTo("vec");
-    assertThat(meta.getDimension()).isEqualTo(128);
-    assertThat(meta.getSimilarityFunction()).isEqualTo(VectorSimilarityFunction.DOT_PRODUCT);
-    assertThat(meta.getMaxConnections()).isEqualTo(32);
-    assertThat(meta.getBeamWidth()).isEqualTo(200);
-    assertThat(meta.isQuantizeSQ8()).isFalse();
   }
 
   @Test
   public void rejectsInvalidFieldName() {
     assertThatThrownBy(
-        () -> new VectorIndexMetadata(null, 128, VectorSimilarityFunction.COSINE, false))
+        () -> new VectorIndexMetadata(null, 128, VectorSimilarityFunction.COSINE))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("field name");
 
     assertThatThrownBy(
-        () -> new VectorIndexMetadata("   ", 128, VectorSimilarityFunction.COSINE, false))
+        () -> new VectorIndexMetadata("   ", 128, VectorSimilarityFunction.COSINE))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("field name");
+
+    assertThatThrownBy(
+        () -> new VectorIndexMetadata("_KEY", 128, VectorSimilarityFunction.COSINE))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("reserved");
   }
 
   @Test
-  public void rejectsNonPositiveDimension() {
+  public void rejectsUnsupportedDimensions() {
     assertThatThrownBy(
-        () -> new VectorIndexMetadata("vec", 0, VectorSimilarityFunction.EUCLIDEAN, false))
+        () -> new VectorIndexMetadata("vec", 0, VectorSimilarityFunction.EUCLIDEAN))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("dimension");
 
     assertThatThrownBy(
-        () -> new VectorIndexMetadata("vec", -64, VectorSimilarityFunction.EUCLIDEAN, true))
+        () -> new VectorIndexMetadata("vec", -64, VectorSimilarityFunction.EUCLIDEAN))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("dimension");
+  }
+
+  @Test
+  public void rejectsDimensionsAboveTheDefaultFormatLimit() {
+    assertThatThrownBy(() -> new VectorIndexMetadata("vec",
+        KnnVectorsFormat.DEFAULT_MAX_DIMENSIONS + 1, VectorSimilarityFunction.COSINE))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("dimension");
   }
 
   @Test
   public void rejectsNullSimilarity() {
-    assertThatThrownBy(() -> new VectorIndexMetadata("vec", 64, null, false))
+    assertThatThrownBy(() -> new VectorIndexMetadata("vec", 64, null))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("similarity");
   }
 
   @Test
-  public void rejectsInvalidHnswParameters() {
-    assertThatThrownBy(
-        () -> new VectorIndexMetadata("vec", 64, VectorSimilarityFunction.COSINE, 0, 100, false))
-            .isInstanceOf(IllegalArgumentException.class)
-            .hasMessageContaining("maxConnections");
-
-    assertThatThrownBy(
-        () -> new VectorIndexMetadata("vec", 64, VectorSimilarityFunction.COSINE, -1, 100, false))
-            .isInstanceOf(IllegalArgumentException.class)
-            .hasMessageContaining("maxConnections");
-
-    assertThatThrownBy(() -> new VectorIndexMetadata("vec", 64, VectorSimilarityFunction.COSINE,
-        VectorIndexMetadata.MAX_CONNECTIONS_LIMIT + 1, 100, false))
-            .isInstanceOf(IllegalArgumentException.class)
-            .hasMessageContaining("maxConnections");
-
-    assertThatThrownBy(
-        () -> new VectorIndexMetadata("vec", 64, VectorSimilarityFunction.COSINE, 16, 0, false))
-            .isInstanceOf(IllegalArgumentException.class)
-            .hasMessageContaining("beamWidth");
-
-    assertThatThrownBy(
-        () -> new VectorIndexMetadata("vec", 64, VectorSimilarityFunction.COSINE, 16, -5, false))
-            .isInstanceOf(IllegalArgumentException.class)
-            .hasMessageContaining("beamWidth");
-
-    assertThatThrownBy(() -> new VectorIndexMetadata("vec", 64, VectorSimilarityFunction.COSINE, 16,
-        VectorIndexMetadata.MAX_BEAM_WIDTH_LIMIT + 1, false))
-            .isInstanceOf(IllegalArgumentException.class)
-            .hasMessageContaining("beamWidth");
-  }
-
-  @Test
   public void supportsJavaSerializationRoundTrip() throws Exception {
     VectorIndexMetadata original = new VectorIndexMetadata("embedding", 384,
-        VectorSimilarityFunction.EUCLIDEAN, 24, 150, true);
+        VectorSimilarityFunction.EUCLIDEAN);
 
     ByteArrayOutputStream baos = new ByteArrayOutputStream();
     try (ObjectOutputStream oos = new ObjectOutputStream(baos)) {
@@ -152,8 +117,8 @@ public class VectorIndexMetadataJUnitTest {
 
   @Test
   public void supportsDataStreamSerializationRoundTrip() throws Exception {
-    VectorIndexMetadata original = new VectorIndexMetadata("embedding", 1536,
-        VectorSimilarityFunction.COSINE, 32, 256, true);
+    VectorIndexMetadata original = new VectorIndexMetadata("embedding", 768,
+        VectorSimilarityFunction.COSINE);
 
     ByteArrayOutputStream baos = new ByteArrayOutputStream();
     try (DataOutputStream dos = new DataOutputStream(baos)) {
@@ -172,7 +137,7 @@ public class VectorIndexMetadataJUnitTest {
   public void javaSerializationPassesStrictGeodeStyleObjectInputFilterBlockingLuceneClasses()
       throws Exception {
     VectorIndexMetadata original = new VectorIndexMetadata("embedding", 128,
-        VectorSimilarityFunction.DOT_PRODUCT, 24, 150, true);
+        VectorSimilarityFunction.DOT_PRODUCT);
 
     ByteArrayOutputStream baos = new ByteArrayOutputStream();
     try (ObjectOutputStream oos = new ObjectOutputStream(baos)) {
@@ -206,8 +171,8 @@ public class VectorIndexMetadataJUnitTest {
 
   @Test
   public void readObjectRejectsMalformedSerializedStreams() throws Exception {
-    VectorIndexMetadata valid = new VectorIndexMetadata("embed", 123456,
-        VectorSimilarityFunction.COSINE, 32, 200, true);
+    VectorIndexMetadata valid = new VectorIndexMetadata("embed", 937,
+        VectorSimilarityFunction.COSINE);
 
     ByteArrayOutputStream baos = new ByteArrayOutputStream();
     try (ObjectOutputStream oos = new ObjectOutputStream(baos)) {
@@ -215,8 +180,8 @@ public class VectorIndexMetadataJUnitTest {
     }
     byte[] validBytes = baos.toByteArray();
 
-    // 1. Corrupt dimension (123456 -> -1)
-    byte[] badDimBytes = replaceFirstInt(validBytes, 123456, -1);
+    // 1. Corrupt dimension (937 -> -1)
+    byte[] badDimBytes = replaceFirstInt(validBytes, 937, -1);
     assertThatThrownBy(() -> deserialize(badDimBytes))
         .isInstanceOf(InvalidObjectException.class)
         .hasMessageContaining("dimension");

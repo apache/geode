@@ -15,7 +15,6 @@
 package org.apache.geode.cache.lucene.internal.repository.serializer;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -88,7 +87,7 @@ public class VectorFieldMapperJUnitTest {
     when(pdx.getField("embedding")).thenReturn(vec);
 
     VectorIndexMetadata metadata =
-        new VectorIndexMetadata("embedding", 4, VectorSimilarityFunction.COSINE, true);
+        new VectorIndexMetadata("embedding", 4, VectorSimilarityFunction.COSINE);
     Document doc = new Document();
 
     boolean added = VectorFieldMapper.addVectorField(doc, metadata, pdx);
@@ -113,7 +112,7 @@ public class VectorFieldMapperJUnitTest {
     when(pdx.getField("embedding")).thenReturn(vecList);
 
     VectorIndexMetadata metadata =
-        new VectorIndexMetadata("embedding", 3, VectorSimilarityFunction.EUCLIDEAN, false);
+        new VectorIndexMetadata("embedding", 3, VectorSimilarityFunction.EUCLIDEAN);
     Document doc = new Document();
 
     boolean added = VectorFieldMapper.addVectorField(doc, metadata, pdx);
@@ -133,13 +132,13 @@ public class VectorFieldMapperJUnitTest {
         new Float[] {0.8f, 0.6f});
 
     VectorIndexMetadata inheritedMeta =
-        new VectorIndexMetadata("embedding", 2, VectorSimilarityFunction.COSINE, false);
+        new VectorIndexMetadata("embedding", 2, VectorSimilarityFunction.COSINE);
     VectorIndexMetadata listMeta =
-        new VectorIndexMetadata("listEmbedding", 2, VectorSimilarityFunction.DOT_PRODUCT, false);
+        new VectorIndexMetadata("listEmbedding", 2, VectorSimilarityFunction.DOT_PRODUCT);
     VectorIndexMetadata doubleMeta =
-        new VectorIndexMetadata("doubleEmbedding", 2, VectorSimilarityFunction.EUCLIDEAN, true);
+        new VectorIndexMetadata("doubleEmbedding", 2, VectorSimilarityFunction.EUCLIDEAN);
     VectorIndexMetadata boxedMeta =
-        new VectorIndexMetadata("boxedEmbedding", 2, VectorSimilarityFunction.COSINE, true);
+        new VectorIndexMetadata("boxedEmbedding", 2, VectorSimilarityFunction.COSINE);
 
     Document doc = new Document();
     int added = VectorFieldMapper.addVectorFields(doc,
@@ -160,7 +159,7 @@ public class VectorFieldMapperJUnitTest {
   public void extractsDirectRegionValueVector() {
     float[] vec = new float[] {0.25f, 0.5f, 0.75f};
     VectorIndexMetadata meta = new VectorIndexMetadata(LuceneService.REGION_VALUE_FIELD, 3,
-        VectorSimilarityFunction.EUCLIDEAN, false);
+        VectorSimilarityFunction.EUCLIDEAN);
 
     Document doc = new Document();
     assertThat(VectorFieldMapper.addVectorField(doc, meta, vec)).isTrue();
@@ -177,10 +176,10 @@ public class VectorFieldMapperJUnitTest {
 
     Document doc = new Document();
     assertThat(VectorFieldMapper.addVectorField(doc,
-        new VectorIndexMetadata("missing", 3, VectorSimilarityFunction.COSINE, false), pdx))
+        new VectorIndexMetadata("missing", 3, VectorSimilarityFunction.COSINE), pdx))
             .isFalse();
     assertThat(VectorFieldMapper.addVectorField(doc,
-        new VectorIndexMetadata("nullVec", 3, VectorSimilarityFunction.COSINE, false), pdx))
+        new VectorIndexMetadata("nullVec", 3, VectorSimilarityFunction.COSINE), pdx))
             .isFalse();
     assertThat(doc.getFields()).isEmpty();
     verify(pdx, never()).getObject();
@@ -193,33 +192,27 @@ public class VectorFieldMapperJUnitTest {
     when(pdx.getField("embedding")).thenReturn(new float[] {1.0f, 2.0f});
 
     VectorIndexMetadata metadata =
-        new VectorIndexMetadata("embedding", 4, VectorSimilarityFunction.EUCLIDEAN, false);
+        new VectorIndexMetadata("embedding", 4, VectorSimilarityFunction.EUCLIDEAN);
 
-    assertThatThrownBy(() -> VectorFieldMapper.addVectorField(new Document(), metadata, pdx))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("dimension mismatch")
-        .hasMessageContaining("expected 4")
-        .hasMessageContaining("got 2");
+    Document doc = new Document();
+    assertThat(VectorFieldMapper.addVectorField(doc, metadata, pdx)).isFalse();
     verify(pdx, never()).getObject();
   }
 
   @Test
   public void rejectsNaNAndInfiniteValues() {
     VectorIndexMetadata metadata =
-        new VectorIndexMetadata("embedding", 3, VectorSimilarityFunction.EUCLIDEAN, false);
+        new VectorIndexMetadata("embedding", 3, VectorSimilarityFunction.EUCLIDEAN);
 
     BaseDocumentPojo nanPojo =
         new BaseDocumentPojo("bad", new float[] {1.0f, Float.NaN, 2.0f});
     BaseDocumentPojo infPojo =
         new BaseDocumentPojo("bad", new float[] {1.0f, Float.POSITIVE_INFINITY, 2.0f});
 
-    assertThatThrownBy(() -> VectorFieldMapper.addVectorField(new Document(), metadata, nanPojo))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("non-finite");
+    Document doc = new Document();
+    assertThat(VectorFieldMapper.addVectorField(doc, metadata, nanPojo)).isFalse();
 
-    assertThatThrownBy(() -> VectorFieldMapper.addVectorField(new Document(), metadata, infPojo))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("non-finite");
+    assertThat(VectorFieldMapper.addVectorField(doc, metadata, infPojo)).isFalse();
   }
 
   @Test
@@ -227,15 +220,12 @@ public class VectorFieldMapperJUnitTest {
     BaseDocumentPojo zeroPojo = new BaseDocumentPojo("zero", new float[] {0.0f, 0.0f, 0.0f});
 
     VectorIndexMetadata cosineMeta =
-        new VectorIndexMetadata("embedding", 3, VectorSimilarityFunction.COSINE, false);
-    assertThatThrownBy(
-        () -> VectorFieldMapper.addVectorField(new Document(), cosineMeta, zeroPojo))
-            .isInstanceOf(IllegalArgumentException.class)
-            .hasMessageContaining("Zero-magnitude");
+        new VectorIndexMetadata("embedding", 3, VectorSimilarityFunction.COSINE);
+    Document doc = new Document();
+    assertThat(VectorFieldMapper.addVectorField(doc, cosineMeta, zeroPojo)).isFalse();
 
     VectorIndexMetadata euclideanMeta =
-        new VectorIndexMetadata("embedding", 3, VectorSimilarityFunction.EUCLIDEAN, false);
-    Document doc = new Document();
+        new VectorIndexMetadata("embedding", 3, VectorSimilarityFunction.EUCLIDEAN);
     assertThat(VectorFieldMapper.addVectorField(doc, euclideanMeta, zeroPojo)).isTrue();
     assertThat(((KnnFloatVectorField) doc.getField("embedding")).vectorValue())
         .containsExactly(0.0f, 0.0f, 0.0f);
@@ -244,24 +234,20 @@ public class VectorFieldMapperJUnitTest {
   @Test
   public void rejectsUnsupportedFieldTypeAndNullListElement() {
     VectorIndexMetadata metadata =
-        new VectorIndexMetadata("embedding", 2, VectorSimilarityFunction.EUCLIDEAN, false);
+        new VectorIndexMetadata("embedding", 2, VectorSimilarityFunction.EUCLIDEAN);
 
     PdxInstance stringPdx = mock(PdxInstance.class);
     when(stringPdx.hasField("embedding")).thenReturn(true);
     when(stringPdx.getField("embedding")).thenReturn("not-a-vector");
 
-    assertThatThrownBy(() -> VectorFieldMapper.addVectorField(new Document(), metadata, stringPdx))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("Unsupported vector type");
+    Document doc = new Document();
+    assertThat(VectorFieldMapper.addVectorField(doc, metadata, stringPdx)).isFalse();
 
     PdxInstance nullElemPdx = mock(PdxInstance.class);
     when(nullElemPdx.hasField("embedding")).thenReturn(true);
     when(nullElemPdx.getField("embedding")).thenReturn(Arrays.asList(1.0f, null));
 
-    assertThatThrownBy(
-        () -> VectorFieldMapper.addVectorField(new Document(), metadata, nullElemPdx))
-            .isInstanceOf(IllegalArgumentException.class)
-            .hasMessageContaining("non-null Number");
+    assertThat(VectorFieldMapper.addVectorField(doc, metadata, nullElemPdx)).isFalse();
   }
 
   @Test
@@ -270,7 +256,7 @@ public class VectorFieldMapperJUnitTest {
     when(index.getFieldNames()).thenReturn(new String[] {"title"});
     Map<String, VectorIndexMetadata> vectorFields = new LinkedHashMap<>();
     vectorFields.put("embedding",
-        new VectorIndexMetadata("embedding", 3, VectorSimilarityFunction.COSINE, true));
+        new VectorIndexMetadata("embedding", 3, VectorSimilarityFunction.COSINE));
     when(index.getVectorFields()).thenReturn(vectorFields);
 
     HeterogeneousLuceneSerializer serializer = new HeterogeneousLuceneSerializer();
@@ -284,7 +270,7 @@ public class VectorFieldMapperJUnitTest {
     assertThat(((KnnFloatVectorField) pojoDoc.getField("embedding")).vectorValue())
         .containsExactly(1.0f, 0.0f, 0.0f);
 
-    // Zero-copy PdxInstance path
+    // The PdxInstance path reads the field without deserializing the domain object.
     PdxInstance pdx = mock(PdxInstance.class);
     when(pdx.hasField("title")).thenReturn(true);
     when(pdx.getField("title")).thenReturn("pdx vector");
@@ -305,7 +291,7 @@ public class VectorFieldMapperJUnitTest {
     LuceneIndex index = mock(LuceneIndex.class);
     when(index.getFieldNames()).thenReturn(new String[0]);
     when(index.getVectorFields()).thenReturn(Collections.singletonMap("embedding",
-        new VectorIndexMetadata("embedding", 2, VectorSimilarityFunction.EUCLIDEAN, false)));
+        new VectorIndexMetadata("embedding", 2, VectorSimilarityFunction.EUCLIDEAN)));
 
     HeterogeneousLuceneSerializer serializer = new HeterogeneousLuceneSerializer();
     BaseDocumentPojo pojo = new BaseDocumentPojo("ignored", new float[] {3.0f, 4.0f});
@@ -319,10 +305,11 @@ public class VectorFieldMapperJUnitTest {
   @Test
   public void defensiveCopyPreventsPostMutationCorruptionAndRejectsSubnormalCosineVectors() {
     VectorIndexMetadata meta =
-        new VectorIndexMetadata("embedding", 2, VectorSimilarityFunction.COSINE, false);
+        new VectorIndexMetadata("embedding", 2, VectorSimilarityFunction.COSINE);
 
     float[] source = new float[] {0.6f, 0.8f};
-    KnnFloatVectorField directField = VectorFieldMapper.createKnnFloatVectorField(source, meta);
+    Document rawDocument = new Document();
+    assertThat(VectorFieldMapper.addVectorFieldFromRawValue(rawDocument, meta, source)).isTrue();
     Document doc = new Document();
     BaseDocumentPojo pojo = new BaseDocumentPojo("doc", source);
     VectorFieldMapper.addVectorField(doc, meta, pojo);
@@ -331,21 +318,19 @@ public class VectorFieldMapperJUnitTest {
     source[0] = -999.0f;
     source[1] = -999.0f;
 
-    assertThat(directField.vectorValue()).containsExactly(0.6f, 0.8f);
+    assertThat(((KnnFloatVectorField) rawDocument.getField("embedding")).vectorValue())
+        .containsExactly(0.6f, 0.8f);
     assertThat(((KnnFloatVectorField) doc.getField("embedding")).vectorValue())
         .containsExactly(0.6f, 0.8f);
 
     // Float32 underflowing subnormal vector under COSINE must be rejected
     float[] subnormal = new float[] {1e-25f, 1e-25f};
-    assertThatThrownBy(() -> VectorFieldMapper.createKnnFloatVectorField(subnormal, meta))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("COSINE");
+    assertThat(VectorFieldMapper.addVectorFieldFromRawValue(new Document(), meta, subnormal))
+        .isFalse();
 
     // Float32 overflowing vector under COSINE must also be rejected
     float[] huge = new float[] {1e25f, 1e25f};
-    assertThatThrownBy(() -> VectorFieldMapper.createKnnFloatVectorField(huge, meta))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("COSINE");
+    assertThat(VectorFieldMapper.addVectorFieldFromRawValue(new Document(), meta, huge)).isFalse();
   }
 
   private static class ConcurrentFreshPojo {
@@ -369,11 +354,11 @@ public class VectorFieldMapperJUnitTest {
     CyclicBarrier barrier = new CyclicBarrier(threads);
     ExecutorService pool = Executors.newFixedThreadPool(threads);
     VectorIndexMetadata metaA =
-        new VectorIndexMetadata("vecA", 2, VectorSimilarityFunction.EUCLIDEAN, false);
+        new VectorIndexMetadata("vecA", 2, VectorSimilarityFunction.EUCLIDEAN);
     VectorIndexMetadata metaB =
-        new VectorIndexMetadata("vecB", 2, VectorSimilarityFunction.EUCLIDEAN, false);
+        new VectorIndexMetadata("vecB", 2, VectorSimilarityFunction.EUCLIDEAN);
     VectorIndexMetadata metaC =
-        new VectorIndexMetadata("vecC", 2, VectorSimilarityFunction.EUCLIDEAN, false);
+        new VectorIndexMetadata("vecC", 2, VectorSimilarityFunction.EUCLIDEAN);
 
     try {
       List<Future<float[]>> futures = new ArrayList<>();
@@ -383,9 +368,9 @@ public class VectorFieldMapperJUnitTest {
           ConcurrentFreshPojo pojo = new ConcurrentFreshPojo(
               new float[] {idx, 1.0f}, new float[] {idx, 2.0f}, new float[] {idx, 3.0f});
           barrier.await(5, TimeUnit.SECONDS);
-          float[] a = VectorFieldMapper.extractVector(pojo, metaA);
-          float[] b = VectorFieldMapper.extractVector(pojo, metaB);
-          float[] c = VectorFieldMapper.extractVector(pojo, metaC);
+          float[] a = indexedVector(pojo, metaA);
+          float[] b = indexedVector(pojo, metaB);
+          float[] c = indexedVector(pojo, metaC);
           return new float[] {a[0], b[1], c[1]};
         }));
       }
@@ -395,6 +380,12 @@ public class VectorFieldMapperJUnitTest {
     } finally {
       pool.shutdownNow();
     }
+  }
+
+  private static float[] indexedVector(Object value, VectorIndexMetadata metadata) {
+    Document document = new Document();
+    assertThat(VectorFieldMapper.addVectorField(document, metadata, value)).isTrue();
+    return ((KnnFloatVectorField) document.getField(metadata.getFieldName())).vectorValue();
   }
 
   private static class NestedWrapperPojo {
@@ -417,7 +408,7 @@ public class VectorFieldMapperJUnitTest {
     LuceneIndex pureVecIndex = mock(LuceneIndex.class);
     when(pureVecIndex.getFieldNames()).thenReturn(null);
     when(pureVecIndex.getVectorFields()).thenReturn(Collections.singletonMap("embedding",
-        new VectorIndexMetadata("embedding", 3, VectorSimilarityFunction.COSINE, true)));
+        new VectorIndexMetadata("embedding", 3, VectorSimilarityFunction.COSINE)));
 
     BaseDocumentPojo pojo = new BaseDocumentPojo("title", new float[] {1.0f, 0.0f, 0.0f});
     Document pureDoc = serializer.toDocuments(pureVecIndex, pojo).iterator().next();
@@ -430,7 +421,7 @@ public class VectorFieldMapperJUnitTest {
     LuceneIndex hybridPojoIndex = mock(LuceneIndex.class);
     when(hybridPojoIndex.getFieldNames()).thenReturn(new String[] {"label", "nested.embedding"});
     when(hybridPojoIndex.getVectorFields()).thenReturn(Collections.singletonMap("nested.embedding",
-        new VectorIndexMetadata("nested.embedding", 3, VectorSimilarityFunction.EUCLIDEAN, false)));
+        new VectorIndexMetadata("nested.embedding", 3, VectorSimilarityFunction.EUCLIDEAN)));
 
     NestedWrapperPojo wrapper = new NestedWrapperPojo("news", pojo);
     Document hybridPojoDoc = serializer.toDocuments(hybridPojoIndex, wrapper).iterator().next();
@@ -438,11 +429,11 @@ public class VectorFieldMapperJUnitTest {
     assertThat(hybridPojoDoc.getField("nested.embedding")).isInstanceOf(KnnFloatVectorField.class);
     assertThat(hybridPojoDoc.getField("nested.embedding_point")).isNull();
 
-    // 3. Hybrid text + vector index (zero-copy PdxInstance)
+    // 3. Mixed text and vector index using a PdxInstance.
     LuceneIndex hybridPdxIndex = mock(LuceneIndex.class);
     when(hybridPdxIndex.getFieldNames()).thenReturn(new String[] {"title", "embedding"});
     when(hybridPdxIndex.getVectorFields()).thenReturn(Collections.singletonMap("embedding",
-        new VectorIndexMetadata("embedding", 3, VectorSimilarityFunction.COSINE, false)));
+        new VectorIndexMetadata("embedding", 3, VectorSimilarityFunction.COSINE)));
 
     PdxInstance pdx = mock(PdxInstance.class);
     when(pdx.hasField("title")).thenReturn(true);

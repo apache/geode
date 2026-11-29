@@ -23,5 +23,8 @@ public class LuceneXmlConstants {
   public static final String FIELD = "field";
   public static final String ANALYZER = "analyzer";
   public static final String SERIALIZER = "serializer";
+  public static final String VECTOR_FIELD = "vector-field";
+  public static final String DIMENSION = "dimension";
+  public static final String SIMILARITY = "similarity";
 
 }

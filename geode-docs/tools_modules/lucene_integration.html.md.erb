@@ -143,6 +143,50 @@ This XML configuration file specifies a Lucene index with three fields and three
 </cache>
 ```
 
+## <a id="lucene-vector-fields" class="no-quick-link"></a>Indexing and Querying Vector Fields
+
+Use `addVectorField` to index numeric embeddings with Lucene's float vector index.
+An index can contain vector fields, text fields, or both. Specify the dimension and similarity
+function for each vector field. The following example declares a two-dimensional cosine vector
+alongside a text field, before creating the region.
+
+``` java
+luceneService.createIndexFactory()
+  .addField("title")
+  .addVectorField("embedding", 2, VectorSimilarityFunction.COSINE)
+  .create("documentIndex", "documents");
+```
+
+To declare the same index inside the region's `cache.xml` configuration, use:
+
+``` xml
+<lucene:index name="documentIndex">
+  <lucene:field name="title"/>
+  <lucene:vector-field name="embedding" dimension="2" similarity="COSINE"/>
+</lucene:index>
+```
+
+The built-in serializers accept `float[]`, `double[]`, `Number[]`, and lists of numbers.
+Each vector must have the configured dimension and finite components representable as `float`.
+Cosine similarity requires a nonzero norm representable in Lucene's float calculations. For
+`DOT_PRODUCT`, supply unit-length vectors for both indexed values and queries. If an entry's
+vector is missing or invalid, the built-in serializers omit that vector and still index the
+entry's other valid fields.
+
+Query vectors with a `LuceneQueryProvider` that creates a Lucene `KnnFloatVectorQuery`.
+Lucene's nearest-neighbor search is approximate. The index is updated asynchronously, just
+like a text index.
+
+``` java
+LuceneQuery<String, Object> query = luceneService.createLuceneQueryFactory()
+  .setLimit(10)
+  .create("documentIndex", "documents",
+    index -> new KnnFloatVectorQuery("embedding", new float[] {1, 0}, 10));
+Collection<String> keys = query.findKeys();
+```
+
+Configure vector fields after all members that host the region support vector fields.
+
 ## <a id="using-flatformatserializer" class="no-quick-link"></a>Using FlatFormatSerializer to Index Fields within Nested Objects
 
 <%=vars.product_name%> supplies a built-in serializer, `org.apache.geode.cache.lucene.FlatFormatSerializer`

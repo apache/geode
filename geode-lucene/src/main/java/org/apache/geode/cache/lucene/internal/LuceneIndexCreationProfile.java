@@ -216,20 +216,6 @@ public class LuceneIndexCreationProfile implements CacheServiceProfile, Versione
             getIndexName(), regionPath, fieldName, localMeta.getSimilarityFunction(),
             remoteMeta.getSimilarityFunction());
       }
-      if (localMeta.isQuantizeSQ8() != remoteMeta.isQuantizeSQ8()) {
-        return String.format(
-            "Cannot create Lucene index %s on region %s with vector field %s quantizeSQ8=%s because another member defines the same vector field with quantizeSQ8=%s.",
-            getIndexName(), regionPath, fieldName, localMeta.isQuantizeSQ8(),
-            remoteMeta.isQuantizeSQ8());
-      }
-      if (localMeta.getMaxConnections() != remoteMeta.getMaxConnections()
-          || localMeta.getBeamWidth() != remoteMeta.getBeamWidth()) {
-        return String.format(
-            "Cannot create Lucene index %s on region %s with vector field %s HNSW parameters (M=%d, efConstruction=%d) because another member defines the same vector field with (M=%d, efConstruction=%d).",
-            getIndexName(), regionPath, fieldName, localMeta.getMaxConnections(),
-            localMeta.getBeamWidth(), remoteMeta.getMaxConnections(),
-            remoteMeta.getBeamWidth());
-      }
     }
     return null;
   }

@@ -20,7 +20,6 @@ import java.util.Map;
 
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
-import org.apache.lucene.index.VectorSimilarityFunction;
 
 import org.apache.geode.cache.lucene.LuceneIndexFactory;
 import org.apache.geode.cache.lucene.LuceneSerializer;
@@ -44,11 +43,11 @@ public class LuceneIndexFactoryImpl implements LuceneIndexFactory {
 
   @Override
   public LuceneIndexFactoryImpl setFields(final String... fields) {
-    this.fields.clear();
+    Map<String, Analyzer> fieldMap = new LinkedHashMap<>();
     for (String field : fields) {
-      addField(field);
+      fieldMap.put(field, new StandardAnalyzer());
     }
-    return this;
+    return setFields(fieldMap);
   }
 
   @Override
@@ -63,18 +62,14 @@ public class LuceneIndexFactoryImpl implements LuceneIndexFactory {
 
   @Override
   public LuceneIndexFactoryImpl setFields(final Map<String, Analyzer> fieldMap) {
-    if (fieldMap != null) {
-      for (String name : fieldMap.keySet()) {
-        if (vectorFields.containsKey(name)) {
-          throw new IllegalArgumentException(
-              "Field '" + name + "' cannot be configured as both a text field and a vector field");
-        }
+    for (String name : fieldMap.keySet()) {
+      if (vectorFields.containsKey(name)) {
+        throw new IllegalArgumentException(
+            "Field '" + name + "' cannot be configured as both a text field and a vector field");
       }
     }
     fields.clear();
-    if (fieldMap != null) {
-      fields.putAll(fieldMap);
-    }
+    fields.putAll(fieldMap);
     return this;
   }
 
@@ -97,20 +92,6 @@ public class LuceneIndexFactoryImpl implements LuceneIndexFactory {
   public LuceneIndexFactoryImpl setLuceneSerializer(LuceneSerializer luceneSerializer) {
     serializer = luceneSerializer;
     return this;
-  }
-
-  @Override
-  public LuceneIndexFactoryImpl addVectorField(final String name, final int dimension,
-      final VectorSimilarityFunction similarity, final boolean sq8) {
-    return addVectorField(new VectorIndexMetadata(name, dimension, similarity, sq8));
-  }
-
-  @Override
-  public LuceneIndexFactoryImpl addVectorField(final String name, final int dimension,
-      final VectorSimilarityFunction similarity, final int maxConnections, final int beamWidth,
-      final boolean sq8) {
-    return addVectorField(
-        new VectorIndexMetadata(name, dimension, similarity, maxConnections, beamWidth, sq8));
   }
 
   @Override

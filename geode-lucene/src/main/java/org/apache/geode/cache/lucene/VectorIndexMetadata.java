@@ -14,6 +14,9 @@
  */
 package org.apache.geode.cache.lucene;
 
+import static org.apache.geode.cache.lucene.internal.repository.serializer.SerializerUtil.KEY_FIELD;
+import static org.apache.geode.cache.lucene.internal.repository.serializer.SerializerUtil.NUMERIC_POINT_SUFFIX;
+
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
@@ -22,7 +25,7 @@ import java.io.ObjectInputStream;
 import java.io.Serializable;
 import java.util.Objects;
 
-import org.apache.lucene.codecs.lucene99.Lucene99HnswVectorsFormat;
+import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.index.VectorSimilarityFunction;
 
 import org.apache.geode.DataSerializer;
@@ -30,35 +33,15 @@ import org.apache.geode.DataSerializer;
 /**
  * Immutable descriptor for a vector field configured on a {@link LuceneIndex}.
  *
- * <p>
- * Holds the field name, vector dimensionality, {@link VectorSimilarityFunction} metric, HNSW graph
- * construction parameters ({@code maxConnections} M and {@code beamWidth} efConstruction), and
- * whether 8-bit scalar quantization (SQ8) is enabled.
- *
  * @since Geode 2.1
  */
 public final class VectorIndexMetadata implements Serializable {
   private static final long serialVersionUID = 1L;
 
-  /** Default HNSW maximum connections per node (M). */
-  public static final int DEFAULT_MAX_CONNECTIONS = Lucene99HnswVectorsFormat.DEFAULT_MAX_CONN;
-
-  /** Default HNSW construction beam width (efConstruction). */
-  public static final int DEFAULT_BEAM_WIDTH = Lucene99HnswVectorsFormat.DEFAULT_BEAM_WIDTH;
-
-  /** Maximum allowed HNSW connections per node (M) in Lucene 9.12. */
-  public static final int MAX_CONNECTIONS_LIMIT = Lucene99HnswVectorsFormat.MAXIMUM_MAX_CONN;
-
-  /** Maximum allowed HNSW construction beam width (efConstruction) in Lucene 9.12. */
-  public static final int MAX_BEAM_WIDTH_LIMIT = Lucene99HnswVectorsFormat.MAXIMUM_BEAM_WIDTH;
-
   private final String fieldName;
   private final int dimension;
   private final String similarityFunctionName;
   private transient volatile VectorSimilarityFunction similarityFunction;
-  private final int maxConnections;
-  private final int beamWidth;
-  private final boolean quantizeSQ8;
 
   /**
    * Private no-arg constructor for serialization test harnesses (e.g.,
@@ -67,72 +50,42 @@ public final class VectorIndexMetadata implements Serializable {
    */
   @SuppressWarnings("unused")
   private VectorIndexMetadata() {
-    this("default", 1, VectorSimilarityFunction.COSINE, DEFAULT_MAX_CONNECTIONS, DEFAULT_BEAM_WIDTH,
-        false);
+    this("default", 1, VectorSimilarityFunction.COSINE);
   }
 
   /**
-   * Constructs a {@code VectorIndexMetadata} descriptor using default HNSW graph parameters
-   * ({@link #DEFAULT_MAX_CONNECTIONS} and {@link #DEFAULT_BEAM_WIDTH}).
+   * Describes a float vector field.
    *
-   * @param fieldName name of the vector field (must not be null or blank)
-   * @param dimension vector dimensionality (must be &gt; 0)
-   * @param similarityFunction Lucene similarity function (must not be null)
-   * @param quantizeSQ8 whether scalar quantization (SQ8) is enabled for this vector field
-   * @throws IllegalArgumentException if any parameter violates validation constraints
+   * @param fieldName name of the vector field
+   * @param dimension vector dimension supported by the default Lucene format
+   * @param similarityFunction Lucene similarity function
+   * @throws IllegalArgumentException if any parameter is invalid
    */
   public VectorIndexMetadata(String fieldName, int dimension,
-      VectorSimilarityFunction similarityFunction, boolean quantizeSQ8) {
-    this(fieldName, dimension, similarityFunction, DEFAULT_MAX_CONNECTIONS, DEFAULT_BEAM_WIDTH,
-        quantizeSQ8);
-  }
-
-  /**
-   * Constructs a {@code VectorIndexMetadata} descriptor with explicit HNSW graph construction
-   * parameters.
-   *
-   * @param fieldName name of the vector field (must not be null or blank)
-   * @param dimension vector dimensionality (must be &gt; 0)
-   * @param similarityFunction Lucene similarity function (must not be null)
-   * @param maxConnections HNSW maximum connections per node M (must be in [1, 512])
-   * @param beamWidth HNSW construction beam width efConstruction (must be in [1, 3200])
-   * @param quantizeSQ8 whether scalar quantization (SQ8) is enabled for this vector field
-   * @throws IllegalArgumentException if any parameter violates validation constraints
-   */
-  public VectorIndexMetadata(String fieldName, int dimension,
-      VectorSimilarityFunction similarityFunction, int maxConnections, int beamWidth,
-      boolean quantizeSQ8) {
-    validate(fieldName, dimension, similarityFunction, maxConnections, beamWidth);
+      VectorSimilarityFunction similarityFunction) {
+    validate(fieldName, dimension, similarityFunction);
     this.fieldName = fieldName;
     this.dimension = dimension;
     this.similarityFunction = similarityFunction;
-    this.similarityFunctionName = similarityFunction.name();
-    this.maxConnections = maxConnections;
-    this.beamWidth = beamWidth;
-    this.quantizeSQ8 = quantizeSQ8;
+    similarityFunctionName = similarityFunction.name();
   }
 
   private static void validate(String fieldName, int dimension,
-      VectorSimilarityFunction similarityFunction, int maxConnections, int beamWidth) {
+      VectorSimilarityFunction similarityFunction) {
     if (fieldName == null || fieldName.trim().isEmpty()) {
       throw new IllegalArgumentException("Vector field name must not be null or empty");
     }
-    if (dimension <= 0) {
+    if (KEY_FIELD.equals(fieldName)
+        || (LuceneService.REGION_VALUE_FIELD + NUMERIC_POINT_SUFFIX).equals(fieldName)) {
+      throw new IllegalArgumentException("Vector field name '" + fieldName + "' is reserved");
+    }
+    if (dimension < 1 || dimension > KnnVectorsFormat.DEFAULT_MAX_DIMENSIONS) {
       throw new IllegalArgumentException(
-          "Vector dimension must be positive, got: " + dimension);
+          "Vector dimension must be between 1 and " + KnnVectorsFormat.DEFAULT_MAX_DIMENSIONS
+              + ", got: " + dimension);
     }
     if (similarityFunction == null) {
       throw new IllegalArgumentException("Vector similarity function must not be null");
-    }
-    if (maxConnections <= 0 || maxConnections > MAX_CONNECTIONS_LIMIT) {
-      throw new IllegalArgumentException(
-          "HNSW maxConnections (M) must be between 1 and " + MAX_CONNECTIONS_LIMIT + ", got: "
-              + maxConnections);
-    }
-    if (beamWidth <= 0 || beamWidth > MAX_BEAM_WIDTH_LIMIT) {
-      throw new IllegalArgumentException(
-          "HNSW beamWidth (efConstruction) must be between 1 and " + MAX_BEAM_WIDTH_LIMIT
-              + ", got: " + beamWidth);
     }
   }
 
@@ -153,18 +106,6 @@ public final class VectorIndexMetadata implements Serializable {
     return cached;
   }
 
-  public int getMaxConnections() {
-    return maxConnections;
-  }
-
-  public int getBeamWidth() {
-    return beamWidth;
-  }
-
-  public boolean isQuantizeSQ8() {
-    return quantizeSQ8;
-  }
-
   /**
    * Serializes this descriptor to a Geode {@link DataOutput} stream.
    */
@@ -172,9 +113,6 @@ public final class VectorIndexMetadata implements Serializable {
     DataSerializer.writeString(fieldName, out);
     out.writeInt(dimension);
     DataSerializer.writeString(getSimilarityFunction().name(), out);
-    out.writeInt(maxConnections);
-    out.writeInt(beamWidth);
-    out.writeBoolean(quantizeSQ8);
   }
 
   /**
@@ -190,11 +128,7 @@ public final class VectorIndexMetadata implements Serializable {
     } catch (IllegalArgumentException | NullPointerException e) {
       throw new IOException("Unknown VectorSimilarityFunction: " + similarityName, e);
     }
-    int maxConnections = in.readInt();
-    int beamWidth = in.readInt();
-    boolean quantizeSQ8 = in.readBoolean();
-    return new VectorIndexMetadata(fieldName, dimension, similarityFunction, maxConnections,
-        beamWidth, quantizeSQ8);
+    return new VectorIndexMetadata(fieldName, dimension, similarityFunction);
   }
 
   private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
@@ -210,7 +144,7 @@ public final class VectorIndexMetadata implements Serializable {
           "Unknown VectorSimilarityFunction: " + similarityFunctionName);
     }
     try {
-      validate(fieldName, dimension, parsed, maxConnections, beamWidth);
+      validate(fieldName, dimension, parsed);
     } catch (IllegalArgumentException e) {
       throw new InvalidObjectException(e.getMessage());
     }
@@ -227,17 +161,13 @@ public final class VectorIndexMetadata implements Serializable {
     }
     VectorIndexMetadata that = (VectorIndexMetadata) o;
     return dimension == that.dimension
-        && maxConnections == that.maxConnections
-        && beamWidth == that.beamWidth
-        && quantizeSQ8 == that.quantizeSQ8
         && Objects.equals(fieldName, that.fieldName)
         && getSimilarityFunction() == that.getSimilarityFunction();
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(fieldName, dimension, getSimilarityFunction(), maxConnections, beamWidth,
-        quantizeSQ8);
+    return Objects.hash(fieldName, dimension, getSimilarityFunction());
   }
 
   @Override
@@ -246,9 +176,6 @@ public final class VectorIndexMetadata implements Serializable {
         + "fieldName='" + fieldName + '\''
         + ", dimension=" + dimension
         + ", similarityFunction=" + getSimilarityFunction()
-        + ", maxConnections=" + maxConnections
-        + ", beamWidth=" + beamWidth
-        + ", quantizeSQ8=" + quantizeSQ8
         + '}';
   }
 }

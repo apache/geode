@@ -17,6 +17,7 @@ package org.apache.geode.cache.lucene.internal;
 
 import static org.apache.geode.cache.Region.SEPARATOR;
 import static org.apache.geode.cache.Region.SEPARATOR_CHAR;
+import static org.apache.geode.cache.lucene.internal.repository.serializer.SerializerUtil.NUMERIC_POINT_SUFFIX;
 import static org.apache.geode.internal.serialization.DataSerializableFixedID.CREATE_REGION_MESSAGE_LUCENE;
 
 import java.util.ArrayList;
@@ -232,6 +233,15 @@ public class LuceneServiceImpl implements InternalLuceneService, DataSerializabl
 
     Map<String, VectorIndexMetadata> effectiveVectorFields =
         vectorFields == null ? Collections.emptyMap() : vectorFields;
+    if (!effectiveVectorFields.isEmpty() && fields != null) {
+      for (String field : fields) {
+        String pointField = field + NUMERIC_POINT_SUFFIX;
+        if (effectiveVectorFields.containsKey(pointField)) {
+          throw new IllegalArgumentException("Vector field '" + pointField
+              + "' conflicts with the numeric point field for '" + field + "'");
+        }
+      }
+    }
 
     // We must always register the index (this is where IndexAlreadyExistsException is detected)
     registerDefinedIndex(indexName, regionPath, new LuceneIndexCreationProfile(indexName,

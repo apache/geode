@@ -14,40 +14,25 @@
  */
 package org.apache.geode.cache.lucene.internal.repository.serializer;
 
-import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-import org.apache.lucene.codecs.Codec;
-import org.apache.lucene.codecs.KnnVectorsFormat;
-import org.apache.lucene.codecs.KnnVectorsReader;
-import org.apache.lucene.codecs.KnnVectorsWriter;
-import org.apache.lucene.codecs.lucene912.Lucene912Codec;
-import org.apache.lucene.codecs.lucene99.Lucene99HnswScalarQuantizedVectorsFormat;
-import org.apache.lucene.codecs.lucene99.Lucene99HnswVectorsFormat;
+import org.apache.logging.log4j.Logger;
 import org.apache.lucene.document.Document;
-import org.apache.lucene.document.FieldType;
 import org.apache.lucene.document.KnnFloatVectorField;
-import org.apache.lucene.index.ConcurrentMergeScheduler;
-import org.apache.lucene.index.IndexWriterConfig;
-import org.apache.lucene.index.SegmentReadState;
-import org.apache.lucene.index.SegmentWriteState;
-import org.apache.lucene.index.TieredMergePolicy;
 import org.apache.lucene.index.VectorSimilarityFunction;
 
 import org.apache.geode.cache.lucene.LuceneService;
 import org.apache.geode.cache.lucene.VectorIndexMetadata;
+import org.apache.geode.logging.internal.log4j.api.LogService;
 import org.apache.geode.pdx.PdxInstance;
 
 /**
  * Maps vector fields from POJOs and {@link PdxInstance} values to Lucene 9.12
- * {@link KnnFloatVectorField} instances and constructs per-field HNSW / SQ8 codecs.
+ * {@link KnnFloatVectorField} instances.
  *
  * <p>
  * For {@link PdxInstance} values, vectors are extracted directly via
@@ -58,20 +43,7 @@ public final class VectorFieldMapper {
 
   private static final Field MISSING_FIELD_SENTINEL;
 
-  /** Tuned IndexWriter RAM buffer (MB) for vector-enabled indexes to reduce flush churn. */
-  public static final double VECTOR_RAM_BUFFER_SIZE_MB = 64.0;
-
-  /** Tuned TieredMergePolicy segments-per-tier bound for vector-enabled indexes. */
-  public static final double VECTOR_SEGMENTS_PER_TIER = 4.0;
-
-  /** Tuned TieredMergePolicy max-merge-at-once fan-in for vector-enabled indexes. */
-  public static final int VECTOR_MAX_MERGE_AT_ONCE = 8;
-
-  /** Tuned TieredMergePolicy floor segment size (MB) to consolidate tiny AEQ-flushed leaves. */
-  public static final double VECTOR_FLOOR_SEGMENT_MB = 16.0;
-
-  /** Tuned TieredMergePolicy maximum merged segment size (MB) for vector-enabled indexes. */
-  public static final double VECTOR_MAX_MERGED_SEGMENT_MB = 1024.0;
+  private static final Logger logger = LogService.getLogger();
 
   static {
     try {
@@ -96,35 +68,12 @@ public final class VectorFieldMapper {
   private VectorFieldMapper() {}
 
   /**
-   * Extracts a float vector for the configured {@link VectorIndexMetadata} from a POJO or
-   * {@link PdxInstance} and adds a {@link KnnFloatVectorField} to the Lucene {@link Document}.
-   *
-   * <p>
-   * If the field is absent or its value is {@code null}, no field is added and {@code false} is
-   * returned. If the value is present but invalid (unsupported type, dimension mismatch, NaN or
-   * infinite elements, or zero-magnitude vector with {@link VectorSimilarityFunction#COSINE}), an
-   * {@link IllegalArgumentException} is thrown.
-   *
-   * @param doc target Lucene document
-   * @param metadata vector field descriptor
-   * @param value region value (POJO, {@link PdxInstance}, or direct vector when using
-   *        {@link LuceneService#REGION_VALUE_FIELD})
-   * @return {@code true} if a {@link KnnFloatVectorField} was added, {@code false} if the field
-   *         was absent or null
+   * Adds an optional vector field. Invalid vector values are omitted so the caller can replace
+   * the previous Lucene document and keep its other fields current.
    */
   public static boolean addVectorField(Document doc, VectorIndexMetadata metadata, Object value) {
-    if (doc == null) {
-      throw new IllegalArgumentException("Lucene Document must not be null");
-    }
-    if (metadata == null) {
-      throw new IllegalArgumentException("VectorIndexMetadata must not be null");
-    }
-    float[] vector = extractVector(value, metadata);
-    if (vector == null) {
-      return false;
-    }
-    doc.add(createKnnFloatVectorField(vector, metadata));
-    return true;
+    Object rawValue = value == null ? null : readRawFieldValue(value, metadata.getFieldName());
+    return addVectorFieldFromRawValue(doc, metadata, rawValue);
   }
 
   /**
@@ -150,140 +99,25 @@ public final class VectorFieldMapper {
   }
 
   /**
-   * Extracts and validates a {@code float[]} vector from a POJO or {@link PdxInstance} without
-   * deserializing {@link PdxInstance} into a domain object.
-   *
-   * @param value source object (POJO, {@link PdxInstance}, or direct vector for
-   *        {@link LuceneService#REGION_VALUE_FIELD})
-   * @param metadata vector field descriptor
-   * @return validated {@code float[]} vector, or {@code null} if the field is missing or null
-   */
-  public static float[] extractVector(Object value, VectorIndexMetadata metadata) {
-    if (metadata == null) {
-      throw new IllegalArgumentException("VectorIndexMetadata must not be null");
-    }
-    if (value == null) {
-      return null;
-    }
-    Object rawValue = readRawFieldValue(value, metadata.getFieldName());
-    if (rawValue == null) {
-      return null;
-    }
-    float[] vector = toFloatArray(rawValue, metadata);
-    validateVector(vector, metadata);
-    return vector;
-  }
-
-  /**
-   * Converts and validates a pre-extracted raw vector value ({@code float[]}, {@code List<Float>},
-   * {@code double[]}, or {@code Number[]}) and adds a {@link KnnFloatVectorField} to {@code doc}.
-   *
-   * @return {@code true} if a {@link KnnFloatVectorField} was added, {@code false} if
-   *         {@code rawValue} is {@code null}
+   * Adds an optional vector field extracted by a serializer with nested-field support.
    */
   public static boolean addVectorFieldFromRawValue(Document doc, VectorIndexMetadata metadata,
       Object rawValue) {
-    if (doc == null) {
-      throw new IllegalArgumentException("Lucene Document must not be null");
-    }
-    if (metadata == null) {
-      throw new IllegalArgumentException("VectorIndexMetadata must not be null");
-    }
     if (rawValue == null) {
       return false;
     }
-    float[] vector = toFloatArray(rawValue, metadata);
-    validateVector(vector, metadata);
-    FieldType fieldType = KnnFloatVectorField.createFieldType(metadata.getDimension(),
-        metadata.getSimilarityFunction());
-    doc.add(new KnnFloatVectorField(metadata.getFieldName(), vector, fieldType));
+    float[] vector;
+    try {
+      vector = toFloatArray(rawValue, metadata);
+      validateVector(vector, metadata);
+    } catch (IllegalArgumentException invalidVector) {
+      logger.warn("Omitting invalid vector for Lucene field '{}': {}", metadata.getFieldName(),
+          invalidVector.getMessage());
+      return false;
+    }
+    doc.add(
+        new KnnFloatVectorField(metadata.getFieldName(), vector, metadata.getSimilarityFunction()));
     return true;
-  }
-
-  /**
-   * Creates a Lucene 9.12 {@link KnnFloatVectorField} for a validated float vector using a
-   * defensive copy so subsequent caller mutations cannot corrupt the document.
-   */
-  public static KnnFloatVectorField createKnnFloatVectorField(float[] vector,
-      VectorIndexMetadata metadata) {
-    if (metadata == null) {
-      throw new IllegalArgumentException("VectorIndexMetadata must not be null");
-    }
-    validateVector(vector, metadata);
-    FieldType fieldType = KnnFloatVectorField.createFieldType(metadata.getDimension(),
-        metadata.getSimilarityFunction());
-    return new KnnFloatVectorField(metadata.getFieldName(), Arrays.copyOf(vector, vector.length),
-        fieldType);
-  }
-
-  /**
-   * Creates a Lucene 9.12 {@link Codec} wrapping {@link Lucene912Codec} that applies per-field
-   * HNSW parameters and optional SQ8 scalar quantization
-   * ({@link Lucene99HnswScalarQuantizedVectorsFormat}) for all configured vector fields.
-   *
-   * @param vectorFields map of vector field names to metadata descriptors
-   * @return configured {@link Codec}, or {@link Codec#getDefault()} if {@code vectorFields} is
-   *         null or empty
-   */
-  public static Codec createCodec(Map<String, VectorIndexMetadata> vectorFields) {
-    if (vectorFields == null || vectorFields.isEmpty()) {
-      return Codec.getDefault();
-    }
-    Map<String, VectorIndexMetadata> snapshot =
-        Collections.unmodifiableMap(new LinkedHashMap<>(vectorFields));
-    return new VectorAwareLucene912Codec(snapshot);
-  }
-
-  /**
-   * Configures a Lucene {@link IndexWriterConfig} for vector-enabled indexes with the vector-aware
-   * codec, a bounded {@link TieredMergePolicy} ({@code segmentsPerTier=4.0},
-   * {@code maxMergeAtOnce=8}, {@code floorSegmentMB=16.0}, {@code maxMergedSegmentMB=1024.0}),
-   * {@code RAMBufferSizeMB=64.0}, and {@link ConcurrentMergeScheduler}.
-   *
-   * <p>
-   * Non-vector indexes ({@code vectorFields == null || vectorFields.isEmpty()}) are left
-   * completely untouched.
-   *
-   * @param config target {@link IndexWriterConfig}
-   * @param vectorFields map of configured vector fields
-   */
-  public static void configureVectorIndexWriterConfig(IndexWriterConfig config,
-      Map<String, VectorIndexMetadata> vectorFields) {
-    if (config == null) {
-      throw new IllegalArgumentException("IndexWriterConfig must not be null");
-    }
-    if (vectorFields == null || vectorFields.isEmpty()) {
-      return;
-    }
-    config.setCodec(createCodec(vectorFields));
-    config.setRAMBufferSizeMB(VECTOR_RAM_BUFFER_SIZE_MB);
-    TieredMergePolicy mergePolicy = new TieredMergePolicy();
-    mergePolicy.setSegmentsPerTier(VECTOR_SEGMENTS_PER_TIER);
-    mergePolicy.setMaxMergeAtOnce(VECTOR_MAX_MERGE_AT_ONCE);
-    mergePolicy.setFloorSegmentMB(VECTOR_FLOOR_SEGMENT_MB);
-    mergePolicy.setMaxMergedSegmentMB(VECTOR_MAX_MERGED_SEGMENT_MB);
-    config.setMergePolicy(mergePolicy);
-    config.setMergeScheduler(new ConcurrentMergeScheduler());
-  }
-
-  /**
-   * Creates the {@link KnnVectorsFormat} for a single vector field descriptor. Uses
-   * {@link Lucene99HnswScalarQuantizedVectorsFormat} (backed by
-   * {@code Lucene99ScalarQuantizedVectorsFormat}) when {@link VectorIndexMetadata#isQuantizeSQ8()}
-   * is {@code true}, and {@link Lucene99HnswVectorsFormat} otherwise.
-   */
-  public static KnnVectorsFormat createKnnVectorsFormat(VectorIndexMetadata metadata) {
-    if (metadata == null) {
-      throw new IllegalArgumentException("VectorIndexMetadata must not be null");
-    }
-    KnnVectorsFormat baseFormat = metadata.isQuantizeSQ8()
-        ? new Lucene99HnswScalarQuantizedVectorsFormat(metadata.getMaxConnections(),
-            metadata.getBeamWidth())
-        : new Lucene99HnswVectorsFormat(metadata.getMaxConnections(), metadata.getBeamWidth());
-    if (metadata.getDimension() > baseFormat.getMaxDimensions(metadata.getFieldName())) {
-      return new HighDimensionKnnVectorsFormat(baseFormat, metadata.getDimension());
-    }
-    return baseFormat;
   }
 
   private static Object readRawFieldValue(Object value, String fieldName) {
@@ -292,7 +126,6 @@ public final class VectorFieldMapper {
       if (!pdx.hasField(fieldName)) {
         return null;
       }
-      // Zero-copy / partial-read path: never invoke pdx.getObject().
       return pdx.getField(fieldName);
     }
 
@@ -333,8 +166,7 @@ public final class VectorFieldMapper {
     while (current != null && current != Object.class) {
       try {
         Field field = current.getDeclaredField(fieldName);
-        field.setAccessible(true);
-        return field;
+        return field.trySetAccessible() ? field : null;
       } catch (NoSuchFieldException ignored) {
         current = current.getSuperclass();
       }
@@ -412,7 +244,7 @@ public final class VectorFieldMapper {
    * Validates vector dimensionality, finiteness (rejects NaN and Infinity), and non-zero norm for
    * {@link VectorSimilarityFunction#COSINE}.
    */
-  public static void validateVector(float[] vector, VectorIndexMetadata metadata) {
+  private static void validateVector(float[] vector, VectorIndexMetadata metadata) {
     if (vector == null) {
       throw new IllegalArgumentException(
           "Vector for field '" + metadata.getFieldName() + "' must not be null");
@@ -435,62 +267,6 @@ public final class VectorFieldMapper {
             "Zero-magnitude or float32-underflowing/overflowing vector is not allowed for COSINE similarity on field '"
                 + metadata.getFieldName() + "'");
       }
-    }
-  }
-
-  /**
-   * {@link Lucene912Codec} specialization selecting per-field HNSW or SQ8 scalar-quantized
-   * {@link KnnVectorsFormat} instances based on {@link VectorIndexMetadata}.
-   */
-  private static final class VectorAwareLucene912Codec extends Lucene912Codec {
-    private final Map<String, KnnVectorsFormat> formatsByField;
-
-    VectorAwareLucene912Codec(Map<String, VectorIndexMetadata> vectorFields) {
-      super();
-      Map<String, KnnVectorsFormat> map = new LinkedHashMap<>();
-      for (Map.Entry<String, VectorIndexMetadata> entry : vectorFields.entrySet()) {
-        map.put(entry.getKey(), createKnnVectorsFormat(entry.getValue()));
-      }
-      this.formatsByField = Collections.unmodifiableMap(map);
-    }
-
-    @Override
-    public KnnVectorsFormat getKnnVectorsFormatForField(String field) {
-      KnnVectorsFormat format = formatsByField.get(field);
-      if (format != null) {
-        return format;
-      }
-      return super.getKnnVectorsFormatForField(field);
-    }
-  }
-
-  /**
-   * Thin delegating {@link KnnVectorsFormat} allowing dimensions above Lucene's 1024 default cap
-   * (e.g., 1536 or 3072) while preserving the underlying standard SPI format name on disk.
-   */
-  private static final class HighDimensionKnnVectorsFormat extends KnnVectorsFormat {
-    private final KnnVectorsFormat delegate;
-    private final int maxDimensions;
-
-    HighDimensionKnnVectorsFormat(KnnVectorsFormat delegate, int maxDimensions) {
-      super(delegate.getName());
-      this.delegate = delegate;
-      this.maxDimensions = maxDimensions;
-    }
-
-    @Override
-    public KnnVectorsWriter fieldsWriter(SegmentWriteState state) throws IOException {
-      return delegate.fieldsWriter(state);
-    }
-
-    @Override
-    public KnnVectorsReader fieldsReader(SegmentReadState state) throws IOException {
-      return delegate.fieldsReader(state);
-    }
-
-    @Override
-    public int getMaxDimensions(String fieldName) {
-      return Math.max(delegate.getMaxDimensions(fieldName), maxDimensions);
     }
   }
 }
