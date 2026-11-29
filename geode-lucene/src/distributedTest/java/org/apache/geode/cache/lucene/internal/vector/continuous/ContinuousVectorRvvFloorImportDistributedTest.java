@@ -27,15 +27,25 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.After;
 import org.junit.Rule;
@@ -48,6 +58,7 @@ import org.apache.geode.cache.Region;
 import org.apache.geode.cache.RegionShortcut;
 import org.apache.geode.cache.lucene.internal.vector.continuous.ChordalVoronoiRouter.RouterConfig;
 import org.apache.geode.internal.cache.PartitionedRegion;
+import org.apache.geode.test.dunit.AsyncInvocation;
 import org.apache.geode.test.dunit.rules.ClusterStartupRule;
 import org.apache.geode.test.dunit.rules.MemberVM;
 import org.apache.geode.test.junit.categories.LuceneTest;
@@ -66,6 +77,9 @@ public class ContinuousVectorRvvFloorImportDistributedTest implements Serializab
   private static volatile ContinuousVectorQueryService serverService;
   private static volatile ExecutorService serverReplayExecutor;
   private static volatile TcpEventSink serverTcpSink;
+  private static volatile ServerSocket canonicalMatchRpcServer;
+  private static volatile CountDownLatch adversarialPrimaryPausedLatch;
+  private static volatile CountDownLatch adversarialReleasePrimaryLatch;
 
   @Rule
   public transient ClusterStartupRule cluster = new ClusterStartupRule();
@@ -744,6 +758,598 @@ public class ContinuousVectorRvvFloorImportDistributedTest implements Serializab
     }
   }
 
+  /**
+   * R1 M4 + R2 M3 3-server {@code rf=2} DUnit test: exercises the exact adversarial schedule where
+   * both {@code rf=2} backups capture speculative local matches {@code {sub-persist, sub-old}} for
+   * {@code v=6}, primary {@code P} pauses strictly between backup capture and primary capture,
+   * BOTH {@code unregisterSubscription("sub-old")} and {@code registerSubscription("sub-new")}
+   * commit on all replicas, primary {@code P} then routes under the new generation, synchronously
+   * replicates its authoritative canonical match set {@code {sub-persist, sub-new}} (plus
+   * {@code subscriptionGeneration}) to both backups BEFORE dispatch/ACK, and crashes
+   * ({@code crashVM}). The promoted backup replays the EXACT primary-authoritative match set for
+   * every version ({@code v=1..5 -> {sub-persist, sub-old}}, {@code v=6 -> {sub-persist,
+   * sub-new}}).
+   */
+  @Test
+  public void crossReplicaCanonicalAdmissionMatchesAgreeUnderAdversarialSubscriptionChurnAndPrimaryCrash()
+      throws Exception {
+    RvvClientGate clientGate = new RvvClientGate();
+    clientGate.registerSubscription("sub-persist");
+    clientGate.registerSubscription("sub-old");
+    clientGate.registerSubscription("sub-new");
+    List<ContinuousVectorEvent> delivered = new CopyOnWriteArrayList<>();
+    clientGate.addListener(delivered::add);
+    receiver = new ClientEventReceiver(clientGate);
+    int receiverPort = receiver.getPort();
+
+    MemberVM locator = cluster.startLocatorVM(0);
+    int locatorPort = locator.getPort();
+    MemberVM server1 = cluster.startServerVM(1, locatorPort);
+    MemberVM server2 = cluster.startServerVM(2, locatorPort);
+    MemberVM server3 = cluster.startServerVM(3, locatorPort);
+    MemberVM[] servers = new MemberVM[] {server1, server2, server3};
+    boolean[] alive = new boolean[] {true, true, true};
+
+    try {
+      Random rng = new Random(20261231L);
+      float[] queryVec = randomUnitVector(rng, VECTOR_DIM);
+      List<VectorSubscription> initialSubs = Arrays.asList(
+          new VectorSubscription("sub-persist", queryVec, 0.90f),
+          new VectorSubscription("sub-old", queryVec, 0.90f));
+
+      for (MemberVM server : servers) {
+        server.invoke(() -> initializeServerNode(initialSubs, receiverPort));
+      }
+
+      // First put creates bucket 0 primary P and rf=2 backups B1, B2
+      server1.invoke(() -> {
+        Region<String, float[]> region = ClusterStartupRule.getCache().getRegion(REGION_NAME);
+        region.put("canon-doc-1", queryVec);
+      });
+
+      int primaryIdx = -1;
+      String primaryMemberId = null;
+      for (int idx = 0; idx < servers.length; idx++) {
+        String candidate = servers[idx].invoke(() -> {
+          PartitionedRegion pr =
+              (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+          if (pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)) {
+            return pr.getDataStore().getLocalBucketById(0).getVersionMember().toString();
+          }
+          return null;
+        });
+        if (candidate != null) {
+          primaryIdx = idx;
+          primaryMemberId = candidate;
+          break;
+        }
+      }
+      assertThat(primaryIdx).isGreaterThanOrEqualTo(0);
+      final String mP = primaryMemberId;
+      MemberVM primaryVm = servers[primaryIdx];
+      MemberVM backupAVm = servers[(primaryIdx + 1) % 3];
+      MemberVM backupBVm = servers[(primaryIdx + 2) % 3];
+
+      // Start canonical-match RPC servers on BOTH backups
+      int backupAPort = backupAVm.invoke(
+          ContinuousVectorRvvFloorImportDistributedTest::startCanonicalMatchRpcEndpoint);
+      int backupBPort = backupBVm.invoke(
+          ContinuousVectorRvvFloorImportDistributedTest::startCanonicalMatchRpcEndpoint);
+      int[] backupPorts = new int[] {backupAPort, backupBPort};
+
+      // Wire primary P's CanonicalAdmissionMatchReplicator synchronously to BOTH backups
+      primaryVm.invoke(() -> serverService.setCanonicalAdmissionMatchReplicator(
+          (b, m, v, canonicalMatches, subGen) -> {
+            for (int port : backupPorts) {
+              try (Socket s = new Socket(InetAddress.getLoopbackAddress(), port);
+                  ObjectOutputStream out = new ObjectOutputStream(s.getOutputStream())) {
+                out.flush();
+                try (ObjectInputStream in = new ObjectInputStream(s.getInputStream())) {
+                  out.writeInt(b);
+                  out.writeUTF(m);
+                  out.writeLong(v);
+                  out.writeLong(subGen);
+                  out.writeInt(canonicalMatches.size());
+                  for (ChordalVoronoiRouter.MatchResult mr : canonicalMatches) {
+                    out.writeUTF(mr.getSubscriptionId());
+                    out.writeFloat(mr.getSimilarityScore());
+                  }
+                  out.flush();
+                  String ack = in.readUTF();
+                  if (!"OK".equals(ack)) {
+                    throw new IllegalStateException("Unexpected canonical match RPC ack: " + ack);
+                  }
+                }
+              } catch (IOException e) {
+                throw new RuntimeException("Canonical match RPC failed to port " + port, e);
+              }
+            }
+          }));
+
+      // Write v=2..5 cleanly under pre-churn generation {sub-persist, sub-old}
+      primaryVm.invoke(() -> {
+        Region<String, float[]> region = ClusterStartupRule.getCache().getRegion(REGION_NAME);
+        for (int i = 2; i <= 5; i++) {
+          region.put("canon-doc-" + i, queryVec);
+        }
+      });
+      await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> {
+        assertThat(backupAVm.invoke(() -> serverService.getTailSize(0, mP))).isEqualTo(5);
+        assertThat(backupBVm.invoke(() -> serverService.getTailSize(0, mP))).isEqualTo(5);
+      });
+
+      // Install adversarial pause hook on P strictly BEFORE primary routes v=6
+      primaryVm.invoke(() -> {
+        adversarialPrimaryPausedLatch = new CountDownLatch(1);
+        adversarialReleasePrimaryLatch = new CountDownLatch(1);
+        serverService.getDispatcher().setBeforePrimaryAdmissionRouteHookForTest((b, v) -> {
+          if (b == 0 && v == 6L) {
+            adversarialPrimaryPausedLatch.countDown();
+            try {
+              if (!adversarialReleasePrimaryLatch.await(30, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Timed out waiting to release primary route hook");
+              }
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              throw new RuntimeException(e);
+            }
+          }
+        });
+      });
+
+      // Trigger v=6 put asynchronously on P: Geode synchronously replicates to backups B1 & B2
+      // (capturing speculative {sub-persist, sub-old}) BEFORE P's CacheListener hits our pause hook
+      AsyncInvocation<Void> putV6Async = primaryVm.invokeAsync(() -> {
+        Region<String, float[]> region = ClusterStartupRule.getCache().getRegion(REGION_NAME);
+        region.put("canon-doc-6", queryVec);
+      });
+
+      // Wait until P is paused strictly after backup capture and before primary capture!
+      primaryVm.invoke(() -> {
+        assertThat(adversarialPrimaryPausedLatch.await(15, TimeUnit.SECONDS)).isTrue();
+      });
+
+      // Verify BOTH backups already captured speculative {sub-persist, sub-old} for v=6!
+      for (MemberVM backup : new MemberVM[] {backupAVm, backupBVm}) {
+        List<String> specMatches = backup.invoke(() -> {
+          RvvMonotonicVectorDispatcher.TailMutation tm =
+              serverService.getRetainedTailMutation(0, mP, 6L);
+          assertThat(tm).isNotNull();
+          assertThat(tm.isCanonicalAdmissionMatches()).isFalse();
+          List<String> ids = new ArrayList<>();
+          for (ChordalVoronoiRouter.MatchResult mr : tm.getAdmissionMatches()) {
+            ids.add(mr.getSubscriptionId());
+          }
+          return ids;
+        });
+        assertThat(specMatches).containsExactlyInAnyOrder("sub-persist", "sub-old");
+      }
+
+      // Commit BOTH unregisterSubscription("sub-old") AND registerSubscription("sub-new") on ALL
+      // replicas strictly between backup capture and primary capture!
+      for (MemberVM server : servers) {
+        server.invoke(() -> {
+          assertThat(serverService.unregisterSubscription("sub-old")).isTrue();
+          serverService.registerSubscription("sub-new", queryVec, 0.90f);
+        });
+      }
+      long canonicalSubGen = primaryVm.invoke(() -> serverService.getSubscriptionGeneration());
+
+      // Release primary P -> P routes v=6 under {sub-persist, sub-new} and replicates canonical
+      // match set + subGen to BOTH backups BEFORE dispatch/ACK!
+      primaryVm.invoke(() -> adversarialReleasePrimaryLatch.countDown());
+      putV6Async.await(20, TimeUnit.SECONDS);
+
+      // Confirm BOTH backups' speculative v=6 match set was overwritten by canonical match set!
+      for (MemberVM backup : new MemberVM[] {backupAVm, backupBVm}) {
+        List<String> canonMatches = backup.invoke(() -> {
+          RvvMonotonicVectorDispatcher.TailMutation tm =
+              serverService.getRetainedTailMutation(0, mP, 6L);
+          assertThat(tm).isNotNull();
+          assertThat(tm.isCanonicalAdmissionMatches()).isTrue();
+          assertThat(tm.getSubscriptionGeneration()).isEqualTo(canonicalSubGen);
+          List<String> ids = new ArrayList<>();
+          for (ChordalVoronoiRouter.MatchResult mr : tm.getAdmissionMatches()) {
+            ids.add(mr.getSubscriptionId());
+          }
+          return ids;
+        });
+        assertThat(canonMatches).containsExactlyInAnyOrder("sub-persist", "sub-new");
+      }
+
+      // Crash primary P -> one surviving backup promotes and replays EXACT canonical match sets!
+      alive[primaryIdx] = false;
+      cluster.crashVM(primaryIdx + 1);
+
+      await().atMost(30, TimeUnit.SECONDS).until(() -> {
+        boolean aPrim = backupAVm.invoke(() -> {
+          PartitionedRegion pr =
+              (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+          return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)
+              && serverService.getDispatcher().getTotalPromotionsHandled() >= 1L;
+        });
+        boolean bPrim = backupBVm.invoke(() -> {
+          PartitionedRegion pr =
+              (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+          return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)
+              && serverService.getDispatcher().getTotalPromotionsHandled() >= 1L;
+        });
+        return aPrim || bPrim;
+      });
+
+      boolean aIsPromoted = backupAVm.invoke(() -> {
+        PartitionedRegion pr =
+            (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+        return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0);
+      });
+      MemberVM promotedB1 = aIsPromoted ? backupAVm : backupBVm;
+
+      List<String> replayedTuples = promotedB1.invoke(() -> {
+        List<ContinuousVectorEvent> replayed = serverService.admitAndReplayForReconnect(
+            "canon-reconnect-client", 0, Collections.singletonMap(mP, 0L));
+        List<String> tuples = new ArrayList<>();
+        for (ContinuousVectorEvent ev : replayed) {
+          if (!ev.isHeartbeat()) {
+            tuples.add(ev.getSubscriptionId() + "|" + ev.getKey() + "|" + ev.getRegionVersion());
+          }
+        }
+        return tuples;
+      });
+
+      List<String> expectedTuples = new ArrayList<>();
+      for (int i = 1; i <= 5; i++) {
+        expectedTuples.add("sub-persist|canon-doc-" + i + "|" + i);
+        expectedTuples.add("sub-old|canon-doc-" + i + "|" + i);
+      }
+      expectedTuples.add("sub-persist|canon-doc-6|6");
+      expectedTuples.add("sub-new|canon-doc-6|6");
+      assertThat(replayedTuples).containsExactlyInAnyOrderElementsOf(expectedTuples);
+      assertThat(replayedTuples).doesNotContain("sub-old|canon-doc-6|6");
+    } finally {
+      for (int idx = 0; idx < servers.length; idx++) {
+        if (alive[idx]) {
+          servers[idx].invoke(ContinuousVectorRvvFloorImportDistributedTest::shutdownServerNode);
+        }
+      }
+    }
+  }
+
+  /**
+   * R2 M6 single integrated 3-server {@code rf=2} DUnit composition test combining:
+   * <ol>
+   * <li>Primary {@code P} admits mutations {@code v=1..10} (with multi-sub frame at {@code v=10}
+   * matching {@code {sub-1, sub-2, sub-3}}) plus non-matching {@code v=11, 12} triggering
+   * {@code HB(12)}, replicated across {@code rf=2} backups {@code B1, B2};</li>
+   * <li>Client commits {@code v=1..9} (27 effects) to a real file-backed WAL + Contract S2
+   * transactional sink, stages {@code v=10} {@code PENDING}, applies {@code sub-1} to the
+   * transactional sink, and crashes mid-frame strictly BEFORE {@code OP_APPLIED} force;</li>
+   * <li>Primary {@code P} crashes ({@code crashVM}) and backup {@code B1} promotes;</li>
+   * <li>Client reopens WAL from disk, recovers {@code v=10} (deduplicating {@code sub-1} in the
+   * transactional sink and applying {@code sub-2, sub-3}), reconnects to promoted primary
+   * {@code B1} in {@code sessionEpoch=2} (verifying stale {@code epoch=1} ACK rejection), receives
+   * replay + covering {@code HB(12)}, and asserts per-version oracle ({@code 30} tuples) ==
+   * recovered WAL ({@code 30} applied, {@code 0} pending, {@code wm=12}, {@code cov=12}) ==
+   * committed sink effects ({@code 30} exact-once, {@code 1} Window-A retry deduplicated) ==
+   * final checkpoint {@code ACK(12)} on promoted {@code B1} ({@code V_ckpt=12, tail=0}).</li>
+   * </ol>
+   */
+  @Test
+  public void integratedPromotionPartialFrameClientCrashReconnectAndCoveringWatermarkTest()
+      throws Exception {
+    List<String> subIds = Arrays.asList("sub-1", "sub-2", "sub-3");
+    List<ContinuousVectorEvent> rawWireEvents = new CopyOnWriteArrayList<>();
+    RvvClientGate captureGate = new RvvClientGate();
+    subIds.forEach(captureGate::registerSubscription);
+    receiver = new ClientEventReceiver(captureGate, rawWireEvents);
+    int receiverPort = receiver.getPort();
+
+    MemberVM locator = cluster.startLocatorVM(0);
+    int locatorPort = locator.getPort();
+    MemberVM server1 = cluster.startServerVM(1, locatorPort);
+    MemberVM server2 = cluster.startServerVM(2, locatorPort);
+    MemberVM server3 = cluster.startServerVM(3, locatorPort);
+    MemberVM[] servers = new MemberVM[] {server1, server2, server3};
+    boolean[] alive = new boolean[] {true, true, true};
+
+    Path walPath = Files.createTempFile("rvv-integrated-dunit-", ".wal");
+    try {
+      float[] queryVec = new float[VECTOR_DIM];
+      queryVec[0] = 1.0f;
+      float[] nonMatchVec = new float[VECTOR_DIM];
+      nonMatchVec[1] = 1.0f; // dot(queryVec, nonMatchVec) == 0.0 < 0.90
+
+      List<VectorSubscription> subscriptions = Arrays.asList(
+          new VectorSubscription("sub-1", queryVec, 0.90f),
+          new VectorSubscription("sub-2", queryVec, 0.90f),
+          new VectorSubscription("sub-3", queryVec, 0.90f));
+
+      for (MemberVM server : servers) {
+        server.invoke(() -> {
+          initializeServerNode(subscriptions, receiverPort);
+          serverService.setHeartbeatIntervalEvents(12);
+        });
+      }
+
+      // Primary P admits v=1..10 (matching {sub-1, sub-2, sub-3}) + non-matching v=11, 12 -> HB(12)
+      server1.invoke(() -> {
+        Region<String, float[]> region = ClusterStartupRule.getCache().getRegion(REGION_NAME);
+        for (int i = 1; i <= 10; i++) {
+          region.put("int-match-" + i, queryVec);
+        }
+        region.put("int-nonmatch-11", nonMatchVec);
+        region.put("int-nonmatch-12", nonMatchVec);
+      });
+
+      int primaryIdx = -1;
+      String primaryMemberId = null;
+      for (int idx = 0; idx < servers.length; idx++) {
+        String candidate = servers[idx].invoke(() -> {
+          PartitionedRegion pr =
+              (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+          if (pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)) {
+            return pr.getDataStore().getLocalBucketById(0).getVersionMember().toString();
+          }
+          return null;
+        });
+        if (candidate != null) {
+          primaryIdx = idx;
+          primaryMemberId = candidate;
+          break;
+        }
+      }
+      assertThat(primaryIdx).isGreaterThanOrEqualTo(0);
+      final String mP = primaryMemberId;
+      MemberVM backupAVm = servers[(primaryIdx + 1) % 3];
+      MemberVM backupBVm = servers[(primaryIdx + 2) % 3];
+
+      // Confirm all 12 versions replicated to BOTH rf=2 backups AND client wire received 30
+      // matches + HB(12)
+      await().atMost(15, TimeUnit.SECONDS).untilAsserted(() -> {
+        assertThat(backupAVm.invoke(() -> serverService.getTailSize(0, mP))).isEqualTo(12);
+        assertThat(backupBVm.invoke(() -> serverService.getTailSize(0, mP))).isEqualTo(12);
+        assertThat(rawWireEvents).filteredOn(ev -> !ev.isHeartbeat()).hasSize(30);
+        assertThat(rawWireEvents).anyMatch(ev -> ev.isHeartbeat() && ev.getRegionVersion() == 12L);
+      });
+
+      // Build exact per-version oracle ({sub-1, sub-2, sub-3} x v=1..10 = 30 tuples)
+      Set<IdempotentRvvConsumer.EventDeliveryId> perVersionOracle = new HashSet<>();
+      Map<Long, List<ContinuousVectorEvent>> framesByVersion = new TreeMap<>();
+      for (ContinuousVectorEvent ev : rawWireEvents) {
+        if (!ev.isHeartbeat()) {
+          perVersionOracle.add(IdempotentRvvConsumer.EventDeliveryId.fromEvent(ev));
+          framesByVersion.computeIfAbsent(ev.getRegionVersion(), ignored -> new ArrayList<>())
+              .add(ev);
+        }
+      }
+      assertThat(perVersionOracle).hasSize(30);
+      assertThat(framesByVersion.get(10L)).hasSize(3);
+
+      // Contract S2 transactional external sink surviving client crash & restart
+      Object s2TxLock = new Object();
+      Set<IdempotentRvvConsumer.EventDeliveryId> s2CommittedEffects = new HashSet<>();
+      AtomicInteger s2NonIdempotentCounter = new AtomicInteger();
+      AtomicInteger s2DedupSuppressedRetries = new AtomicInteger();
+      IdempotentRvvConsumer.EffectHandler transactionalSink = (ev, id) -> {
+        synchronized (s2TxLock) {
+          if (!s2CommittedEffects.add(id)) {
+            s2DedupSuppressedRetries.incrementAndGet();
+            return;
+          }
+          s2NonIdempotentCounter.incrementAndGet();
+        }
+      };
+
+      // Client session 1: process v=1..9 cleanly through file-backed WAL + S2 sink (27 effects)
+      IdempotentRvvConsumer.FileBackedDurableDeliveryStore wal1 =
+          IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+      RvvClientGate gate1 = new RvvClientGate();
+      subIds.forEach(gate1::registerSubscription);
+      IdempotentRvvConsumer consumer1 =
+          new IdempotentRvvConsumer(gate1, wal1, transactionalSink);
+      ContinuousVectorEventSink orderedSink1 =
+          consumer1.createOrderedSessionSink(0, consumer1.getActiveSessionEpoch(0));
+      for (long v = 1; v <= 9; v++) {
+        orderedSink1.onEventBatch(framesByVersion.get(v));
+      }
+      assertThat(s2NonIdempotentCounter.get()).isEqualTo(27);
+      assertThat(consumer1.getCommittedHighWaterByMember(0)).containsEntry(mP, 9L);
+
+      // Client commits ACK(9, epoch=1) on primary & backups so v=10..12 remain in all tails
+      for (MemberVM server : servers) {
+        server.invoke(() -> {
+          serverService.registerSubscriberForCheckpoint("integrated-client");
+          serverService.acknowledgeSubscriberCheckpoint("integrated-client", 0, mP, 9L, 1L);
+        });
+      }
+
+      // Now stage authentic v=10 multi-sub frame {sub-1, sub-2, sub-3} PENDING durably in WAL,
+      // apply sub-1 to the S2 transactional sink, and CRASH mid-frame BEFORE OP_APPLIED force!
+      List<ContinuousVectorEvent> frameV10 = framesByVersion.get(10L);
+      wal1.beginPendingFrame();
+      for (ContinuousVectorEvent ev : frameV10) {
+        IdempotentRvvConsumer.EventDeliveryId id =
+            IdempotentRvvConsumer.EventDeliveryId.fromEvent(ev);
+        wal1.stagePendingIntentIfAbsent(ev, id);
+        wal1.persistReceivedWatermark(ev.getSubscriptionId(), 0, mP, 10L);
+      }
+      wal1.commitPendingFrame();
+      wal1.forcePendingDurability();
+
+      ContinuousVectorEvent v10Sub1 = frameV10.stream()
+          .filter(ev -> "sub-1".equals(ev.getSubscriptionId()))
+          .findFirst().orElseThrow(AssertionError::new);
+      IdempotentRvvConsumer.EventDeliveryId v10Sub1Id =
+          IdempotentRvvConsumer.EventDeliveryId.fromEvent(v10Sub1);
+      transactionalSink.apply(v10Sub1, v10Sub1Id);
+      wal1.markEffectAppliedIfAbsent(v10Sub1Id);
+      // Crash BEFORE OP_APPLIED force!
+      wal1.simulateCrashCloseWithoutFlush();
+      assertThat(s2NonIdempotentCounter.get()).isEqualTo(28);
+
+      // Crash primary P (kill -9 / crashVM) -> backup B1 promotes!
+      alive[primaryIdx] = false;
+      cluster.crashVM(primaryIdx + 1);
+
+      await().atMost(30, TimeUnit.SECONDS).until(() -> {
+        boolean aPrim = backupAVm.invoke(() -> {
+          PartitionedRegion pr =
+              (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+          return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)
+              && serverService.getDispatcher().getTotalPromotionsHandled() >= 1L;
+        });
+        boolean bPrim = backupBVm.invoke(() -> {
+          PartitionedRegion pr =
+              (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+          return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0)
+              && serverService.getDispatcher().getTotalPromotionsHandled() >= 1L;
+        });
+        return aPrim || bPrim;
+      });
+
+      boolean aIsPromoted = backupAVm.invoke(() -> {
+        PartitionedRegion pr =
+            (PartitionedRegion) ClusterStartupRule.getCache().getRegion(REGION_NAME);
+        return pr.getDataStore().getAllLocalPrimaryBucketIds().contains(0);
+      });
+      MemberVM promotedB1 = aIsPromoted ? backupAVm : backupBVm;
+
+      // Client restarts: reopens WAL from disk, recovers v=10 (deduping sub-1 in S2 sink,
+      // applying sub-2 & sub-3), reconnects to promoted B1 in sessionEpoch=2, receives replay +
+      // covering HB(12), and verifies exact oracle == WAL == sink == ACK(12)!
+      IdempotentRvvConsumer.FileBackedDurableDeliveryStore wal2 =
+          IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+      try {
+        assertThat(wal2.getPendingIntentsOrdered()).hasSize(3);
+        assertThat(wal2.isEffectApplied(v10Sub1Id)).isFalse();
+        assertThat(wal2.getCommittedHighWaterByMember(0, subIds)).containsEntry(mP, 9L);
+
+        RvvClientGate gate2 = new RvvClientGate();
+        subIds.forEach(gate2::registerSubscription);
+        List<Long> acksEmitted = new CopyOnWriteArrayList<>();
+        IdempotentRvvConsumer consumer2 =
+            new IdempotentRvvConsumer(gate2, wal2, transactionalSink);
+        consumer2.setCheckpointAckListener((b, m, hw) -> acksEmitted.add(hw));
+
+        assertThat(consumer2.recover()).isEqualTo(3);
+        assertThat(wal2.getPendingIntentsOrdered()).isEmpty();
+        assertThat(consumer2.getCommittedHighWaterByMember(0)).containsEntry(mP, 10L);
+        assertThat(s2NonIdempotentCounter.get()).isEqualTo(30);
+        assertThat(s2DedupSuppressedRetries.get()).isEqualTo(1);
+
+        // Reconnect to promoted B1 in sessionEpoch=2 with V_client={mP: 10}, collecting replay +
+        // covering HB(12) emitted by B1!
+        long epoch2 = consumer2.advanceSessionEpoch(0);
+        assertThat(epoch2).isEqualTo(2L);
+        final Map<String, Long> reconnectHw =
+            new HashMap<>(consumer2.getCommittedHighWaterByMember(0));
+        List<ContinuousVectorEvent> reconnectWire = promotedB1.invoke(() -> {
+          List<ContinuousVectorEvent> captured = new ArrayList<>();
+          ContinuousVectorEventSink captureSink = new ContinuousVectorEventSink() {
+            @Override
+            public void onEvent(ContinuousVectorEvent event) {
+              captured.add(event);
+            }
+
+            @Override
+            public void onEventBatch(List<ContinuousVectorEvent> events) {
+              captured.addAll(events);
+            }
+          };
+          RvvMonotonicVectorDispatcher.ReconnectAdmissionResult res =
+              serverService.admitAndReplayForReconnectWithResult("integrated-client", 0,
+                  reconnectHw, epoch2, captureSink, null);
+          assertThat(res.isAdmitted()).isTrue();
+          // Verify stale delayed epoch=1 ACK(12) is strictly rejected on promoted B1!
+          long ckptAfterStale = serverService.acknowledgeSubscriberCheckpoint("integrated-client",
+              0, mP, 12L, 1L);
+          assertThat(ckptAfterStale).isEqualTo(10L);
+          assertThat(serverService.getStaleSessionAcksRejectedCount()).isEqualTo(1L);
+          return captured;
+        });
+
+        assertThat(reconnectWire).anyMatch(ev -> ev.isHeartbeat() && ev.getRegionVersion() == 12L);
+        ContinuousVectorEventSink orderedSink2 = consumer2.createOrderedSessionSink(0, epoch2);
+        for (ContinuousVectorEvent ev : reconnectWire) {
+          orderedSink2.onEvent(ev);
+        }
+
+        // Reconcile ALL 4 ORACLES:
+        // 1. Per-version oracle (30 tuples) == Committed S2 transactional sink effects (30, 0 dup)
+        assertThat(s2CommittedEffects).isEqualTo(perVersionOracle);
+        assertThat(s2NonIdempotentCounter.get()).isEqualTo(30);
+        assertThat(s2DedupSuppressedRetries.get()).isEqualTo(1);
+
+        // 2. Recovered WAL == oracle + wm=12 across all 3 subs + covering watermark=12 + 0 pending
+        assertThat(wal2.getPendingIntentsOrdered()).isEmpty();
+        assertThat(wal2.getCoveringWatermark(0, mP)).isEqualTo(12L);
+        for (IdempotentRvvConsumer.EventDeliveryId id : perVersionOracle) {
+          assertThat(wal2.isEffectApplied(id)).isTrue();
+        }
+        for (String subId : subIds) {
+          assertThat(wal2.getCommittedWatermark(subId, 0, mP)).isEqualTo(12L);
+          assertThat(gate2.getHighWaterVersion(subId, 0, mP)).isEqualTo(12L);
+        }
+
+        // 3. Final checkpoint ACK(12, epoch=2) reconciles cleanly on promoted B1 (V_ckpt=12,
+        // tail=0)
+        assertThat(consumer2.getCommittedHighWaterByMember(0)).containsEntry(mP, 12L);
+        long finalAck = acksEmitted.get(acksEmitted.size() - 1);
+        assertThat(finalAck).isEqualTo(12L);
+        long serverFinalCkpt = promotedB1.invoke(
+            () -> serverService.acknowledgeSubscriberCheckpoint("integrated-client", 0, mP,
+                finalAck, 2L));
+        assertThat(serverFinalCkpt).isEqualTo(12L);
+        assertThat(promotedB1.invoke(() -> serverService.getReplayFloorVersion(0, mP)))
+            .isEqualTo(12L);
+        assertThat(promotedB1.invoke(() -> serverService.getTailSize(0, mP))).isZero();
+      } finally {
+        wal2.close();
+      }
+    } finally {
+      Files.deleteIfExists(walPath);
+      for (int idx = 0; idx < servers.length; idx++) {
+        if (alive[idx]) {
+          servers[idx].invoke(ContinuousVectorRvvFloorImportDistributedTest::shutdownServerNode);
+        }
+      }
+    }
+  }
+
+  private static int startCanonicalMatchRpcEndpoint() throws IOException {
+    ServerSocket ss = new ServerSocket(0, 16, InetAddress.getLoopbackAddress());
+    canonicalMatchRpcServer = ss;
+    Thread rpcThread = new Thread(() -> {
+      while (!ss.isClosed()) {
+        try (Socket client = ss.accept();
+            ObjectOutputStream out = new ObjectOutputStream(client.getOutputStream())) {
+          out.flush();
+          try (ObjectInputStream in = new ObjectInputStream(client.getInputStream())) {
+            int b = in.readInt();
+            String m = in.readUTF();
+            long v = in.readLong();
+            long subGen = in.readLong();
+            int count = in.readInt();
+            List<ChordalVoronoiRouter.MatchResult> matches = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+              matches.add(new ChordalVoronoiRouter.MatchResult(in.readUTF(), in.readFloat()));
+            }
+            if (serverService != null) {
+              serverService.applyReplicatedCanonicalAdmissionMatches(b, m, v, matches, subGen);
+            }
+            out.writeUTF("OK");
+            out.flush();
+          }
+        } catch (SocketException closed) {
+          break;
+        } catch (Exception ignored) {
+        }
+      }
+    }, "canonical-match-rpc");
+    rpcThread.setDaemon(true);
+    rpcThread.start();
+    return ss.getLocalPort();
+  }
+
   private static void initializeServerNode(List<VectorSubscription> subscriptions,
       int receiverPort) throws IOException {
     RouterConfig config = RouterConfig.builder(VECTOR_DIM)
@@ -781,6 +1387,15 @@ public class ContinuousVectorRvvFloorImportDistributedTest implements Serializab
   }
 
   private static void shutdownServerNode() {
+    adversarialPrimaryPausedLatch = null;
+    adversarialReleasePrimaryLatch = null;
+    if (canonicalMatchRpcServer != null) {
+      try {
+        canonicalMatchRpcServer.close();
+      } catch (IOException ignored) {
+      }
+      canonicalMatchRpcServer = null;
+    }
     if (serverReplayExecutor != null) {
       serverReplayExecutor.shutdownNow();
       serverReplayExecutor = null;
@@ -845,12 +1460,17 @@ public class ContinuousVectorRvvFloorImportDistributedTest implements Serializab
     private final AtomicBoolean running = new AtomicBoolean(true);
 
     ClientEventReceiver(RvvClientGate gate) throws IOException {
+      this(gate, null);
+    }
+
+    ClientEventReceiver(RvvClientGate gate, List<ContinuousVectorEvent> rawCollector)
+        throws IOException {
       this.serverSocket = new ServerSocket(0, 16, InetAddress.getLoopbackAddress());
       executor.submit(() -> {
         while (running.get()) {
           try {
             Socket client = serverSocket.accept();
-            executor.submit(() -> handleConnection(client, gate));
+            executor.submit(() -> handleConnection(client, gate, rawCollector));
           } catch (SocketException e) {
             if (!running.get()) {
               break;
@@ -865,12 +1485,17 @@ public class ContinuousVectorRvvFloorImportDistributedTest implements Serializab
       return serverSocket.getLocalPort();
     }
 
-    private void handleConnection(Socket socket, RvvClientGate gate) {
+    private void handleConnection(Socket socket, RvvClientGate gate,
+        List<ContinuousVectorEvent> rawCollector) {
       try (Socket s = socket; ObjectInputStream in = new ObjectInputStream(s.getInputStream())) {
         while (running.get()) {
           Object obj = in.readObject();
           if (obj instanceof ContinuousVectorEvent) {
-            gate.tryAccept((ContinuousVectorEvent) obj);
+            ContinuousVectorEvent ev = (ContinuousVectorEvent) obj;
+            if (rawCollector != null) {
+              rawCollector.add(ev);
+            }
+            gate.tryAccept(ev);
           }
         }
       } catch (EOFException | SocketException ignored) {

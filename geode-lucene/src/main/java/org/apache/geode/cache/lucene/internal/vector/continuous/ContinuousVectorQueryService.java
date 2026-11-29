@@ -355,12 +355,49 @@ public class ContinuousVectorQueryService {
         clientHighWaterByMember, targetSink, onReplayedUnderLock);
   }
 
+  public RvvMonotonicVectorDispatcher.ReconnectAdmissionResult admitAndReplayForReconnectWithResult(
+      String subscriberId, int bucketId, Map<String, Long> clientHighWaterByMember,
+      long sessionEpoch, ContinuousVectorEventSink targetSink, Runnable onReplayedUnderLock) {
+    return dispatcher.admitAndReplayForReconnectWithResult(subscriberId, bucketId,
+        clientHighWaterByMember, sessionEpoch, targetSink, onReplayedUnderLock);
+  }
+
   /**
    * Advances server-side checkpoint {@code V_ckpt[bucketId, memberId]} and compaction floor
    * {@code V_floor[bucketId, memberId]} after client acknowledgment.
    */
   public void acknowledgeCheckpoint(int bucketId, String memberId, long ackedVersion) {
     dispatcher.acknowledgeCheckpoint(bucketId, memberId, ackedVersion);
+  }
+
+  /**
+   * Session-epoch fenced variant of {@link #acknowledgeCheckpoint(int, String, long)} rejecting
+   * delayed stale-epoch ACKs.
+   */
+  public boolean acknowledgeCheckpoint(int bucketId, String memberId, long ackedVersion,
+      long sessionEpoch) {
+    return dispatcher.acknowledgeCheckpoint(bucketId, memberId, ackedVersion, sessionEpoch);
+  }
+
+  public boolean advanceClientSessionEpoch(int bucketId, long sessionEpoch) {
+    return dispatcher.advanceClientSessionEpoch(bucketId, sessionEpoch);
+  }
+
+  public long getClientSessionEpoch(int bucketId) {
+    return dispatcher.getClientSessionEpoch(bucketId);
+  }
+
+  public boolean advanceSubscriberSessionEpoch(String subscriberId, int bucketId,
+      long sessionEpoch) {
+    return dispatcher.advanceSubscriberSessionEpoch(subscriberId, bucketId, sessionEpoch);
+  }
+
+  public long getSubscriberSessionEpoch(String subscriberId, int bucketId) {
+    return dispatcher.getSubscriberSessionEpoch(subscriberId, bucketId);
+  }
+
+  public long getStaleSessionAcksRejectedCount() {
+    return dispatcher.getStaleSessionAcksRejectedCount();
   }
 
   /**
@@ -410,9 +447,37 @@ public class ContinuousVectorQueryService {
         replicatedFloor, replicatedCheckpoint);
   }
 
+  public RvvMonotonicVectorDispatcher.LowerPinAck applyReplicatedLowerPinWithAck(int bucketId,
+      String memberId, String subscriberId, long replicatedFloor, long replicatedCheckpoint,
+      long sessionEpoch) {
+    return dispatcher.applyReplicatedLowerPinWithAck(bucketId, memberId, subscriberId,
+        replicatedFloor, replicatedCheckpoint, sessionEpoch);
+  }
+
   public void setCheckpointPinReplicator(
       RvvMonotonicVectorDispatcher.CheckpointPinReplicator replicator) {
     dispatcher.setCheckpointPinReplicator(replicator);
+  }
+
+  public void setCanonicalAdmissionMatchReplicator(
+      RvvMonotonicVectorDispatcher.CanonicalAdmissionMatchReplicator replicator) {
+    dispatcher.setCanonicalAdmissionMatchReplicator(replicator);
+  }
+
+  public boolean applyReplicatedCanonicalAdmissionMatches(int bucketId, String memberId,
+      long regionVersion, List<ChordalVoronoiRouter.MatchResult> canonicalMatches,
+      long subscriptionGeneration) {
+    return dispatcher.applyReplicatedCanonicalAdmissionMatches(bucketId, memberId, regionVersion,
+        canonicalMatches, subscriptionGeneration);
+  }
+
+  public RvvMonotonicVectorDispatcher.TailMutation getRetainedTailMutation(int bucketId,
+      String memberId, long regionVersion) {
+    return dispatcher.getRetainedTailMutation(bucketId, memberId, regionVersion);
+  }
+
+  public long getSubscriptionGeneration() {
+    return router.getSubscriptionGeneration();
   }
 
   /**
@@ -435,6 +500,12 @@ public class ContinuousVectorQueryService {
       long ackedVersion) {
     return dispatcher.acknowledgeSubscriberCheckpoint(subscriberId, bucketId, memberId,
         ackedVersion);
+  }
+
+  public long acknowledgeSubscriberCheckpoint(String subscriberId, int bucketId, String memberId,
+      long ackedVersion, long sessionEpoch) {
+    return dispatcher.acknowledgeSubscriberCheckpoint(subscriberId, bucketId, memberId,
+        ackedVersion, sessionEpoch);
   }
 
   public long getSubscriberCheckpointAck(String subscriberId, int bucketId, String memberId) {

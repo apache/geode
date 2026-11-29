@@ -38,6 +38,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -233,6 +234,18 @@ public class RvvMonotonicVectorDispatcher {
   }
 
   /**
+   * Synchronous replication hook invoked on the primary strictly BEFORE live dispatch or mutation
+   * acknowledgement to replicate the primary-authoritative canonical {@code admissionMatches} and
+   * {@code subscriptionGeneration} for {@code (bucketId, memberId, regionVersion)} to backup
+   * replicas, overwriting any speculative local backup capture under concurrent subscription churn.
+   */
+  @FunctionalInterface
+  public interface CanonicalAdmissionMatchReplicator {
+    void replicateCanonicalAdmissionMatches(int bucketId, String memberId, long regionVersion,
+        List<ChordalVoronoiRouter.MatchResult> canonicalMatches, long subscriptionGeneration);
+  }
+
+  /**
    * Synchronous replication hook invoked strictly BEFORE releasing reconnect replay batches to
    * durably replicate the lower-pinned {@code (V_floor, V_ckpt_lowered)} pair and enrolled
    * subscriber ID to backup replicas. If replication throws (e.g., primary death prior to the
@@ -254,6 +267,16 @@ public class RvvMonotonicVectorDispatcher {
       replicateFloorAndCheckpointPin(bucketId, memberId, subscriberId, replayFloor,
           checkpointVersion);
       return null;
+    }
+
+    /**
+     * Session-epoch-aware variant replicating the bumped client {@code sessionEpoch} alongside
+     * {@code (V_floor, V_ckpt_lowered)} so promoted backups also reject delayed stale-epoch ACKs.
+     */
+    default LowerPinAck replicateFloorAndCheckpointPinWithAck(int bucketId, String memberId,
+        String subscriberId, long replayFloor, long checkpointVersion, long sessionEpoch) {
+      return replicateFloorAndCheckpointPinWithAck(bucketId, memberId, subscriberId, replayFloor,
+          checkpointVersion);
     }
   }
 
@@ -345,15 +368,26 @@ public class RvvMonotonicVectorDispatcher {
     private final long timestamp;
     private final boolean nonMatchingMarker;
     private final List<ChordalVoronoiRouter.MatchResult> admissionMatches;
+    private final long subscriptionGeneration;
+    private final boolean canonicalAdmissionMatches;
 
     public TailMutation(Object key, float[] normalizedVector, int bucketId, String memberId,
         long regionVersion, int entryVersion, long timestamp) {
-      this(key, normalizedVector, bucketId, memberId, regionVersion, entryVersion, timestamp, null);
+      this(key, normalizedVector, bucketId, memberId, regionVersion, entryVersion, timestamp, null,
+          0L, false);
     }
 
     public TailMutation(Object key, float[] normalizedVector, int bucketId, String memberId,
         long regionVersion, int entryVersion, long timestamp,
         List<ChordalVoronoiRouter.MatchResult> admissionMatches) {
+      this(key, normalizedVector, bucketId, memberId, regionVersion, entryVersion, timestamp,
+          admissionMatches, 0L, false);
+    }
+
+    public TailMutation(Object key, float[] normalizedVector, int bucketId, String memberId,
+        long regionVersion, int entryVersion, long timestamp,
+        List<ChordalVoronoiRouter.MatchResult> admissionMatches, long subscriptionGeneration,
+        boolean canonicalAdmissionMatches) {
       if (memberId == null || memberId.isEmpty()) {
         throw new IllegalArgumentException("memberId must not be null or empty");
       }
@@ -372,6 +406,8 @@ public class RvvMonotonicVectorDispatcher {
       this.admissionMatches = admissionMatches == null
           ? null
           : Collections.unmodifiableList(new ArrayList<>(admissionMatches));
+      this.subscriptionGeneration = Math.max(0L, subscriptionGeneration);
+      this.canonicalAdmissionMatches = canonicalAdmissionMatches && admissionMatches != null;
     }
 
     private TailMutation(int bucketId, String memberId, long regionVersion, long timestamp) {
@@ -390,6 +426,24 @@ public class RvvMonotonicVectorDispatcher {
       this.timestamp = timestamp;
       this.nonMatchingMarker = true;
       this.admissionMatches = Collections.emptyList();
+      this.subscriptionGeneration = 0L;
+      this.canonicalAdmissionMatches = true;
+    }
+
+    /**
+     * Returns an immutable copy of this {@code TailMutation} whose speculative local match set has
+     * been overwritten by the primary-authoritative canonical match set and subscription
+     * generation.
+     */
+    TailMutation withCanonicalAdmissionMatches(
+        List<ChordalVoronoiRouter.MatchResult> canonicalMatches, long subGen) {
+      if (nonMatchingMarker) {
+        return this;
+      }
+      List<ChordalVoronoiRouter.MatchResult> safeMatches =
+          canonicalMatches == null ? Collections.emptyList() : canonicalMatches;
+      return new TailMutation(key, normalizedVector, bucketId, memberId, regionVersion,
+          entryVersion, timestamp, safeMatches, subGen, true);
     }
 
     static TailMutation nonMatchingMarker(int bucketId, String memberId, long regionVersion,
@@ -403,6 +457,14 @@ public class RvvMonotonicVectorDispatcher {
 
     public boolean hasAdmissionMatches() {
       return admissionMatches != null;
+    }
+
+    public boolean isCanonicalAdmissionMatches() {
+      return canonicalAdmissionMatches;
+    }
+
+    public long getSubscriptionGeneration() {
+      return subscriptionGeneration;
     }
 
     /**
@@ -509,11 +571,27 @@ public class RvvMonotonicVectorDispatcher {
     }
   }
 
+  private static final class CanonicalMatchRecord {
+    final List<ChordalVoronoiRouter.MatchResult> matches;
+    final long subscriptionGeneration;
+
+    CanonicalMatchRecord(List<ChordalVoronoiRouter.MatchResult> matches,
+        long subscriptionGeneration) {
+      this.matches = matches == null ? Collections.emptyList()
+          : Collections.unmodifiableList(new ArrayList<>(matches));
+      this.subscriptionGeneration = Math.max(0L, subscriptionGeneration);
+    }
+  }
+
   private static final class BucketState {
     final Map<String, TreeMap<Long, TailMutation>> tailByMember = new HashMap<>();
+    final Map<String, TreeMap<Long, CanonicalMatchRecord>> pendingCanonicalMatchesByMember =
+        new HashMap<>();
     final Map<String, Long> checkpointByMember = new HashMap<>();
     final Map<String, Long> replayFloorByMember = new HashMap<>();
     final Map<String, Map<String, Long>> subscriberAcksByMember = new HashMap<>();
+    final Map<String, Long> subscriberSessionEpochBySubscriber = new HashMap<>();
+    long currentSessionEpoch = 0L;
     final Map<String, AtomicLong> fallbackVersionByMember = new HashMap<>();
     final Map<String, Long> eventsSinceHeartbeatByMember = new HashMap<>();
     final Map<String, Long> oldestUncoveredMutationTimeMsByMember = new HashMap<>();
@@ -674,14 +752,33 @@ public class RvvMonotonicVectorDispatcher {
       if (mutation.regionVersion <= floor) {
         return Collections.emptyList();
       }
+      TreeMap<Long, CanonicalMatchRecord> pendingCanonical =
+          pendingCanonicalMatchesByMember.get(mutation.memberId);
+      if (pendingCanonical != null && !mutation.isCanonicalAdmissionMatches()
+          && !mutation.isNonMatchingMarker()) {
+        CanonicalMatchRecord canonical = pendingCanonical.remove(mutation.regionVersion);
+        if (canonical != null) {
+          mutation = mutation.withCanonicalAdmissionMatches(canonical.matches,
+              canonical.subscriptionGeneration);
+        }
+      }
       TreeMap<Long, TailMutation> stream =
           tailByMember.computeIfAbsent(mutation.memberId, ignored -> new TreeMap<>());
-      stream.putIfAbsent(mutation.regionVersion, mutation);
+      TailMutation existing = stream.get(mutation.regionVersion);
+      if (existing == null) {
+        stream.put(mutation.regionVersion, mutation);
+      } else if (!existing.isCanonicalAdmissionMatches()
+          && mutation.isCanonicalAdmissionMatches()) {
+        stream.put(mutation.regionVersion, mutation);
+      }
       List<Long> evictedVersions = null;
       while (stream.size() > maxTailPerStream) {
         Map.Entry<Long, TailMutation> evicted = stream.pollFirstEntry();
         if (evicted != null) {
           replayFloorByMember.merge(mutation.memberId, evicted.getKey(), Math::max);
+          if (pendingCanonical != null) {
+            pendingCanonical.headMap(evicted.getKey(), true).clear();
+          }
           if (evictedVersions == null) {
             evictedVersions = new ArrayList<>(2);
           }
@@ -689,6 +786,47 @@ public class RvvMonotonicVectorDispatcher {
         }
       }
       return evictedVersions == null ? Collections.emptyList() : evictedVersions;
+    }
+
+    synchronized boolean applyCanonicalAdmissionMatches(String memberId, long regionVersion,
+        List<ChordalVoronoiRouter.MatchResult> canonicalMatches, long subscriptionGeneration) {
+      long floor = replayFloorByMember.getOrDefault(memberId, 0L);
+      if (regionVersion <= floor) {
+        return false;
+      }
+      List<ChordalVoronoiRouter.MatchResult> safeMatches = canonicalMatches == null
+          ? Collections.emptyList()
+          : Collections.unmodifiableList(new ArrayList<>(canonicalMatches));
+      boolean updatedInPlace = false;
+      TreeMap<Long, TailMutation> stream = tailByMember.get(memberId);
+      if (stream != null) {
+        TailMutation existing = stream.get(regionVersion);
+        if (existing != null) {
+          stream.put(regionVersion,
+              existing.withCanonicalAdmissionMatches(safeMatches, subscriptionGeneration));
+          updatedInPlace = true;
+        }
+      }
+      TreeMap<Long, TailMutation> held = holdbackByMember.get(memberId);
+      if (held != null) {
+        TailMutation existingHeld = held.get(regionVersion);
+        if (existingHeld != null) {
+          held.put(regionVersion,
+              existingHeld.withCanonicalAdmissionMatches(safeMatches, subscriptionGeneration));
+          updatedInPlace = true;
+        }
+      }
+      if (!updatedInPlace) {
+        pendingCanonicalMatchesByMember
+            .computeIfAbsent(memberId, ignored -> new TreeMap<>())
+            .put(regionVersion, new CanonicalMatchRecord(safeMatches, subscriptionGeneration));
+      }
+      return updatedInPlace;
+    }
+
+    synchronized TailMutation getTailMutation(String memberId, long regionVersion) {
+      TreeMap<Long, TailMutation> stream = tailByMember.get(memberId);
+      return stream == null ? null : stream.get(regionVersion);
     }
 
     synchronized long nextFallbackVersion(String memberId) {
@@ -791,6 +929,69 @@ public class RvvMonotonicVectorDispatcher {
       return replay;
     }
 
+    synchronized boolean advanceSessionEpoch(long sessionEpoch) {
+      if (sessionEpoch <= 0L || sessionEpoch < currentSessionEpoch) {
+        return false;
+      }
+      currentSessionEpoch = sessionEpoch;
+      return true;
+    }
+
+    synchronized long getCurrentSessionEpoch() {
+      return currentSessionEpoch;
+    }
+
+    synchronized boolean advanceSubscriberSessionEpoch(String subscriberId, long sessionEpoch) {
+      if (subscriberId == null || subscriberId.isEmpty() || sessionEpoch <= 0L) {
+        return false;
+      }
+      long current = subscriberSessionEpochBySubscriber.getOrDefault(subscriberId, 0L);
+      if (sessionEpoch < current) {
+        return false;
+      }
+      subscriberSessionEpochBySubscriber.put(subscriberId, sessionEpoch);
+      return true;
+    }
+
+    synchronized long getSubscriberSessionEpoch(String subscriberId) {
+      if (subscriberId == null || subscriberId.isEmpty()) {
+        return 0L;
+      }
+      return subscriberSessionEpochBySubscriber.getOrDefault(subscriberId, 0L);
+    }
+
+    synchronized boolean advanceCheckpointWithEpoch(String memberId, long ackedVersion,
+        long sessionEpoch) {
+      if (sessionEpoch > 0L) {
+        if (sessionEpoch < currentSessionEpoch) {
+          return false;
+        }
+        if (sessionEpoch > currentSessionEpoch) {
+          currentSessionEpoch = sessionEpoch;
+        }
+      }
+      advanceCheckpoint(memberId, ackedVersion);
+      return true;
+    }
+
+    synchronized boolean recordSubscriberAckWithEpoch(String subscriberId, String memberId,
+        long ackedVersion, long sessionEpoch, Set<String> healthySubscribers,
+        long[] resultingCkptOut) {
+      if (sessionEpoch > 0L) {
+        long currentSubEpoch = subscriberSessionEpochBySubscriber.getOrDefault(subscriberId, 0L);
+        if (sessionEpoch < currentSubEpoch) {
+          resultingCkptOut[0] = checkpointByMember.getOrDefault(memberId, 0L);
+          return false;
+        }
+        if (sessionEpoch > currentSubEpoch) {
+          subscriberSessionEpochBySubscriber.put(subscriberId, sessionEpoch);
+        }
+      }
+      resultingCkptOut[0] = recordSubscriberAck(subscriberId, memberId, ackedVersion,
+          healthySubscribers);
+      return true;
+    }
+
     synchronized void advanceCheckpoint(String memberId, long ackedVersion) {
       long prevCkpt = checkpointByMember.getOrDefault(memberId, 0L);
       long prevFloor = replayFloorByMember.getOrDefault(memberId, 0L);
@@ -805,6 +1006,11 @@ public class RvvMonotonicVectorDispatcher {
         TreeMap<Long, TailMutation> stream = tailByMember.get(memberId);
         if (stream != null) {
           stream.headMap(ackedVersion, true).clear();
+        }
+        TreeMap<Long, CanonicalMatchRecord> pendingCanonical =
+            pendingCanonicalMatchesByMember.get(memberId);
+        if (pendingCanonical != null) {
+          pendingCanonical.headMap(ackedVersion, true).clear();
         }
       }
       long lastDispatched = lastDispatchedVersionByMember.getOrDefault(memberId, 0L);
@@ -879,6 +1085,11 @@ public class RvvMonotonicVectorDispatcher {
         TreeMap<Long, TailMutation> stream = tailByMember.get(memberId);
         if (stream != null) {
           stream.headMap(targetFloor, true).clear();
+        }
+        TreeMap<Long, CanonicalMatchRecord> pendingCanonical =
+            pendingCanonicalMatchesByMember.get(memberId);
+        if (pendingCanonical != null) {
+          pendingCanonical.headMap(targetFloor, true).clear();
         }
       }
     }
@@ -1063,6 +1274,9 @@ public class RvvMonotonicVectorDispatcher {
   private final AtomicLong totalIdleHeartbeatsFlushed = new AtomicLong();
   private final AtomicLong totalHoldbackBufferedCount = new AtomicLong();
   private final AtomicLong totalNonMatchingVersionsObserved = new AtomicLong();
+  private final AtomicLong staleSessionAcksRejectedCount = new AtomicLong();
+  private final AtomicLong canonicalAdmissionMatchesReplicatedCount = new AtomicLong();
+  private final AtomicLong canonicalAdmissionMatchesAppliedCount = new AtomicLong();
   private final Object idleSchedulerLock = new Object();
   private volatile Executor dispatchExecutor;
   private volatile int heartbeatIntervalEvents;
@@ -1070,7 +1284,9 @@ public class RvvMonotonicVectorDispatcher {
   private volatile int maxHoldbackGap = DEFAULT_MAX_HOLDBACK_GAP;
   private volatile long maxHoldbackAgeMillis = DEFAULT_MAX_HOLDBACK_AGE_MILLIS;
   private volatile CheckpointPinReplicator checkpointPinReplicator;
+  private volatile CanonicalAdmissionMatchReplicator canonicalAdmissionMatchReplicator;
   private volatile Consumer<ReconnectAdmissionResult> afterLowerPinAckBeforeDispatchHookForTest;
+  private volatile BiConsumer<Integer, Long> beforePrimaryAdmissionRouteHookForTest;
   private ScheduledExecutorService idleHeartbeatScheduler;
 
   public RvvMonotonicVectorDispatcher(ChordalVoronoiRouter router) {
@@ -1411,6 +1627,63 @@ public class RvvMonotonicVectorDispatcher {
   }
 
   /**
+   * Configures a synchronous replication callback invoked on the primary strictly BEFORE live
+   * dispatch or acknowledgement to replicate the primary-authoritative canonical
+   * {@code admissionMatches} and {@code subscriptionGeneration} to all backup replicas.
+   */
+  public void setCanonicalAdmissionMatchReplicator(
+      CanonicalAdmissionMatchReplicator replicator) {
+    this.canonicalAdmissionMatchReplicator = replicator;
+  }
+
+  public CanonicalAdmissionMatchReplicator getCanonicalAdmissionMatchReplicator() {
+    return canonicalAdmissionMatchReplicator;
+  }
+
+  /**
+   * Applies a primary-authoritative canonical {@code admissionMatches} set and
+   * {@code subscriptionGeneration} onto this replica's {@code TailMutation} for
+   * {@code (bucketId, memberId, regionVersion)}, overwriting any speculative local backup capture
+   * (or staging it for immediate attachment if this replica's bucket mutation arrives after
+   * canonical match replication).
+   *
+   * @return {@code true} if an already-buffered {@link TailMutation} was updated in place, or
+   *         {@code false} if buffered for attachment on arrival (or already below {@code V_floor}).
+   */
+  public boolean applyReplicatedCanonicalAdmissionMatches(int bucketId, String memberId,
+      long regionVersion, List<ChordalVoronoiRouter.MatchResult> canonicalMatches,
+      long subscriptionGeneration) {
+    if (memberId == null || memberId.isEmpty() || regionVersion <= 0L) {
+      return false;
+    }
+    canonicalAdmissionMatchesAppliedCount.incrementAndGet();
+    BucketState state = bucketStates.computeIfAbsent(bucketId, ignored -> new BucketState());
+    return state.applyCanonicalAdmissionMatches(memberId, regionVersion, canonicalMatches,
+        subscriptionGeneration);
+  }
+
+  /**
+   * Returns the retained {@link TailMutation} for {@code (bucketId, memberId, regionVersion)}, or
+   * {@code null} if absent or compacted.
+   */
+  public TailMutation getRetainedTailMutation(int bucketId, String memberId, long regionVersion) {
+    if (memberId == null || memberId.isEmpty() || regionVersion <= 0L) {
+      return null;
+    }
+    BucketState state = bucketStates.get(bucketId);
+    return state == null ? null : state.getTailMutation(memberId, regionVersion);
+  }
+
+  /**
+   * Test seam invoked on the primary strictly BEFORE {@code router.routeNormalizedWithGeneration}
+   * computes the canonical match set, enabling deterministic scheduling of subscription churn
+   * between backup entry capture and primary admission capture.
+   */
+  public void setBeforePrimaryAdmissionRouteHookForTest(BiConsumer<Integer, Long> hook) {
+    this.beforePrimaryAdmissionRouteHookForTest = hook;
+  }
+
+  /**
    * Test seam invoked strictly AFTER synchronous lower-pin ACK completes across backups (and
    * {@code V_enq_dur} is computed) and strictly BEFORE any replay batch is dispatched, enabling
    * deterministic verification of post-pin-ACK, pre-dispatch primary failure.
@@ -1424,12 +1697,15 @@ public class RvvMonotonicVectorDispatcher {
    * Handles a bucket mutation on either a primary or secondary replica.
    *
    * <p>
-   * Both primaries and secondaries compute the immutable admission match set
-   * ({@link ChordalVoronoiRouter#routeNormalized(float[])}) under the router's linearizable read
-   * lock at admission time and store it in the bucket's replayable delta tail buffer
-   * ({@link TailMutation}). Only primaries emit {@link ContinuousVectorEvent} notifications
-   * immediately. A mutation acknowledgement guarantees that an acknowledged version {@code v + 1}
-   * is shadow-buffered on all promotable replicas (NOT contiguous enqueue while an earlier version
+   * Primaries compute the authoritative canonical admission match set and
+   * {@code subscriptionGeneration} via
+   * {@link ChordalVoronoiRouter#routeNormalizedWithGeneration(float[])} and synchronously
+   * replicate them to backup replicas via {@link CanonicalAdmissionMatchReplicator} strictly BEFORE
+   * dispatch or mutation acknowledgement, overwriting any speculative local backup capture so every
+   * eligible successor holds the exact same canonical match set for every version in the durable
+   * replay prefix. Only primaries emit {@link ContinuousVectorEvent} notifications immediately. A
+   * mutation acknowledgement guarantees that an acknowledged version {@code v + 1} is
+   * shadow-buffered on all promotable replicas (NOT contiguous enqueue while an earlier version
    * {@code v} is transiently missing): while {@code v} is open, {@code v + 1} remains held above
    * {@code V_enq = v - 1} until {@code v} arrives ({@code < T_gap}), at which point {@code v} and
    * {@code v + 1} drain contiguously in strict ascending order into live dispatch (both without
@@ -1443,7 +1719,6 @@ public class RvvMonotonicVectorDispatcher {
       throw new IllegalArgumentException("memberId must not be null or empty");
     }
     float[] normalized = VectorSubscription.normalize(embedding);
-    List<ChordalVoronoiRouter.MatchResult> admissionMatches = router.routeNormalized(normalized);
     BucketState state = bucketStates.computeIfAbsent(bucketId, ignored -> new BucketState());
 
     long effectiveVersion;
@@ -1454,8 +1729,29 @@ public class RvvMonotonicVectorDispatcher {
       effectiveVersion = state.nextFallbackVersion(memberId);
     }
 
+    if (isPrimary) {
+      BiConsumer<Integer, Long> preRouteHook = this.beforePrimaryAdmissionRouteHookForTest;
+      if (preRouteHook != null) {
+        preRouteHook.accept(bucketId, effectiveVersion);
+      }
+    }
+
+    ChordalVoronoiRouter.RoutingDecision decision =
+        router.routeNormalizedWithGeneration(normalized);
+    List<ChordalVoronoiRouter.MatchResult> admissionMatches = decision.getMatches();
+    long subGen = decision.getSubscriptionGeneration();
+
+    if (isPrimary) {
+      CanonicalAdmissionMatchReplicator matchReplicator = this.canonicalAdmissionMatchReplicator;
+      if (matchReplicator != null) {
+        matchReplicator.replicateCanonicalAdmissionMatches(bucketId, memberId, effectiveVersion,
+            admissionMatches, subGen);
+        canonicalAdmissionMatchesReplicatedCount.incrementAndGet();
+      }
+    }
+
     TailMutation mutation = new TailMutation(key, normalized, bucketId, memberId, effectiveVersion,
-        entryVersion, System.currentTimeMillis(), admissionMatches);
+        entryVersion, System.currentTimeMillis(), admissionMatches, subGen, isPrimary);
 
     List<TailOverflowRecord> overflows = null;
     List<HoldbackGapRecord> gapRecords = null;
@@ -1824,6 +2120,22 @@ public class RvvMonotonicVectorDispatcher {
   public ReconnectAdmissionResult admitAndReplayForReconnectWithResult(String subscriberId,
       int bucketId, Map<String, Long> clientHighWaterByMember, ContinuousVectorEventSink targetSink,
       Runnable onReplayedUnderLock) {
+    return admitAndReplayForReconnectWithResult(subscriberId, bucketId, clientHighWaterByMember,
+        0L, targetSink, onReplayedUnderLock);
+  }
+
+  /**
+   * Session-epoch fenced variant of {@link #admitAndReplayForReconnectWithResult}: validates and
+   * atomically advances the server's tracked client {@code sessionEpoch} (for {@code subscriberId}
+   * on {@code bucketId}, or the bucket-wide single-client epoch when {@code subscriberId} is empty)
+   * under {@code (subscriberRegistryLock, state)} strictly before releasing reconnect replay so
+   * delayed ACKs carrying a stale {@code sessionEpoch < currentClientSessionEpoch} from a prior
+   * session are deterministically rejected and can never advance {@code V_ckpt} past a lower-pinned
+   * watermark.
+   */
+  public ReconnectAdmissionResult admitAndReplayForReconnectWithResult(String subscriberId,
+      int bucketId, Map<String, Long> clientHighWaterByMember, long sessionEpoch,
+      ContinuousVectorEventSink targetSink, Runnable onReplayedUnderLock) {
     totalReconnectReplaysHandled.incrementAndGet();
     List<ContinuousVectorEvent> emitted = new ArrayList<>();
     List<ReplayFloorViolationRecord> floorViolations = new ArrayList<>();
@@ -1832,6 +2144,16 @@ public class RvvMonotonicVectorDispatcher {
     synchronized (subscriberRegistryLock) {
       BucketState state = bucketStates.computeIfAbsent(bucketId, ignored -> new BucketState());
       synchronized (state) {
+        if (sessionEpoch > 0L) {
+          boolean staleEpoch = (subscriberId != null && !subscriberId.isEmpty())
+              ? sessionEpoch < state.getSubscriberSessionEpoch(subscriberId)
+              : sessionEpoch < state.getCurrentSessionEpoch();
+          if (staleEpoch) {
+            staleSessionAcksRejectedCount.incrementAndGet();
+            return new ReconnectAdmissionResult(false, Collections.emptyList(),
+                Collections.emptyMap(), Collections.emptyMap());
+          }
+        }
         Set<String> trackedMembers = new HashSet<>(state.tailByMember.keySet());
         trackedMembers.addAll(state.replayFloorByMember.keySet());
         if (clientHighWaterByMember != null) {
@@ -1868,7 +2190,7 @@ public class RvvMonotonicVectorDispatcher {
                 long pinnedCkpt = Math.max(floor, Math.min(prevCkpt, clientHw));
                 try {
                   LowerPinAck ack = replicator.replicateFloorAndCheckpointPinWithAck(bucketId,
-                      memberId, subscriberId, floor, pinnedCkpt);
+                      memberId, subscriberId, floor, pinnedCkpt, sessionEpoch);
                   if (ack != null) {
                     if (minBackupEnqByMember == null) {
                       minBackupEnqByMember = new HashMap<>();
@@ -1887,6 +2209,9 @@ public class RvvMonotonicVectorDispatcher {
             }
             if (floorViolations.isEmpty()) {
               registeredCheckpointSubscribers.add(subscriberId);
+              if (sessionEpoch > 0L) {
+                state.advanceSubscriberSessionEpoch(subscriberId, sessionEpoch);
+              }
               Set<String> healthy =
                   Collections.unmodifiableSet(new HashSet<>(registeredCheckpointSubscribers));
               for (String memberId : sortedMembers) {
@@ -1901,6 +2226,8 @@ public class RvvMonotonicVectorDispatcher {
                     enforceContiguousVersions);
               }
             }
+          } else if (sessionEpoch > 0L) {
+            state.advanceSessionEpoch(sessionEpoch);
           }
           if (floorViolations.isEmpty()) {
             for (String memberId : sortedMembers) {
@@ -2132,6 +2459,66 @@ public class RvvMonotonicVectorDispatcher {
   }
 
   /**
+   * Session-epoch fenced variant of {@link #acknowledgeCheckpoint(int, String, long)}: strictly
+   * rejects/ignores any delayed ACK carrying {@code sessionEpoch < currentClientSessionEpoch} on
+   * {@code bucketId} (e.g., arriving after a reconnect/lower-pin bumped the client session epoch)
+   * so stale ACKs can never advance {@code V_ckpt} or compact past a lower-pinned watermark.
+   *
+   * @return {@code true} if the ACK epoch was current and applied, or {@code false} if rejected as
+   *         stale.
+   */
+  public boolean acknowledgeCheckpoint(int bucketId, String memberId, long ackedVersion,
+      long sessionEpoch) {
+    if (memberId == null || memberId.isEmpty() || ackedVersion <= 0L) {
+      return false;
+    }
+    if (sessionEpoch <= 0L) {
+      throw new IllegalArgumentException("sessionEpoch must be > 0, got: " + sessionEpoch);
+    }
+    BucketState state = bucketStates.computeIfAbsent(bucketId, ignored -> new BucketState());
+    boolean accepted = state.advanceCheckpointWithEpoch(memberId, ackedVersion, sessionEpoch);
+    if (!accepted) {
+      staleSessionAcksRejectedCount.incrementAndGet();
+    }
+    return accepted;
+  }
+
+  /**
+   * Advances the server-side single-client session epoch fence for {@code bucketId} monotonically.
+   * Any subsequent {@link #acknowledgeCheckpoint(int, String, long, long)} with a smaller epoch is
+   * deterministically rejected.
+   */
+  public boolean advanceClientSessionEpoch(int bucketId, long sessionEpoch) {
+    if (sessionEpoch <= 0L) {
+      throw new IllegalArgumentException("sessionEpoch must be > 0, got: " + sessionEpoch);
+    }
+    BucketState state = bucketStates.computeIfAbsent(bucketId, ignored -> new BucketState());
+    return state.advanceSessionEpoch(sessionEpoch);
+  }
+
+  public long getClientSessionEpoch(int bucketId) {
+    BucketState state = bucketStates.get(bucketId);
+    return state == null ? 0L : state.getCurrentSessionEpoch();
+  }
+
+  public boolean advanceSubscriberSessionEpoch(String subscriberId, int bucketId,
+      long sessionEpoch) {
+    if (subscriberId == null || subscriberId.isEmpty()) {
+      throw new IllegalArgumentException("subscriberId must not be null or empty");
+    }
+    if (sessionEpoch <= 0L) {
+      throw new IllegalArgumentException("sessionEpoch must be > 0, got: " + sessionEpoch);
+    }
+    BucketState state = bucketStates.computeIfAbsent(bucketId, ignored -> new BucketState());
+    return state.advanceSubscriberSessionEpoch(subscriberId, sessionEpoch);
+  }
+
+  public long getSubscriberSessionEpoch(String subscriberId, int bucketId) {
+    BucketState state = bucketStates.get(bucketId);
+    return state == null ? 0L : state.getSubscriberSessionEpoch(subscriberId);
+  }
+
+  /**
    * Advances logical replicated checkpoint {@code V_ckpt[bucketId, memberId]} monotonically without
    * yet compacting tail entries in {@code (V_floor[b, m], V_ckpt[b, m]]} (preserving the joint
    * invariant {@code V_floor <= V_ckpt} so returning subscribers with
@@ -2280,6 +2667,17 @@ public class RvvMonotonicVectorDispatcher {
    */
   public LowerPinAck applyReplicatedLowerPinWithAck(int bucketId, String memberId,
       String subscriberId, long replicatedFloor, long replicatedCheckpoint) {
+    return applyReplicatedLowerPinWithAck(bucketId, memberId, subscriberId, replicatedFloor,
+        replicatedCheckpoint, 0L);
+  }
+
+  /**
+   * Session-epoch-aware variant of {@link #applyReplicatedLowerPinWithAck} that also replicates the
+   * client's bumped {@code sessionEpoch} onto this backup replica so delayed stale-epoch ACKs
+   * arriving after backup promotion are strictly rejected.
+   */
+  public LowerPinAck applyReplicatedLowerPinWithAck(int bucketId, String memberId,
+      String subscriberId, long replicatedFloor, long replicatedCheckpoint, long sessionEpoch) {
     if (memberId == null || memberId.isEmpty()) {
       return new LowerPinAck(bucketId, "", 0L, 0L);
     }
@@ -2305,6 +2703,11 @@ public class RvvMonotonicVectorDispatcher {
           registeredCheckpointSubscribers.add(subscriberId);
           clearSubscriberResyncRequired(subscriberId, bucketId, memberId);
           state.pinSubscriberAckForAdmission(subscriberId, memberId, targetCkpt);
+          if (sessionEpoch > 0L) {
+            state.advanceSubscriberSessionEpoch(subscriberId, sessionEpoch);
+          }
+        } else if (sessionEpoch > 0L) {
+          state.advanceSessionEpoch(sessionEpoch);
         }
         state.pinCheckpointForAdmittedSubscriber(memberId, targetCkpt);
         state.ensureUncoveredHeartbeatTimerInitialized(memberId, nowMs, enforceContiguousVersions);
@@ -2411,6 +2814,46 @@ public class RvvMonotonicVectorDispatcher {
           Collections.unmodifiableSet(new HashSet<>(registeredCheckpointSubscribers));
       BucketState state = bucketStates.computeIfAbsent(bucketId, ignored -> new BucketState());
       return state.recordSubscriberAck(subscriberId, memberId, ackedVersion, healthy);
+    }
+  }
+
+  /**
+   * Session-epoch fenced variant of
+   * {@link #acknowledgeSubscriberCheckpoint(String, int, String, long)}: strictly rejects/ignores
+   * any delayed ACK carrying {@code sessionEpoch < currentSubscriberSessionEpoch} so stale ACKs
+   * arriving after reconnect/lower-pin can never advance {@code V_ckpt} past a lower-pinned
+   * watermark.
+   *
+   * @return resulting {@code V_ckpt[bucketId, memberId]} (unchanged when rejected as stale).
+   */
+  public long acknowledgeSubscriberCheckpoint(String subscriberId, int bucketId, String memberId,
+      long ackedVersion, long sessionEpoch) {
+    if (subscriberId == null || subscriberId.isEmpty()) {
+      throw new IllegalArgumentException("subscriberId must not be null or empty");
+    }
+    if (sessionEpoch <= 0L) {
+      throw new IllegalArgumentException("sessionEpoch must be > 0, got: " + sessionEpoch);
+    }
+    if (memberId == null || memberId.isEmpty() || ackedVersion <= 0L) {
+      return getCheckpointVersion(bucketId, memberId);
+    }
+    synchronized (subscriberRegistryLock) {
+      BucketState state = bucketStates.computeIfAbsent(bucketId, ignored -> new BucketState());
+      long[] resultingCkpt = new long[1];
+      synchronized (state) {
+        if (sessionEpoch < state.getSubscriberSessionEpoch(subscriberId)) {
+          staleSessionAcksRejectedCount.incrementAndGet();
+          return state.getCheckpoint(memberId);
+        }
+        registeredCheckpointSubscribers.add(subscriberId);
+        Set<String> healthy =
+            Collections.unmodifiableSet(new HashSet<>(registeredCheckpointSubscribers));
+        if (!state.recordSubscriberAckWithEpoch(subscriberId, memberId, ackedVersion, sessionEpoch,
+            healthy, resultingCkpt)) {
+          staleSessionAcksRejectedCount.incrementAndGet();
+        }
+        return resultingCkpt[0];
+      }
     }
   }
 
@@ -3146,6 +3589,18 @@ public class RvvMonotonicVectorDispatcher {
 
   public long getReplayFloorResyncCount() {
     return replayFloorResyncCount.get();
+  }
+
+  public long getStaleSessionAcksRejectedCount() {
+    return staleSessionAcksRejectedCount.get();
+  }
+
+  public long getCanonicalAdmissionMatchesReplicatedCount() {
+    return canonicalAdmissionMatchesReplicatedCount.get();
+  }
+
+  public long getCanonicalAdmissionMatchesAppliedCount() {
+    return canonicalAdmissionMatchesAppliedCount.get();
   }
 
   /**

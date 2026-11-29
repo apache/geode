@@ -1494,6 +1494,113 @@ public class ChordalVoronoiRouterTest {
     }
   }
 
+  @Test
+  public void survivalLatchClearsAtLowerSwitchThresholdResetsProbeOnChurnAndRejectsStaleReprobeRebuild() {
+    int dim = 64;
+    Random rng = new Random(20261230L);
+    float[] anchorA = new float[dim];
+    anchorA[0] = 1.0f;
+    float[] anchorNew = new float[dim];
+    anchorNew[1] = 1.0f;
+    float[] orthogonalNonMatch = new float[dim];
+    orthogonalNonMatch[2] = 1.0f;
+
+    RouterConfig cfg = RouterConfig.builder(dim)
+        .numClusters(8)
+        .expectedSurvivalFraction(0.15d)
+        .hysteresisDelta(0.10d)
+        .maxVoronoiSurvivalRate(0.70d)
+        .survivalGuardMinSamples(16)
+        .survivalGuardReprobeInterval(8)
+        .survivalGuardRecoveryMargin(0.10d)
+        .randomSeed(20261230L)
+        .build();
+    ChordalVoronoiRouter router = new ChordalVoronoiRouter(cfg);
+    int mDown = router.getLowerSwitchThreshold();
+    int mUp = router.getUpperSwitchThreshold();
+    assertThat(mDown).isGreaterThan(0);
+
+    List<VectorSubscription> subs = new ArrayList<>(mUp + 24);
+    for (int i = 0; i < mUp + 24; i++) {
+      subs.add(new VectorSubscription("alg2-sub-" + i, perturbVector(rng, anchorA, 0.04f), 0.70f));
+    }
+    router.addSubscriptions(subs);
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.CHORDAL_VORONOI);
+
+    // 1. Trip survival guard into FLAT_SIMD latch
+    for (int i = 0; i < 64 && !router.isSurvivalGuardTripped(); i++) {
+      router.route(anchorA);
+    }
+    assertThat(router.isSurvivalGuardTripped()).isTrue();
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.FLAT_SIMD);
+
+    // 2. Probe sample/counter reset on subscription churn while latched in FLAT_SIMD:
+    // accumulate partial probe burst (8 interval routes + 5 burst samples < 16)
+    for (int i = 0; i < 12; i++) {
+      router.route(orthogonalNonMatch);
+    }
+    assertThat(router.getProbeBurstCollectedForTest()).isGreaterThan(0);
+    assertThat(router.getFlatRoutesSinceLastProbeForTest()).isGreaterThanOrEqualTo(8L);
+    long subGenBeforeChurn = router.getSubscriptionGeneration();
+    long snapGenBeforeChurn = router.getSnapshotGeneration();
+    router.addSubscription(new VectorSubscription("alg2-churn-extra", anchorNew, 0.90f));
+    assertThat(router.getSubscriptionGeneration()).isGreaterThan(subGenBeforeChurn);
+    assertThat(router.getSnapshotGeneration()).isGreaterThan(snapGenBeforeChurn);
+    assertThat(router.getProbeBurstCollectedForTest()).isZero();
+    assertThat(router.getFlatRoutesSinceLastProbeForTest()).isZero();
+
+    // 3. Stale re-probe rebuild generation guard under writeLock: pause right after probe burst
+    // decides recovery on snapGen G, mutate subscriptions to G+1, and verify stale rebuild is
+    // rejected without overwriting the newer subscription snapshot!
+    long[] hookFiredCount = new long[] {0L};
+    router.beforeRecoveryLockHookForTest = () -> {
+      hookFiredCount[0]++;
+      // Concurrent subscription add advances subscriptionGeneration & snapshotGeneration
+      router.addSubscription(new VectorSubscription("alg2-concurrent-winner", anchorNew, 0.95f));
+    };
+    try {
+      // Trigger one full probe burst (reprobeInterval=8 + 15 more = 23 routes)
+      for (int i = 0; i < 24 && hookFiredCount[0] == 0L; i++) {
+        router.route(orthogonalNonMatch);
+      }
+    } finally {
+      router.beforeRecoveryLockHookForTest = null;
+    }
+    assertThat(hookFiredCount[0]).isEqualTo(1L);
+    // Stale recovery was rejected by generation guard; newer subscription is intact!
+    assertThat(router.getSurvivalGuardRecoveryCount()).isZero();
+    assertThat(router.isSurvivalGuardTripped()).isTrue();
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.FLAT_SIMD);
+    assertThat(router.route(anchorNew))
+        .extracting(ChordalVoronoiRouter.MatchResult::getSubscriptionId)
+        .contains("alg2-concurrent-winner", "alg2-churn-extra");
+
+    // 4. Latch clearing at M <= M_down: shrink subscriptions to mDown -> latch clears cleanly and
+    // subsequent growth >= M_up automatically re-enters CHORDAL_VORONOI!
+    List<String> currentIds = new ArrayList<>(router.getSubscriptionIds());
+    int toRemove = currentIds.size() - mDown;
+    for (int i = 0; i < toRemove; i++) {
+      assertThat(router.removeSubscription(currentIds.get(i))).isTrue();
+    }
+    assertThat(router.getSubscriptionCount()).isEqualTo(mDown);
+    assertThat(router.isSurvivalGuardTripped()).isFalse();
+    assertThat(router.getObservedSurvivalRate()).isZero();
+    assertThat(router.getProbeBurstCollectedForTest()).isZero();
+    assertThat(router.getFlatRoutesSinceLastProbeForTest()).isZero();
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.FLAT_SIMD);
+
+    // Re-growing >= M_up now transitions cleanly back into CHORDAL_VORONOI
+    List<VectorSubscription> regrowth = new ArrayList<>();
+    for (int i = 0; i < (mUp - mDown) + 8; i++) {
+      regrowth.add(new VectorSubscription("alg2-regrow-" + i, perturbVector(rng, anchorA, 0.04f),
+          0.75f));
+    }
+    router.addSubscriptions(regrowth);
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.CHORDAL_VORONOI);
+    assertThat(router.isSurvivalGuardTripped()).isFalse();
+    assertThat(router.verifyAgainstBruteForce(anchorA).isExactMatch()).isTrue();
+  }
+
   private static float[] randomUnitVector(Random rng, int dim) {
     float[] v = new float[dim];
     for (int i = 0; i < dim; i++) {

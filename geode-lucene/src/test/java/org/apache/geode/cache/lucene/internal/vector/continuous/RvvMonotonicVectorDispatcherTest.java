@@ -21,6 +21,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -6398,6 +6399,409 @@ public class RvvMonotonicVectorDispatcherTest {
     } finally {
       Files.deleteIfExists(walPath);
     }
+  }
+
+  /**
+   * R1 M4 + R2 M3 JUnit test: exercises the exact adversarial schedule where backup captures
+   * speculative local matches under generation {@code g0}, subscription add AND remove commit on
+   * both replicas strictly between backup capture and primary capture ({@code g1}), primary
+   * replicates its authoritative canonical match set (and {@code g1}) to backup BEFORE
+   * dispatch/ACK and crashes, and promoted backup replays the EXACT primary-authoritative match
+   * set. Also verifies reverse arrival order (canonical arrives before backup local capture).
+   */
+  @Test
+  public void canonicalAdmissionMatchSetReplicatesFromPrimaryToBackupUnderAdversarialChurnSchedule() {
+    float[] q = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+    ContinuousVectorQueryService primary = new ContinuousVectorQueryService(4);
+    ContinuousVectorQueryService backup = new ContinuousVectorQueryService(4);
+
+    // Wire synchronous primary -> backup canonical match replication BEFORE dispatch/ACK
+    primary.setCanonicalAdmissionMatchReplicator(
+        (b, m, v, canonicalMatches, subGen) -> backup.applyReplicatedCanonicalAdmissionMatches(
+            b, m, v, canonicalMatches, subGen));
+
+    // Initial generation g0: {sub-persist, sub-old} on both replicas
+    for (ContinuousVectorQueryService node : new ContinuousVectorQueryService[] {primary, backup}) {
+      node.registerSubscription("sub-persist", q, 0.90f);
+      node.registerSubscription("sub-old", q, 0.90f);
+    }
+    long g0 = primary.getSubscriptionGeneration();
+
+    // Version 1 admitted cleanly under g0 on both replicas
+    backup.onBucketMutation(0, "mP", 1L, "doc-1", q, false);
+    List<ContinuousVectorEvent> primaryV1 = primary.onBucketMutation(0, "mP", 1L, "doc-1", q, true);
+    assertThat(primaryV1).extracting(ContinuousVectorEvent::getSubscriptionId)
+        .containsExactlyInAnyOrder("sub-persist", "sub-old");
+
+    // Adversarial version 2:
+    // Step A: Backup captures speculative local matches under g0 = {sub-persist, sub-old}
+    backup.onBucketMutation(0, "mP", 2L, "doc-2", q, false);
+    RvvMonotonicVectorDispatcher.TailMutation backupSpeculativeV2 =
+        backup.getRetainedTailMutation(0, "mP", 2L);
+    assertThat(backupSpeculativeV2).isNotNull();
+    assertThat(backupSpeculativeV2.isCanonicalAdmissionMatches()).isFalse();
+    assertThat(backupSpeculativeV2.getAdmissionMatches())
+        .extracting(ChordalVoronoiRouter.MatchResult::getSubscriptionId)
+        .containsExactlyInAnyOrder("sub-persist", "sub-old");
+
+    // Step B: Pause strictly between backup capture and primary capture -> commit BOTH
+    // unregisterSubscription("sub-old") AND registerSubscription("sub-new") on both replicas!
+    for (ContinuousVectorQueryService node : new ContinuousVectorQueryService[] {primary, backup}) {
+      assertThat(node.unregisterSubscription("sub-old")).isTrue();
+      node.registerSubscription("sub-new", q, 0.90f);
+    }
+    long g1 = primary.getSubscriptionGeneration();
+    assertThat(g1).isGreaterThan(g0);
+
+    // Step C: Primary admits v=2 under g1 -> replicates canonical {sub-persist, sub-new} (gen g1)
+    // to backup strictly BEFORE dispatch/ACK!
+    List<ContinuousVectorEvent> primaryV2 = primary.onBucketMutation(0, "mP", 2L, "doc-2", q, true);
+    assertThat(primaryV2).extracting(ContinuousVectorEvent::getSubscriptionId)
+        .containsExactlyInAnyOrder("sub-persist", "sub-new");
+
+    RvvMonotonicVectorDispatcher.TailMutation backupCanonicalV2 =
+        backup.getRetainedTailMutation(0, "mP", 2L);
+    assertThat(backupCanonicalV2.isCanonicalAdmissionMatches()).isTrue();
+    assertThat(backupCanonicalV2.getSubscriptionGeneration()).isEqualTo(g1);
+    assertThat(backupCanonicalV2.getAdmissionMatches())
+        .extracting(ChordalVoronoiRouter.MatchResult::getSubscriptionId)
+        .containsExactlyInAnyOrder("sub-persist", "sub-new");
+
+    // Step D: Reverse arrival order for v=3: primary canonical replication arrives BEFORE backup
+    // local entry capture while backup is temporarily still observing churn!
+    List<ContinuousVectorEvent> primaryV3 = primary.onBucketMutation(0, "mP", 3L, "doc-3", q, true);
+    assertThat(primaryV3).extracting(ContinuousVectorEvent::getSubscriptionId)
+        .containsExactlyInAnyOrder("sub-persist", "sub-new");
+    // Now backup mutates subscriptions again (removing sub-new) BEFORE local v=3 arrival
+    backup.unregisterSubscription("sub-new");
+    backup.onBucketMutation(0, "mP", 3L, "doc-3", q, false);
+    RvvMonotonicVectorDispatcher.TailMutation backupCanonicalV3 =
+        backup.getRetainedTailMutation(0, "mP", 3L);
+    assertThat(backupCanonicalV3.isCanonicalAdmissionMatches()).isTrue();
+    assertThat(backupCanonicalV3.getSubscriptionGeneration()).isEqualTo(g1);
+    assertThat(backupCanonicalV3.getAdmissionMatches())
+        .extracting(ChordalVoronoiRouter.MatchResult::getSubscriptionId)
+        .containsExactlyInAnyOrder("sub-persist", "sub-new");
+
+    // Step E: Primary crashes -> backup promotes and replays EXACT primary-authoritative match sets
+    List<ContinuousVectorEvent> replayed = backup.onPrimaryPromotion(0);
+    assertThat(replayed).filteredOn(e -> e.getRegionVersion() == 1L)
+        .extracting(ContinuousVectorEvent::getSubscriptionId)
+        .containsExactlyInAnyOrder("sub-persist", "sub-old");
+    assertThat(replayed).filteredOn(e -> e.getRegionVersion() == 2L)
+        .extracting(ContinuousVectorEvent::getSubscriptionId)
+        .containsExactlyInAnyOrder("sub-persist", "sub-new");
+    assertThat(replayed).filteredOn(e -> e.getRegionVersion() == 3L)
+        .extracting(ContinuousVectorEvent::getSubscriptionId)
+        .containsExactlyInAnyOrder("sub-persist", "sub-new");
+  }
+
+  /**
+   * R1 M5 + R2 M4 JUnit test: verifies BOTH supported Window A sink contracts (Contract S1:
+   * idempotent sink keyed by {@code (subId, b, m, v)}; Contract S2: transactional sink atomically
+   * committing {@code (effect, dedupKey)} in one transaction for a non-idempotent counter/ledger)
+   * recovering from a committed multi-subscription {@code PENDING} frame followed by a proper
+   * prefix of valid {@code APPLIED} records ({@code sub-1}) PLUS a torn {@code APPLIED} record
+   * ({@code sub-2}) after {@code sub-2}'s external sink effect already committed!
+   */
+  @Test
+  public void windowACrashRecoveryWithProperPrefixValidAppliedAndTornAppliedPreservesExactOnceUnderContractsS1AndS2()
+      throws Exception {
+    for (String contract : new String[] {"S1_IDEMPOTENT", "S2_TRANSACTIONAL"}) {
+      Path walPath = Files.createTempFile("rvv-wal-" + contract + "-", ".wal");
+      try {
+        int bucketId = 0;
+        String memberId = "mP";
+        List<String> subIds = Arrays.asList("sub-1", "sub-2", "sub-3");
+
+        // External Contract S1 state: idempotent keyed map (upsert by EventDeliveryId)
+        Map<IdempotentRvvConsumer.EventDeliveryId, String> s1KeyedUpsertStore =
+            new ConcurrentHashMap<>();
+        // External Contract S2 state: non-idempotent counter + atomic dedup table in 1 tx
+        Object s2TxLock = new Object();
+        Set<IdempotentRvvConsumer.EventDeliveryId> s2DedupTable = new HashSet<>();
+        AtomicInteger s2NonIdempotentCounter = new AtomicInteger();
+        AtomicInteger s2DedupSuppressedRetries = new AtomicInteger();
+        Map<IdempotentRvvConsumer.EventDeliveryId, AtomicInteger> handlerInvocations =
+            new ConcurrentHashMap<>();
+
+        IdempotentRvvConsumer.EffectHandler sinkHandler = (ev, id) -> {
+          handlerInvocations.computeIfAbsent(id, ignored -> new AtomicInteger()).incrementAndGet();
+          if ("S1_IDEMPOTENT".equals(contract)) {
+            // Contract S1: idempotent keyed upsert
+            s1KeyedUpsertStore.put(id, ev.getKey() + "@" + ev.getRegionVersion());
+          } else {
+            // Contract S2: single atomic sink transaction committing (non-idempotent counter++,
+            // dedupKey) and suppressing retries on dedupKey collision
+            synchronized (s2TxLock) {
+              if (!s2DedupTable.add(id)) {
+                s2DedupSuppressedRetries.incrementAndGet();
+                return;
+              }
+              s2NonIdempotentCounter.incrementAndGet();
+            }
+          }
+        };
+
+        List<ContinuousVectorEvent> multiSubFrame = Arrays.asList(
+            new ContinuousVectorEvent("sub-1", "k10", 0.99f, bucketId, memberId, 10L, 1, 1000L,
+                false),
+            new ContinuousVectorEvent("sub-2", "k10", 0.99f, bucketId, memberId, 10L, 1, 1000L,
+                false),
+            new ContinuousVectorEvent("sub-3", "k10", 0.99f, bucketId, memberId, 10L, 1, 1000L,
+                false));
+
+        IdempotentRvvConsumer.EventDeliveryId id1 =
+            IdempotentRvvConsumer.EventDeliveryId.fromEvent(multiSubFrame.get(0));
+        IdempotentRvvConsumer.EventDeliveryId id2 =
+            IdempotentRvvConsumer.EventDeliveryId.fromEvent(multiSubFrame.get(1));
+        IdempotentRvvConsumer.EventDeliveryId id3 =
+            IdempotentRvvConsumer.EventDeliveryId.fromEvent(multiSubFrame.get(2));
+
+        // Phase 1: durably commit multi-subscription PENDING frame (sub-1, sub-2, sub-3)
+        IdempotentRvvConsumer.FileBackedDurableDeliveryStore wal1 =
+            IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+        wal1.beginPendingFrame();
+        for (ContinuousVectorEvent ev : multiSubFrame) {
+          IdempotentRvvConsumer.EventDeliveryId id =
+              IdempotentRvvConsumer.EventDeliveryId.fromEvent(ev);
+          wal1.stagePendingIntentIfAbsent(ev, id);
+          wal1.persistReceivedWatermark(ev.getSubscriptionId(), bucketId, memberId, 10L);
+        }
+        wal1.commitPendingFrame();
+        wal1.forcePendingDurability();
+
+        // Phase 2 partial execution before crash:
+        // 1) sub-1 executes on sink and its OP_APPLIED lands intact (proper prefix of valid
+        // APPLIED)
+        sinkHandler.apply(multiSubFrame.get(0), id1);
+        wal1.markEffectAppliedIfAbsent(id1);
+        wal1.flushBufferToChannelWithoutForce();
+
+        // 2) sub-2 executes on sink (Window A: sink committed!), buffers OP_APPLIED(sub-2), then
+        // crashes mid-append leaving a TORN OP_APPLIED(sub-2) record at EOF!
+        sinkHandler.apply(multiSubFrame.get(1), id2);
+        wal1.markEffectAppliedIfAbsent(id2);
+        int applied2Bytes = wal1.getBufferedUnforcedBytes();
+        assertThat(applied2Bytes).isGreaterThan(10);
+        wal1.simulateCrashWithPartialUnforcedAppend(applied2Bytes / 2);
+
+        // Phase 3: Restart client, reopen WAL -> truncates torn OP_APPLIED(sub-2), preserves
+        // committed PENDING frame + valid OP_APPLIED(sub-1)!
+        IdempotentRvvConsumer.FileBackedDurableDeliveryStore wal2 =
+            IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+        try {
+          assertThat(wal2.getTruncatedTailBytesOnOpen()).isEqualTo(applied2Bytes / 2);
+          assertThat(wal2.getIncompleteFramesTruncatedOnOpen()).isZero();
+          assertThat(wal2.getPendingIntentsOrdered()).hasSize(3);
+          assertThat(wal2.isEffectApplied(id1)).isTrue();
+          assertThat(wal2.isEffectApplied(id2)).isFalse();
+          assertThat(wal2.isEffectApplied(id3)).isFalse();
+
+          RvvClientGate gate2 = new RvvClientGate();
+          subIds.forEach(gate2::registerSubscription);
+          IdempotentRvvConsumer consumer2 = new IdempotentRvvConsumer(gate2, wal2, sinkHandler);
+          assertThat(consumer2.recover()).isEqualTo(3);
+
+          // sub-1 was NOT re-invoked (valid OP_APPLIED survived); sub-2 WAS retried (Window A)
+          // and safely deduplicated by S1/S2; sub-3 executed once!
+          assertThat(handlerInvocations.get(id1).get()).isEqualTo(1);
+          assertThat(handlerInvocations.get(id2).get()).isEqualTo(2);
+          assertThat(handlerInvocations.get(id3).get()).isEqualTo(1);
+
+          if ("S1_IDEMPOTENT".equals(contract)) {
+            assertThat(s1KeyedUpsertStore).hasSize(3)
+                .containsKeys(id1, id2, id3);
+          } else {
+            assertThat(s2NonIdempotentCounter.get()).isEqualTo(3);
+            assertThat(s2DedupTable).containsExactlyInAnyOrder(id1, id2, id3);
+            assertThat(s2DedupSuppressedRetries.get()).isEqualTo(1);
+          }
+
+          assertThat(wal2.getPendingIntentsOrdered()).isEmpty();
+          assertThat(consumer2.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId,
+              10L);
+        } finally {
+          wal2.close();
+        }
+      } finally {
+        Files.deleteIfExists(walPath);
+      }
+    }
+  }
+
+  /**
+   * R1 M5 JUnit stress test: verifies concurrent multi-subscription frame delivery, out-of-order
+   * per-subscription predecessor drains ({@code drainPendingBeforeLocked}), {@code recover()}, and
+   * {@code prepareForReconnect(bucketId)} obey strict global lock ordering {@code L1 -> L2(lex) ->
+   * L3 -> L4 -> L5} with zero deadlock and zero duplicate or lost side effects.
+   */
+  @Test
+  public void crossSubscriptionConcurrentPredecessorDrainAndRecoverMaintainsStrictLockOrderWithoutDeadlock()
+      throws Exception {
+    RvvClientGate gate = new RvvClientGate();
+    List<String> subs = Arrays.asList("sub-a", "sub-b", "sub-c", "sub-d");
+    subs.forEach(gate::registerSubscription);
+    IdempotentRvvConsumer.InMemoryDurableDeliveryStore store =
+        new IdempotentRvvConsumer.InMemoryDurableDeliveryStore();
+    Set<IdempotentRvvConsumer.EventDeliveryId> applied = ConcurrentHashMap.newKeySet();
+    AtomicInteger totalApplies = new AtomicInteger();
+    IdempotentRvvConsumer consumer = new IdempotentRvvConsumer(gate, store, (ev, id) -> {
+      assertThat(applied.add(id)).isTrue();
+      totalApplies.incrementAndGet();
+    });
+
+    ExecutorService pool = Executors.newFixedThreadPool(6);
+    try {
+      List<Future<?>> futures = new ArrayList<>();
+      for (int s = 0; s < subs.size(); s++) {
+        final String subId = subs.get(s);
+        futures.add(pool.submit(() -> {
+          // Stage v=1..20 out of order to trigger drainPendingBeforeLocked concurrently across subs
+          for (long v = 1; v <= 20; v += 2) {
+            ContinuousVectorEvent ev1 =
+                new ContinuousVectorEvent(subId, "k-" + v, 0.95f, 0, "mP", v, 1, v * 10L, false);
+            ContinuousVectorEvent ev2 = new ContinuousVectorEvent(subId, "k-" + (v + 1), 0.95f, 0,
+                "mP", v + 1, 1, (v + 1) * 10L, false);
+            consumer.stagePendingIntent(ev1);
+            consumer.stagePendingIntent(ev2);
+            // Execute v+1 first to force drainPendingBeforeLocked for v
+            consumer.processEvent(ev2);
+            consumer.processEvent(ev1);
+          }
+        }));
+      }
+      futures.add(pool.submit(() -> {
+        for (int i = 0; i < 15; i++) {
+          consumer.recover();
+          Thread.yield();
+        }
+      }));
+      futures.add(pool.submit(() -> {
+        for (int i = 0; i < 10; i++) {
+          consumer.prepareForReconnect(0);
+          Thread.yield();
+        }
+      }));
+      for (Future<?> f : futures) {
+        f.get(15, TimeUnit.SECONDS);
+      }
+      consumer.recover();
+      assertThat(totalApplies.get()).isEqualTo(subs.size() * 20);
+      assertThat(applied).hasSize(subs.size() * 20);
+      assertThat(store.getPendingIntentsOrdered()).isEmpty();
+      assertThat(consumer.getCommittedHighWaterByMember(0)).containsEntry("mP", 20L);
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  /**
+   * R2 M5 JUnit test: verifies server-side {@code sessionEpoch} fencing strictly rejects delayed
+   * ACKs carrying {@code sessionEpoch < currentClientSessionEpoch} after a reconnect/lower-pin
+   * bumped the client's session epoch on BOTH primary and promoted backup replicas, preventing
+   * stale ACKs from advancing {@code V_ckpt} or compacting past a lower-pinned watermark.
+   */
+  @Test
+  public void staleSessionEpochAckRejectedAfterReconnectLowerPinOnPrimaryAndPromotedBackup() {
+    float[] q = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+
+    // Part 1: Single-client sessionEpoch fencing on acknowledgeCheckpoint
+    ContinuousVectorQueryService singlePrimary = new ContinuousVectorQueryService(4);
+    singlePrimary.registerSubscription("sub-1", q, 0.90f);
+    for (long v = 1; v <= 10; v++) {
+      singlePrimary.onBucketMutation(0, "mP", v, "sdoc-" + v, q, true);
+    }
+    assertThat(singlePrimary.acknowledgeCheckpoint(0, "mP", 5L, 1L)).isTrue();
+    assertThat(singlePrimary.getCheckpointVersion(0, "mP")).isEqualTo(5L);
+    assertThat(singlePrimary.getClientSessionEpoch(0)).isEqualTo(1L);
+
+    // Reconnect bumps client session epoch to 2 while keeping V_ckpt pinned at 5
+    assertThat(singlePrimary.advanceClientSessionEpoch(0, 2L)).isTrue();
+    // Delayed stale ACK(10, epoch=1) arrives -> strictly rejected!
+    assertThat(singlePrimary.acknowledgeCheckpoint(0, "mP", 10L, 1L)).isFalse();
+    assertThat(singlePrimary.getCheckpointVersion(0, "mP")).isEqualTo(5L);
+    assertThat(singlePrimary.getReplayFloorVersion(0, "mP")).isEqualTo(5L);
+    assertThat(singlePrimary.getTailSize(0, "mP")).isEqualTo(5);
+    assertThat(singlePrimary.getStaleSessionAcksRejectedCount()).isEqualTo(1L);
+
+    // Current-epoch ACK(10, epoch=2) is accepted and compacts tail cleanly
+    assertThat(singlePrimary.acknowledgeCheckpoint(0, "mP", 10L, 2L)).isTrue();
+    assertThat(singlePrimary.getCheckpointVersion(0, "mP")).isEqualTo(10L);
+    assertThat(singlePrimary.getTailSize(0, "mP")).isZero();
+
+    // Part 2: Multi-subscriber reconnect lower-pin with sessionEpoch replication to backup
+    ContinuousVectorQueryService primary = new ContinuousVectorQueryService(4);
+    ContinuousVectorQueryService backup = new ContinuousVectorQueryService(4);
+    primary.registerSubscription("sub-main", q, 0.90f);
+    backup.registerSubscription("sub-main", q, 0.90f);
+    primary.setCheckpointPinReplicator(
+        new RvvMonotonicVectorDispatcher.CheckpointPinReplicator() {
+          @Override
+          public void replicateFloorAndCheckpointPin(int bucketId, String memberId,
+              String subscriberId, long replayFloor, long checkpointVersion) {
+            backup.applyReplicatedLowerPinWithAck(bucketId, memberId, subscriberId, replayFloor,
+                checkpointVersion, 0L);
+          }
+
+          @Override
+          public RvvMonotonicVectorDispatcher.LowerPinAck replicateFloorAndCheckpointPinWithAck(
+              int bucketId, String memberId, String subscriberId, long replayFloor,
+              long checkpointVersion, long sessionEpoch) {
+            return backup.applyReplicatedLowerPinWithAck(bucketId, memberId, subscriberId,
+                replayFloor, checkpointVersion, sessionEpoch);
+          }
+        });
+
+    for (long v = 1; v <= 10; v++) {
+      backup.onBucketMutation(0, "mP", v, "mdoc-" + v, q, false);
+      primary.onBucketMutation(0, "mP", v, "mdoc-" + v, q, true);
+    }
+    // Fast subscriber advances logical V_ckpt to 8 while physical floor stays at 4
+    primary.registerSubscriberForCheckpoint("sub-fast");
+    primary.acknowledgeSubscriberCheckpoint("sub-fast", 0, "mP", 4L, 1L);
+    primary.recordReplicatedCheckpoint(0, "mP", 8L);
+    backup.applyReplicatedFloorAndCheckpoint(0, "mP", 4L, 8L);
+    backup.registerSubscriberForCheckpoint("sub-fast");
+    backup.acknowledgeSubscriberCheckpoint("sub-fast", 0, "mP", 4L, 1L);
+
+    // Returning subscriber sub-ret reconnects in sessionEpoch=2 at V_client=5 -> lower-pins V_ckpt
+    // from 8 to 5 on BOTH primary and backup and bumps sub-ret's sessionEpoch to 2!
+    RvvMonotonicVectorDispatcher.ReconnectAdmissionResult res =
+        primary.admitAndReplayForReconnectWithResult("sub-ret", 0,
+            Collections.singletonMap("mP", 5L), 2L, null, null);
+    assertThat(res.isAdmitted()).isTrue();
+    assertThat(primary.getCheckpointVersion(0, "mP")).isEqualTo(5L);
+    assertThat(primary.getSubscriberSessionEpoch("sub-ret", 0)).isEqualTo(2L);
+    assertThat(backup.getCheckpointVersion(0, "mP")).isEqualTo(5L);
+    assertThat(backup.getSubscriberSessionEpoch("sub-ret", 0)).isEqualTo(2L);
+
+    // sub-fast advances to 10 in its own valid epoch 1 (must NOT be rejected!)
+    primary.acknowledgeSubscriberCheckpoint("sub-fast", 0, "mP", 10L, 1L);
+    assertThat(primary.getCheckpointVersion(0, "mP")).isEqualTo(5L);
+
+    // Delayed stale ACK(10, epoch=1) from sub-ret's dead session arrives on primary -> REJECTED!
+    long ckptAfterStale = primary.acknowledgeSubscriberCheckpoint("sub-ret", 0, "mP", 10L, 1L);
+    assertThat(ckptAfterStale).isEqualTo(5L);
+    assertThat(primary.getCheckpointVersion(0, "mP")).isEqualTo(5L);
+    assertThat(primary.getReplayFloorVersion(0, "mP")).isEqualTo(5L);
+    assertThat(primary.getTailSize(0, "mP")).isEqualTo(5); // v=6..10 still retained!
+    assertThat(primary.getStaleSessionAcksRejectedCount()).isEqualTo(1L);
+
+    // Same delayed stale ACK(10, epoch=1) arriving on promoted backup -> ALSO REJECTED!
+    backup.acknowledgeSubscriberCheckpoint("sub-fast", 0, "mP", 10L, 1L);
+    long backupCkptAfterStale =
+        backup.acknowledgeSubscriberCheckpoint("sub-ret", 0, "mP", 10L, 1L);
+    assertThat(backupCkptAfterStale).isEqualTo(5L);
+    assertThat(backup.getStaleSessionAcksRejectedCount()).isEqualTo(1L);
+
+    // Valid current-epoch ACK(10, epoch=2) from sub-ret advances V_ckpt cleanly to 10!
+    assertThat(primary.acknowledgeSubscriberCheckpoint("sub-ret", 0, "mP", 10L, 2L))
+        .isEqualTo(10L);
+    assertThat(primary.getTailSize(0, "mP")).isZero();
+    assertThat(backup.acknowledgeSubscriberCheckpoint("sub-ret", 0, "mP", 10L, 2L))
+        .isEqualTo(10L);
+    assertThat(backup.getTailSize(0, "mP")).isZero();
   }
 
   private static void assertDataStrictlyBeforeEqualVersionHeartbeat(

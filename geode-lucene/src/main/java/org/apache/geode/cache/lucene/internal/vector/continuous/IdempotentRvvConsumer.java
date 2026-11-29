@@ -53,10 +53,46 @@ import java.util.zip.CRC32;
  * {@code (subscriptionId, bucketId, memberId, regionVersion)} before advancing received
  * watermarks; on restart, {@link #recover()} replays any pending intents whose effects have not yet
  * executed.</li>
- * <li><b>Crash after effect execution, before committed-watermark persistence</b>: committed
- * reconnect watermarks advance strictly after {@link EffectHandler} and durable deduplication
- * recording complete; replayed events matching an already-recorded {@link EventDeliveryId} are
- * deterministically suppressed with zero duplicate side effects.</li>
+ * <li><b>Crash after effect execution, before committed-watermark persistence (Window A &amp;
+ * Window B)</b>: committed reconnect watermarks advance strictly after {@link EffectHandler} and
+ * durable deduplication recording complete; replayed events matching an already-recorded
+ * {@link EventDeliveryId} are deterministically suppressed with zero duplicate side effects. For
+ * crashes strictly inside <b>Window A</b> (after external sink effect commit, before the WAL
+ * {@code OP_APPLIED} record is durably forced), recovery re-invokes {@link EffectHandler} with the
+ * identical {@link EventDeliveryId}, yielding exact-once external state under either supported
+ * sink contract:
+ * <ul>
+ * <li><b>Contract S1 (Idempotent sink)</b>: external state updates are idempotent operations keyed
+ * by {@code EventDeliveryId = (subId, b, m, v)} (e.g., keyed upsert/put).</li>
+ * <li><b>Contract S2 (Transactional sink)</b>: non-idempotent side effects commit atomically with
+ * a deduplication key {@code dedupKey = (subId, b, m, v)} inside one sink transaction and
+ * deduplicate retries on key collision.</li>
+ * </ul>
+ * </li>
+ * </ol>
+ *
+ * <p>
+ * <b>Global Lock Set &amp; Strict Acquisition Order (Zero Lock-Order Inversion)</b>:
+ * <ol>
+ * <li>{@code L1 — OrderedIngressBarrier} (per {@code b|m|sessionEpoch} monitor): acquired
+ * standalone around ingress turn wait/advance; ALWAYS released before acquiring any of
+ * {@code L2..L5}.</li>
+ * <li>{@code L2 — streamExecutionFences[subId|b|m]} ({@link ReentrantLock}): when multiple fences
+ * are held (in {@link #recover()} and {@link #prepareForReconnect(int)}), acquired strictly in
+ * ascending lexicographic key order via {@code acquireSortedExecutionFences}; single-stream paths
+ * ({@code executeStagedPhase2}, {@code executeStagedPhase2BeforeForce},
+ * {@code flushExecutedMatchRun}) hold at most one {@code L2} fence, and
+ * {@code drainPendingBeforeLocked} ONLY drains pending intents for that exact {@code (subId, b, m)}
+ * without ever acquiring another subscription's {@code L2} fence.</li>
+ * <li>{@code L3 — sessionEpochLifecycleLocks[b]} ({@link ReentrantReadWriteLock}):
+ * {@code readLock()} is acquired strictly inside {@code L2} (or standalone in Phase 1 / heartbeat)
+ * and strictly before {@code L4}; {@code writeLock()} is acquired standalone in
+ * {@link #advanceSessionEpoch(int)} with zero other locks held.</li>
+ * <li>{@code L4 — streamStageLocks[b|m]} (per-stream monitor): acquired strictly inside
+ * {@code L2}/{@code L3} (never acquires {@code L1}, {@code L2}, or {@code L3}).</li>
+ * <li>{@code L5 — Leaf locks} ({@code FileBackedDurableDeliveryStore.walLock} and
+ * {@code RvvClientGate.StreamState} monitors): strictly leaf locks never acquiring any of
+ * {@code L1..L4}.</li>
  * </ol>
  */
 public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
@@ -150,7 +186,18 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
     }
   }
 
-  /** Consumer side-effect callback invoked strictly at most once per {@link EventDeliveryId}. */
+  /**
+   * Consumer side-effect callback invoked strictly at most once per {@link EventDeliveryId} once
+   * {@code OP_APPLIED} is forced, and safely retried on Window A crashes (crash after sink commit,
+   * before {@code OP_APPLIED} WAL force) under either supported Window A sink contract:
+   * <ul>
+   * <li><b>Contract S1 (Idempotent sink)</b>: sink applies an idempotent operation keyed by
+   * {@code deliveryId = (subId, b, m, v)}.</li>
+   * <li><b>Contract S2 (Transactional sink)</b>: sink atomically commits
+   * {@code (effect, dedupKey=(subId, b, m, v))} in one sink transaction and deduplicates retries on
+   * {@code dedupKey}.</li>
+   * </ul>
+   */
   @FunctionalInterface
   public interface EffectHandler {
     void apply(ContinuousVectorEvent event, EventDeliveryId deliveryId);
@@ -2250,58 +2297,70 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
    * @return number of durable pending intents recovered and closed.
    */
   public int recover() {
-    Set<String> fenceKeys = new HashSet<>(streamExecutionFences.keySet());
-    for (ContinuousVectorEvent ev : store.getPendingIntentsOrdered()) {
-      fenceKeys.add(streamFenceKey(ev.getSubscriptionId(), ev.getBucketId(), ev.getMemberId()));
-    }
-    for (EventDeliveryId key : store.getCommittedWatermarkSnapshot().keySet()) {
-      fenceKeys.add(streamFenceKey(key.getSubscriptionId(), key.getBucketId(), key.getMemberId()));
-    }
     Set<String> recoveredStreams = new HashSet<>();
-    int recovered;
-    List<ReentrantLock> acquired = acquireSortedExecutionFences(fenceKeys);
-    try {
-      recovered = recoverUnderFencesLocked(null, recoveredStreams);
-    } finally {
-      releaseExecutionFences(acquired);
+    int totalRecovered = 0;
+    while (true) {
+      Set<String> fenceKeys = new HashSet<>(streamExecutionFences.keySet());
+      for (ContinuousVectorEvent ev : store.getPendingIntentsOrdered()) {
+        fenceKeys.add(streamFenceKey(ev.getSubscriptionId(), ev.getBucketId(), ev.getMemberId()));
+      }
+      for (EventDeliveryId key : store.getCommittedWatermarkSnapshot().keySet()) {
+        fenceKeys.add(
+            streamFenceKey(key.getSubscriptionId(), key.getBucketId(), key.getMemberId()));
+      }
+      boolean[] needsRetryForNewFenceKey = new boolean[] {false};
+      List<ReentrantLock> acquired = acquireSortedExecutionFences(fenceKeys);
+      try {
+        totalRecovered += recoverUnderFencesLocked(null, fenceKeys, recoveredStreams,
+            needsRetryForNewFenceKey);
+      } finally {
+        releaseExecutionFences(acquired);
+      }
+      if (!needsRetryForNewFenceKey[0]) {
+        break;
+      }
     }
     for (String stream : recoveredStreams) {
       int sep = stream.indexOf('|');
       emitSafeClientWatermarkAckIfAdvanced(Integer.parseInt(stream.substring(0, sep)),
           stream.substring(sep + 1));
     }
-    return recovered;
+    return totalRecovered;
   }
 
-  private int recoverUnderFencesLocked(Integer bucketFilter, Set<String> recoveredStreamsOut) {
+  private int recoverUnderFencesLocked(Integer bucketFilter, Set<String> heldFenceKeys,
+      Set<String> recoveredStreamsOut, boolean[] missingFenceKeyOut) {
     List<ContinuousVectorEvent> pending = store.getPendingIntentsOrdered();
     int recovered = 0;
     for (ContinuousVectorEvent event : pending) {
       if (bucketFilter != null && event.getBucketId() != bucketFilter) {
         continue;
       }
+      String fenceKey =
+          streamFenceKey(event.getSubscriptionId(), event.getBucketId(), event.getMemberId());
+      if (!heldFenceKeys.contains(fenceKey)) {
+        // Strict global L2 lock order: NEVER acquire an un-held L2 fence while holding higher-keyed
+        // L2 fences; defer to the outer sorted re-acquisition loop so lock order is never inverted.
+        if (missingFenceKeyOut != null) {
+          missingFenceKeyOut[0] = true;
+        }
+        continue;
+      }
       EventDeliveryId id = EventDeliveryId.fromEvent(event);
-      ReentrantLock fence = getStreamExecutionFence(event.getSubscriptionId(), event.getBucketId(),
-          event.getMemberId());
-      fence.lock();
-      try {
-        if (!store.isPendingIntent(id)) {
-          continue;
+      if (!store.isPendingIntent(id)) {
+        continue;
+      }
+      executeIdempotentlyLocked(event, id);
+      synchronized (getStreamStageLock(event.getBucketId(), event.getMemberId())) {
+        store.markPendingCompleted(id);
+        long committed = advanceContiguousCommittedWatermarkLocked(event.getSubscriptionId(),
+            event.getBucketId(), event.getMemberId(), event.getRegionVersion());
+        gate.restoreHighWaterVersion(event.getSubscriptionId(), event.getBucketId(),
+            event.getMemberId(), committed);
+        if (recoveredStreamsOut != null) {
+          recoveredStreamsOut.add(event.getBucketId() + "|" + event.getMemberId());
         }
-        executeIdempotentlyLocked(event, id);
-        synchronized (getStreamStageLock(event.getBucketId(), event.getMemberId())) {
-          store.markPendingCompleted(id);
-          long committed = advanceContiguousCommittedWatermarkLocked(event.getSubscriptionId(),
-              event.getBucketId(), event.getMemberId(), event.getRegionVersion());
-          gate.restoreHighWaterVersion(event.getSubscriptionId(), event.getBucketId(),
-              event.getMemberId(), committed);
-          if (recoveredStreamsOut != null) {
-            recoveredStreamsOut.add(event.getBucketId() + "|" + event.getMemberId());
-          }
-          recovered++;
-        }
-      } finally {
-        fence.unlock();
+        recovered++;
       }
     }
     if (recovered > 0) {
@@ -2389,32 +2448,39 @@ public class IdempotentRvvConsumer implements ContinuousVectorEventSink {
    */
   public Map<String, Long> prepareForReconnect(int bucketId) {
     advanceSessionEpoch(bucketId);
-    Set<String> fenceKeys = new HashSet<>();
-    String bucketToken = "|" + bucketId + "|";
-    for (String existingKey : streamExecutionFences.keySet()) {
-      if (existingKey.contains(bucketToken)) {
-        fenceKeys.add(existingKey);
-      }
-    }
-    for (ContinuousVectorEvent ev : store.getPendingIntentsOrdered()) {
-      if (ev.getBucketId() == bucketId) {
-        fenceKeys.add(streamFenceKey(ev.getSubscriptionId(), ev.getBucketId(), ev.getMemberId()));
-      }
-    }
-    for (EventDeliveryId key : store.getCommittedWatermarkSnapshot().keySet()) {
-      if (key.getBucketId() == bucketId) {
-        fenceKeys.add(streamFenceKey(key.getSubscriptionId(), key.getBucketId(),
-            key.getMemberId()));
-      }
-    }
     Set<String> recoveredStreams = new HashSet<>();
     Map<String, Long> result;
-    List<ReentrantLock> acquired = acquireSortedExecutionFences(fenceKeys);
-    try {
-      recoverUnderFencesLocked(bucketId, recoveredStreams);
-      result = getCommittedHighWaterByMember(bucketId);
-    } finally {
-      releaseExecutionFences(acquired);
+    String bucketToken = "|" + bucketId + "|";
+    while (true) {
+      Set<String> fenceKeys = new HashSet<>();
+      for (String existingKey : streamExecutionFences.keySet()) {
+        if (existingKey.contains(bucketToken)) {
+          fenceKeys.add(existingKey);
+        }
+      }
+      for (ContinuousVectorEvent ev : store.getPendingIntentsOrdered()) {
+        if (ev.getBucketId() == bucketId) {
+          fenceKeys.add(
+              streamFenceKey(ev.getSubscriptionId(), ev.getBucketId(), ev.getMemberId()));
+        }
+      }
+      for (EventDeliveryId key : store.getCommittedWatermarkSnapshot().keySet()) {
+        if (key.getBucketId() == bucketId) {
+          fenceKeys.add(
+              streamFenceKey(key.getSubscriptionId(), key.getBucketId(), key.getMemberId()));
+        }
+      }
+      boolean[] needsRetryForNewFenceKey = new boolean[] {false};
+      List<ReentrantLock> acquired = acquireSortedExecutionFences(fenceKeys);
+      try {
+        recoverUnderFencesLocked(bucketId, fenceKeys, recoveredStreams, needsRetryForNewFenceKey);
+        result = getCommittedHighWaterByMember(bucketId);
+      } finally {
+        releaseExecutionFences(acquired);
+      }
+      if (!needsRetryForNewFenceKey[0]) {
+        break;
+      }
     }
     for (String stream : recoveredStreams) {
       int sep = stream.indexOf('|');
