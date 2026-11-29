@@ -759,6 +759,7 @@ public class ChordalVoronoiRouter {
   private final AtomicLong snapshotGeneration = new AtomicLong(0L);
 
   private volatile RouterSnapshot snapshot;
+  volatile Runnable beforeLatchLockHookForTest;
   volatile Runnable beforeRecoveryLockHookForTest;
 
   private final AtomicLong modeTransitionCount = new AtomicLong();
@@ -1016,6 +1017,18 @@ public class ChordalVoronoiRouter {
   /** Package-private test hook exposing current flat routes counter since last probe. */
   long getFlatRoutesSinceLastProbeForTest() {
     return flatRoutesSinceLastProbe.get();
+  }
+
+  /**
+   * Package-private test hook exposing raw EWMA bits (including {@code Double.NaN} after reset).
+   */
+  double getRawObservedSurvivalEwmaForTest() {
+    return Double.longBitsToDouble(observedSurvivalEwmaBits.get());
+  }
+
+  /** Package-private test hook exposing online survival sample counter. */
+  long getSurvivalSampleCountForTest() {
+    return survivalSampleCount.get();
   }
 
   /**
@@ -1382,12 +1395,18 @@ public class ChordalVoronoiRouter {
     }
     if (snap.subscriptionCount > 0) {
       double sampleSurvival = (double) subsEvaluated / (double) snap.subscriptionCount;
-      recordSurvivalObservation(sampleSurvival);
+      recordSurvivalObservation(sampleSurvival, snap);
     }
     return matches == null ? Collections.emptyList() : matches;
   }
 
-  private void recordSurvivalObservation(double sampleSurvival) {
+  private void recordSurvivalObservation(double sampleSurvival, RouterSnapshot expectedSnap) {
+    RouterSnapshot preCur = this.snapshot;
+    if (preCur != expectedSnap
+        || preCur.snapshotGeneration != expectedSnap.snapshotGeneration
+        || preCur.subscriptionGeneration != expectedSnap.subscriptionGeneration) {
+      return;
+    }
     long samples = survivalSampleCount.incrementAndGet();
     double updatedEwma;
     while (true) {
@@ -1405,17 +1424,24 @@ public class ChordalVoronoiRouter {
     if (config.isEnableSurvivalGuard() && !survivalGuardTripped
         && samples >= config.getSurvivalGuardMinSamples()
         && updatedEwma >= config.getMaxVoronoiSurvivalRate()) {
-      tripSurvivalGuardToFlatSimd();
+      Runnable hook = this.beforeLatchLockHookForTest;
+      if (hook != null) {
+        hook.run();
+      }
+      tripSurvivalGuardToFlatSimd(expectedSnap);
     }
   }
 
-  private void tripSurvivalGuardToFlatSimd() {
+  private void tripSurvivalGuardToFlatSimd(RouterSnapshot expectedSnap) {
     if (!writeLock.tryLock()) {
       return;
     }
     try {
       RouterSnapshot cur = this.snapshot;
-      if (survivalGuardTripped || cur.mode != RoutingMode.CHORDAL_VORONOI) {
+      if (survivalGuardTripped || cur.mode != RoutingMode.CHORDAL_VORONOI
+          || cur != expectedSnap
+          || cur.snapshotGeneration != expectedSnap.snapshotGeneration
+          || cur.subscriptionGeneration != expectedSnap.subscriptionGeneration) {
         return;
       }
       survivalGuardTripped = true;

@@ -625,6 +625,42 @@ public class ContinuousVectorRvvFloorImportDistributedTest implements Serializab
       for (MemberVM server : servers) {
         server.invoke(() -> initializeServerNode(initialSubs, receiverPort));
       }
+      int[] canonicalRpcPorts = new int[servers.length];
+      for (int idx = 0; idx < servers.length; idx++) {
+        canonicalRpcPorts[idx] = servers[idx].invoke(
+            ContinuousVectorRvvFloorImportDistributedTest::startCanonicalMatchRpcEndpoint);
+      }
+      for (int idx = 0; idx < servers.length; idx++) {
+        final int[] peerPorts = new int[] {
+            canonicalRpcPorts[(idx + 1) % 3], canonicalRpcPorts[(idx + 2) % 3]};
+        servers[idx].invoke(() -> serverService.setCanonicalAdmissionMatchReplicator(
+            (b, m, v, canonicalMatches, subGen) -> {
+              for (int port : peerPorts) {
+                try (Socket s = new Socket(InetAddress.getLoopbackAddress(), port);
+                    ObjectOutputStream out = new ObjectOutputStream(s.getOutputStream())) {
+                  out.flush();
+                  try (ObjectInputStream in = new ObjectInputStream(s.getInputStream())) {
+                    out.writeInt(b);
+                    out.writeUTF(m);
+                    out.writeLong(v);
+                    out.writeLong(subGen);
+                    out.writeInt(canonicalMatches.size());
+                    for (ChordalVoronoiRouter.MatchResult mr : canonicalMatches) {
+                      out.writeUTF(mr.getSubscriptionId());
+                      out.writeFloat(mr.getSimilarityScore());
+                    }
+                    out.flush();
+                    String ack = in.readUTF();
+                    if (!"OK".equals(ack)) {
+                      throw new IllegalStateException("Unexpected canonical match RPC ack: " + ack);
+                    }
+                  }
+                } catch (IOException e) {
+                  throw new RuntimeException("Canonical match RPC failed to port " + port, e);
+                }
+              }
+            }));
+      }
 
       // Admit 10 mutations across primary P and both rf=2 backups (B1, B2)
       server1.invoke(() -> {
@@ -673,6 +709,55 @@ public class ContinuousVectorRvvFloorImportDistributedTest implements Serializab
           serverService.registerSubscription("sub-new", queryVec, 0.90f);
         });
       }
+
+      // Update surviving membership view before crashing primary so promoted backup replicates
+      // canonical matches only to the surviving backup peer (not the dead primary port)
+      final int portA = canonicalRpcPorts[backupIdxA];
+      final int portB = canonicalRpcPorts[backupIdxB];
+      backupAVm.invoke(() -> serverService.setCanonicalAdmissionMatchReplicator(
+          (b, m, v, canonicalMatches, subGen) -> {
+            try (Socket s = new Socket(InetAddress.getLoopbackAddress(), portB);
+                ObjectOutputStream out = new ObjectOutputStream(s.getOutputStream())) {
+              out.flush();
+              try (ObjectInputStream in = new ObjectInputStream(s.getInputStream())) {
+                out.writeInt(b);
+                out.writeUTF(m);
+                out.writeLong(v);
+                out.writeLong(subGen);
+                out.writeInt(canonicalMatches.size());
+                for (ChordalVoronoiRouter.MatchResult mr : canonicalMatches) {
+                  out.writeUTF(mr.getSubscriptionId());
+                  out.writeFloat(mr.getSimilarityScore());
+                }
+                out.flush();
+                in.readUTF();
+              }
+            } catch (IOException e) {
+              throw new RuntimeException(e);
+            }
+          }));
+      backupBVm.invoke(() -> serverService.setCanonicalAdmissionMatchReplicator(
+          (b, m, v, canonicalMatches, subGen) -> {
+            try (Socket s = new Socket(InetAddress.getLoopbackAddress(), portA);
+                ObjectOutputStream out = new ObjectOutputStream(s.getOutputStream())) {
+              out.flush();
+              try (ObjectInputStream in = new ObjectInputStream(s.getInputStream())) {
+                out.writeInt(b);
+                out.writeUTF(m);
+                out.writeLong(v);
+                out.writeLong(subGen);
+                out.writeInt(canonicalMatches.size());
+                for (ChordalVoronoiRouter.MatchResult mr : canonicalMatches) {
+                  out.writeUTF(mr.getSubscriptionId());
+                  out.writeFloat(mr.getSimilarityScore());
+                }
+                out.flush();
+                in.readUTF();
+              }
+            } catch (IOException e) {
+              throw new RuntimeException(e);
+            }
+          }));
 
       // Crash primary P -> one surviving backup promotes to B1
       alive[primaryIdx] = false;
@@ -865,6 +950,27 @@ public class ContinuousVectorRvvFloorImportDistributedTest implements Serializab
               }
             }
           }));
+
+      // Confirm canon-doc-1 (v=1, put before discovering primaryVm) as CANONICAL on BOTH backups
+      long initSubGen = primaryVm.invoke(() -> serverService.getSubscriptionGeneration());
+      List<String> v1SubIds = primaryVm.invoke(() -> {
+        RvvMonotonicVectorDispatcher.TailMutation tm =
+            serverService.getRetainedTailMutation(0, mP, 1L);
+        List<String> ids = new ArrayList<>();
+        for (ChordalVoronoiRouter.MatchResult mr : tm.getAdmissionMatches()) {
+          ids.add(mr.getSubscriptionId());
+        }
+        return ids;
+      });
+      for (MemberVM backup : new MemberVM[] {backupAVm, backupBVm}) {
+        backup.invoke(() -> {
+          List<ChordalVoronoiRouter.MatchResult> mrs = new ArrayList<>();
+          for (String id : v1SubIds) {
+            mrs.add(new ChordalVoronoiRouter.MatchResult(id, 1.0f));
+          }
+          serverService.applyReplicatedCanonicalAdmissionMatches(0, mP, 1L, mrs, initSubGen);
+        });
+      }
 
       // Write v=2..5 cleanly under pre-churn generation {sub-persist, sub-old}
       primaryVm.invoke(() -> {

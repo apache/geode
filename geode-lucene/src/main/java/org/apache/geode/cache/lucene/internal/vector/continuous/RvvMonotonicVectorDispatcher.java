@@ -357,6 +357,21 @@ public class RvvMonotonicVectorDispatcher {
    * after admission remain in already-admitted tail entries for faithful replay.
    */
   public static final class TailMutation {
+    /**
+     * Explicit confirmation state of a retained {@link TailMutation}'s admission match set:
+     * <ul>
+     * <li>{@link #SPECULATIVE}: locally computed on a backup replica upon bucket entry replication
+     * before receiving the primary's authoritative canonical match set.</li>
+     * <li>{@link #CANONICAL}: primary-authoritative match set confirmed on primary (and replicated
+     * synchronously to all {@code rf} backups strictly BEFORE live dispatch and mutation ACK), or
+     * finalized by a promoted backup on a pre-dispatch/pre-ACK primary crash.</li>
+     * </ul>
+     */
+    public enum AdmissionMatchState {
+      SPECULATIVE,
+      CANONICAL
+    }
+
     private static final float[] NO_VECTOR_MARKER = new float[0];
 
     private final Object key;
@@ -459,8 +474,22 @@ public class RvvMonotonicVectorDispatcher {
       return admissionMatches != null;
     }
 
-    public boolean isCanonicalAdmissionMatches() {
+    /**
+     * Returns {@code true} iff this mutation's admission match set is confirmed
+     * {@link AdmissionMatchState#CANONICAL} (either computed on the primary, replicated via
+     * {@link #applyReplicatedCanonicalAdmissionMatches}, or finalized on primary promotion).
+     */
+    public boolean isCanonicalConfirmed() {
       return canonicalAdmissionMatches;
+    }
+
+    public boolean isCanonicalAdmissionMatches() {
+      return isCanonicalConfirmed();
+    }
+
+    public AdmissionMatchState getAdmissionMatchState() {
+      return canonicalAdmissionMatches ? AdmissionMatchState.CANONICAL
+          : AdmissionMatchState.SPECULATIVE;
     }
 
     public long getSubscriptionGeneration() {
@@ -734,6 +763,51 @@ public class RvvMonotonicVectorDispatcher {
         }
       }
       return contig;
+    }
+
+    /**
+     * Returns {@code V_canon[b, m]} (durable canonical frontier): the highest contiguous version
+     * above {@code V_floor[b, m]} whose admission match set is confirmed
+     * {@link TailMutation.AdmissionMatchState#CANONICAL}, stopping strictly before any
+     * {@link TailMutation.AdmissionMatchState#SPECULATIVE} entry or open holdback gap.
+     */
+    synchronized long getDurableCanonicalFrontier(String memberId, boolean enforceContiguous) {
+      long floor = replayFloorByMember.getOrDefault(memberId, 0L);
+      long lastEnqueued = lastDispatchedVersionByMember.getOrDefault(memberId, 0L);
+      TreeMap<Long, TailMutation> stream = tailByMember.get(memberId);
+      long frontier = Math.max(floor, lastEnqueued);
+      if (!enforceContiguous) {
+        if (stream != null && !stream.isEmpty()) {
+          for (Map.Entry<Long, TailMutation> entry : stream.tailMap(frontier, false).entrySet()) {
+            if (entry.getValue().isCanonicalConfirmed()) {
+              frontier = entry.getKey();
+            } else {
+              break;
+            }
+          }
+        }
+        return frontier;
+      }
+      TreeMap<Long, TailMutation> held = holdbackByMember.get(memberId);
+      long ceiling = Long.MAX_VALUE;
+      if (held != null && !held.isEmpty()) {
+        long nextExpected = nextExpectedVersionByMember.getOrDefault(memberId, 1L);
+        ceiling = Math.max(floor, nextExpected - 1L);
+        if (frontier > ceiling) {
+          return ceiling;
+        }
+      }
+      if (stream != null && !stream.isEmpty()) {
+        for (Map.Entry<Long, TailMutation> entry : stream.tailMap(frontier, false).entrySet()) {
+          long v = entry.getKey();
+          if (v == frontier + 1L && v <= ceiling && entry.getValue().isCanonicalConfirmed()) {
+            frontier = v;
+          } else {
+            break;
+          }
+        }
+      }
+      return frontier;
     }
 
     long getSinkDeliveredVersion(String memberId) {
@@ -1277,6 +1351,7 @@ public class RvvMonotonicVectorDispatcher {
   private final AtomicLong staleSessionAcksRejectedCount = new AtomicLong();
   private final AtomicLong canonicalAdmissionMatchesReplicatedCount = new AtomicLong();
   private final AtomicLong canonicalAdmissionMatchesAppliedCount = new AtomicLong();
+  private final AtomicLong speculativeEntriesFinalizedOnPromotionCount = new AtomicLong();
   private final Object idleSchedulerLock = new Object();
   private volatile Executor dispatchExecutor;
   private volatile int heartbeatIntervalEvents;
@@ -2909,6 +2984,21 @@ public class RvvMonotonicVectorDispatcher {
   }
 
   /**
+   * Returns {@code V_canon[bucketId, memberId]} (durable canonical frontier): the highest
+   * contiguous RVV version whose admission match set is confirmed
+   * {@link TailMutation.AdmissionMatchState#CANONICAL} (advancing strictly over contiguous
+   * {@code CANONICAL} entries and never crossing a {@code SPECULATIVE} unconfirmed entry).
+   */
+  public long getDurableCanonicalFrontier(int bucketId, String memberId) {
+    if (memberId == null || memberId.isEmpty()) {
+      return 0L;
+    }
+    BucketState state = bucketStates.get(bucketId);
+    return state == null ? 0L
+        : state.getDurableCanonicalFrontier(memberId, enforceContiguousVersions);
+  }
+
+  /**
    * Returns {@code V_disp[bucketId, memberId]}: the highest live (non-replayed) RVV version
    * actually delivered to downstream event sinks by the per-bucket FIFO drainer.
    */
@@ -3366,15 +3456,44 @@ public class RvvMonotonicVectorDispatcher {
    * arrives ({@code < T_gap}), {@code v} and {@code v + 1} drain contiguously in strict ascending
    * order into live dispatch.
    */
+  private TailMutation finalizeSpeculativeOnPromotionLocked(BucketState state,
+      TailMutation mutation) {
+    if (mutation.isNonMatchingMarker() || mutation.isCanonicalConfirmed()) {
+      return mutation;
+    }
+    ChordalVoronoiRouter.RoutingDecision decision =
+        router.routeNormalizedWithGeneration(mutation.getNormalizedVectorUnsafe());
+    TailMutation finalized = mutation.withCanonicalAdmissionMatches(decision.getMatches(),
+        decision.getSubscriptionGeneration());
+    TreeMap<Long, TailMutation> stream = state.tailByMember.get(mutation.memberId);
+    if (stream != null) {
+      stream.put(mutation.regionVersion, finalized);
+    }
+    TreeMap<Long, TailMutation> held = state.holdbackByMember.get(mutation.memberId);
+    if (held != null && held.containsKey(mutation.regionVersion)) {
+      held.put(mutation.regionVersion, finalized);
+    }
+    CanonicalAdmissionMatchReplicator matchReplicator = this.canonicalAdmissionMatchReplicator;
+    if (matchReplicator != null) {
+      matchReplicator.replicateCanonicalAdmissionMatches(mutation.bucketId, mutation.memberId,
+          mutation.regionVersion, finalized.getAdmissionMatches(),
+          finalized.getSubscriptionGeneration());
+      canonicalAdmissionMatchesReplicatedCount.incrementAndGet();
+    }
+    speculativeEntriesFinalizedOnPromotionCount.incrementAndGet();
+    return finalized;
+  }
+
   private void replayTailOnPromotionLocked(BucketState state, int bucketId,
       List<TailMutation> toReplay, List<ContinuousVectorEvent> emitted,
       List<TailMutation> replayedOut, List<HoldbackGapRecord> gapRecords) {
     if (!enforceContiguousVersions) {
       for (TailMutation mutation : toReplay) {
-        emitted.addAll(dispatchSingleVersionLocked(state, mutation, true));
-        state.nextExpectedVersionByMember.merge(mutation.memberId, mutation.regionVersion + 1L,
+        TailMutation finalized = finalizeSpeculativeOnPromotionLocked(state, mutation);
+        emitted.addAll(dispatchSingleVersionLocked(state, finalized, true));
+        state.nextExpectedVersionByMember.merge(finalized.memberId, finalized.regionVersion + 1L,
             Math::max);
-        replayedOut.add(mutation);
+        replayedOut.add(finalized);
       }
       drainAllHoldbackOnPromotionLocked(state, emitted, replayedOut);
       return;
@@ -3387,9 +3506,10 @@ public class RvvMonotonicVectorDispatcher {
       long expected = expectedByMember.computeIfAbsent(memberId,
           m -> state.getReplayFloor(m) + 1L);
       if (!membersWithOpenGap.contains(memberId) && mutation.regionVersion == expected) {
-        emitted.addAll(dispatchSingleVersionLocked(state, mutation, true));
-        replayedOut.add(mutation);
-        expectedByMember.put(memberId, mutation.regionVersion + 1L);
+        TailMutation finalized = finalizeSpeculativeOnPromotionLocked(state, mutation);
+        emitted.addAll(dispatchSingleVersionLocked(state, finalized, true));
+        replayedOut.add(finalized);
+        expectedByMember.put(memberId, finalized.regionVersion + 1L);
       } else if (mutation.regionVersion > expected) {
         membersWithOpenGap.add(memberId);
         state.nextExpectedVersionByMember.put(memberId, expected);
@@ -3431,7 +3551,8 @@ public class RvvMonotonicVectorDispatcher {
             if (first > nextExpected) {
               break;
             }
-            TailMutation ready = holdback.pollFirstEntry().getValue();
+            TailMutation ready =
+                finalizeSpeculativeOnPromotionLocked(state, holdback.pollFirstEntry().getValue());
             emitted.addAll(dispatchSingleVersionLocked(state, ready, true));
             if (!ready.isNonMatchingMarker()) {
               replayedOut.add(ready);
@@ -3468,6 +3589,7 @@ public class RvvMonotonicVectorDispatcher {
         if (ready.regionVersion < nextExpected) {
           continue;
         }
+        ready = finalizeSpeculativeOnPromotionLocked(state, ready);
         emitted.addAll(dispatchSingleVersionLocked(state, ready, true));
         if (!ready.isNonMatchingMarker()) {
           replayedOut.add(ready);
@@ -3480,6 +3602,9 @@ public class RvvMonotonicVectorDispatcher {
 
   private List<ContinuousVectorEvent> dispatchSingleVersionLocked(BucketState state,
       TailMutation mutation, boolean replayed) {
+    if (!mutation.isNonMatchingMarker() && !mutation.isCanonicalConfirmed()) {
+      mutation = finalizeSpeculativeOnPromotionLocked(state, mutation);
+    }
     state.lastDispatchedVersionByMember.merge(mutation.memberId, mutation.regionVersion, Math::max);
     state.nextExpectedVersionByMember.merge(mutation.memberId, mutation.regionVersion + 1L,
         Math::max);
@@ -3601,6 +3726,10 @@ public class RvvMonotonicVectorDispatcher {
 
   public long getCanonicalAdmissionMatchesAppliedCount() {
     return canonicalAdmissionMatchesAppliedCount.get();
+  }
+
+  public long getSpeculativeEntriesFinalizedOnPromotionCount() {
+    return speculativeEntriesFinalizedOnPromotionCount.get();
   }
 
   /**

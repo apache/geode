@@ -1601,6 +1601,137 @@ public class ChordalVoronoiRouterTest {
     assertThat(router.verifyAgainstBruteForce(anchorA).isExactMatch()).isTrue();
   }
 
+  /**
+   * R1 M6 + R2 M6 JUnit test for Algorithm 2: traces BOTH (i) reset -> {@code Double.NaN} ->
+   * first-sample EWMA initialization (never arithmetic on {@code NaN}) -> 32-route latch into
+   * {@code FLAT_SIMD} -> 16-sample re-probe burst computing {@code p_probe} strictly before burst
+   * reset and restoring {@code CHORDAL_VORONOI}, AND (ii) a route computed on stale snapshot
+   * {@code snapGen = g} racing against concurrent subscription churn ({@code snapGen = g + 1})
+   * cannot trip the {@code FLAT_SIMD} latch on the newer snapshot under {@code writeLock}.
+   */
+  @Test
+  public void resetToLatchEwmaInitAndStaleSnapshotRouteCannotLatchNewerSnapshot() {
+    int dim = 64;
+    Random rng = new Random(20261231L);
+    float[] anchorA = new float[dim];
+    anchorA[0] = 1.0f;
+    float[] anchorNew = new float[dim];
+    anchorNew[1] = 1.0f;
+    float[] orthogonalNonMatch = new float[dim];
+    orthogonalNonMatch[2] = 1.0f;
+
+    RouterConfig cfg = RouterConfig.builder(dim)
+        .numClusters(8)
+        .expectedSurvivalFraction(0.15d)
+        .hysteresisDelta(0.10d)
+        .maxVoronoiSurvivalRate(ChordalVoronoiRouter.DEFAULT_MAX_VORONOI_SURVIVAL_RATE) // 0.85
+        .survivalGuardMinSamples(ChordalVoronoiRouter.DEFAULT_SURVIVAL_GUARD_MIN_SAMPLES) // 32
+        .survivalGuardReprobeInterval(8)
+        .survivalGuardRecoveryMargin(ChordalVoronoiRouter.DEFAULT_SURVIVAL_GUARD_RECOVERY_MARGIN)
+        .randomSeed(20261231L)
+        .build();
+    ChordalVoronoiRouter router = new ChordalVoronoiRouter(cfg);
+    int mUp = router.getUpperSwitchThreshold();
+
+    List<VectorSubscription> subs = new ArrayList<>(mUp + 24);
+    for (int i = 0; i < mUp + 24; i++) {
+      subs.add(new VectorSubscription("alg2-v31-" + i, perturbVector(rng, anchorA, 0.04f), 0.70f));
+    }
+    router.addSubscriptions(subs);
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.CHORDAL_VORONOI);
+
+    // Part (i): Explicit reset -> raw EWMA is NaN -> first-sample init (not NaN arithmetic!) ->
+    // 32-route latch -> 16-sample re-probe recovery!
+    router.resetSurvivalGuard();
+    assertThat(Double.isNaN(router.getRawObservedSurvivalEwmaForTest())).isTrue();
+    assertThat(router.getObservedSurvivalRate()).isZero();
+    assertThat(router.getSurvivalSampleCountForTest()).isZero();
+
+    // First Voronoi route against anchorA (all cells unpruned -> p_1 == 1.0): EWMA initializes
+    // directly to p_1 = 1.0 (never alpha * p + (1 - alpha) * NaN = NaN!)
+    router.route(anchorA);
+    assertThat(Double.isNaN(router.getRawObservedSurvivalEwmaForTest())).isFalse();
+    assertThat(router.getRawObservedSurvivalEwmaForTest()).isEqualTo(1.0d);
+    assertThat(router.getObservedSurvivalRate()).isEqualTo(1.0d);
+    assertThat(router.getSurvivalSampleCountForTest()).isEqualTo(1L);
+    assertThat(router.isSurvivalGuardTripped()).isFalse();
+
+    // Second route with orthogonal non-match (0 survival -> p_2 == 0.0): exact EWMA update
+    // alpha * 0.0 + (1 - alpha) * 1.0 = 0.90
+    router.route(orthogonalNonMatch);
+    double expectedAfterSecond = 1.0d - ChordalVoronoiRouter.DEFAULT_SURVIVAL_EWMA_ALPHA;
+    assertThat(router.getRawObservedSurvivalEwmaForTest())
+        .isCloseTo(expectedAfterSecond, org.assertj.core.data.Offset.offset(1e-12));
+    assertThat(router.getSurvivalSampleCountForTest()).isEqualTo(2L);
+    assertThat(router.isSurvivalGuardTripped()).isFalse();
+
+    // Routes 3..31 against anchorA: still < 32 samples, latch must NOT trip yet
+    for (int i = 3; i <= 31; i++) {
+      router.route(anchorA);
+      assertThat(router.isSurvivalGuardTripped()).isFalse();
+      assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.CHORDAL_VORONOI);
+    }
+    assertThat(router.getSurvivalSampleCountForTest()).isEqualTo(31L);
+    assertThat(router.getObservedSurvivalRate())
+        .isGreaterThanOrEqualTo(ChordalVoronoiRouter.DEFAULT_MAX_VORONOI_SURVIVAL_RATE);
+
+    // Part (ii): Route #32 on snapshot snapGen=g triggers latch, but concurrent subscription churn
+    // advances snapshotGeneration to g+1 and subscriptionGeneration to s+1 BEFORE writeLock is
+    // acquired in tripSurvivalGuardToFlatSimd(expectedSnap) -> stale route MUST NOT latch g+1!
+    long snapGenBeforeRace = router.getSnapshotGeneration();
+    long subGenBeforeRace = router.getSubscriptionGeneration();
+    long[] latchHookCount = new long[] {0L};
+    router.beforeLatchLockHookForTest = () -> {
+      latchHookCount[0]++;
+      router.addSubscription(new VectorSubscription("alg2-v31-race-sub", anchorNew, 0.95f));
+    };
+    try {
+      router.route(anchorA);
+    } finally {
+      router.beforeLatchLockHookForTest = null;
+    }
+    assertThat(latchHookCount[0]).isEqualTo(1L);
+    assertThat(router.getSnapshotGeneration()).isGreaterThan(snapGenBeforeRace);
+    assertThat(router.getSubscriptionGeneration()).isGreaterThan(subGenBeforeRace);
+    // Generation-checked latch publication rejected the stale g route; g+1 stays CHORDAL_VORONOI!
+    assertThat(router.isSurvivalGuardTripped()).isFalse();
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.CHORDAL_VORONOI);
+    assertThat(router.getTelemetry().getSurvivalGuardReversionCount()).isZero();
+
+    // Next fresh route on current snapshot g+1 cleanly trips the FLAT_SIMD latch!
+    router.route(anchorA);
+    assertThat(router.isSurvivalGuardTripped()).isTrue();
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.FLAT_SIMD);
+    assertThat(router.getTelemetry().getSurvivalGuardReversionCount()).isEqualTo(1L);
+
+    // Periodic 16-sample re-probe burst: reprobeInterval=8 triggers burst on route #8, then routes
+    // #8..#23 collect 16 samples (p_probe = 0.0 <= 0.75 computed strictly BEFORE burst reset) and
+    // restore CHORDAL_VORONOI while resetting EWMA back to NaN!
+    for (int i = 1; i <= 7; i++) {
+      router.route(orthogonalNonMatch);
+      assertThat(router.getProbeBurstCollectedForTest()).isZero();
+      assertThat(router.isSurvivalGuardTripped()).isTrue();
+    }
+    for (int i = 1; i <= 15; i++) {
+      router.route(orthogonalNonMatch);
+      assertThat(router.getProbeBurstCollectedForTest()).isEqualTo(i);
+      assertThat(router.isSurvivalGuardTripped()).isTrue();
+    }
+    // 16th probe sample computes p_probe BEFORE resetting probeBurstCollected/Sum/flatRoutes and
+    // recovers CHORDAL_VORONOI!
+    router.route(orthogonalNonMatch);
+    assertThat(router.isSurvivalGuardTripped()).isFalse();
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.CHORDAL_VORONOI);
+    assertThat(router.getSurvivalGuardRecoveryCount()).isEqualTo(1L);
+    assertThat(router.getProbeBurstCollectedForTest()).isZero();
+    assertThat(router.getFlatRoutesSinceLastProbeForTest()).isZero();
+    assertThat(Double.isNaN(router.getRawObservedSurvivalEwmaForTest())).isTrue();
+    assertThat(router.verifyAgainstBruteForce(anchorNew).isExactMatch()).isTrue();
+    assertThat(router.route(anchorNew))
+        .extracting(ChordalVoronoiRouter.MatchResult::getSubscriptionId)
+        .contains("alg2-v31-race-sub");
+  }
+
   private static float[] randomUnitVector(Random rng, int dim) {
     float[] v = new float[dim];
     for (int i = 0; i < dim; i++) {

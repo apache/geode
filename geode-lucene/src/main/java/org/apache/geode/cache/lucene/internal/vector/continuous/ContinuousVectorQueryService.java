@@ -476,6 +476,14 @@ public class ContinuousVectorQueryService {
     return dispatcher.getRetainedTailMutation(bucketId, memberId, regionVersion);
   }
 
+  public long getDurableCanonicalFrontier(int bucketId, String memberId) {
+    return dispatcher.getDurableCanonicalFrontier(bucketId, memberId);
+  }
+
+  public long getSpeculativeEntriesFinalizedOnPromotionCount() {
+    return dispatcher.getSpeculativeEntriesFinalizedOnPromotionCount();
+  }
+
   public long getSubscriptionGeneration() {
     return router.getSubscriptionGeneration();
   }

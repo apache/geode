@@ -16,6 +16,7 @@
 package org.apache.geode.cache.lucene.internal.vector.continuous;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -39,8 +40,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
@@ -6072,6 +6075,10 @@ public class RvvMonotonicVectorDispatcherTest {
 
     ContinuousVectorQueryService primary = new ContinuousVectorQueryService(4);
     ContinuousVectorQueryService backup = new ContinuousVectorQueryService(4);
+    // Replicate primary's canonical admission match set to backup strictly BEFORE live dispatch/ACK
+    primary.setCanonicalAdmissionMatchReplicator(
+        (b, m, v, canonicalMatches, subGen) -> backup.applyReplicatedCanonicalAdmissionMatches(
+            b, m, v, canonicalMatches, subGen));
     for (ContinuousVectorQueryService svc : new ContinuousVectorQueryService[] {primary, backup}) {
       svc.registerSubscription("sub-persist", matchVec, 0.90f);
       svc.registerSubscription("sub-old", matchVec, 0.90f);
@@ -6802,6 +6809,505 @@ public class RvvMonotonicVectorDispatcherTest {
     assertThat(backup.acknowledgeSubscriberCheckpoint("sub-ret", 0, "mP", 10L, 2L))
         .isEqualTo(10L);
     assertThat(backup.getTailSize(0, "mP")).isZero();
+  }
+
+  /**
+   * R1 M4 + R2 M3 JUnit test exercising Theorem 3 partial canonical-decision publication crashes:
+   * (a) primary {@code P} replicates {@code v=6} to {@code B1} and {@code B2}, sends
+   * {@code CANONICAL} to {@code B1} ONLY, and crashes strictly before sending {@code CANONICAL} to
+   * {@code B2}, before live dispatch, and before mutation ACK -> unconfirmed {@code B2} promotes
+   * and cleanly finalizes its {@code SPECULATIVE} {@code v=6} into {@code B2}'s new-term
+   * {@code CANONICAL} decision (advancing {@code V_enq} and {@code durableCanonicalFrontier}
+   * cleanly with zero divergence from any dispatched tuple); (b) reverse arrival ({@code CANONICAL}
+   * arrives before local backup mutation entry); (c) partial lower-pin + {@code sessionEpoch}
+   * update across {@code B1}/{@code B2}.
+   */
+  @Test
+  public void partialCanonicalPublicationCrashPromotesUnconfirmedBackupAndHandlesReverseArrivalAndPartialLowerPinEpoch() {
+    float[] q = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+    int bucketId = 0;
+    String memberP = "mP";
+
+    // --- Part (a): Partial CANONICAL publication crash (B1 confirmed, B2 speculative -> B2
+    // promotes) ---
+    ContinuousVectorQueryService primary = new ContinuousVectorQueryService(4);
+    ContinuousVectorQueryService backupB1 = new ContinuousVectorQueryService(4);
+    ContinuousVectorQueryService backupB2 = new ContinuousVectorQueryService(4);
+    List<ContinuousVectorEvent> liveSinkEvents = new ArrayList<>();
+    primary.addEventSink(liveSinkEvents::add);
+
+    for (ContinuousVectorQueryService node : new ContinuousVectorQueryService[] {primary, backupB1,
+        backupB2}) {
+      node.registerSubscription("sub-persist", q, 0.90f);
+      node.registerSubscription("sub-old", q, 0.90f);
+    }
+
+    AtomicBoolean failBeforeB2OnV6 = new AtomicBoolean(false);
+    primary.setCanonicalAdmissionMatchReplicator((b, m, v, canonicalMatches, subGen) -> {
+      backupB1.applyReplicatedCanonicalAdmissionMatches(b, m, v, canonicalMatches, subGen);
+      if (failBeforeB2OnV6.get() && v == 6L) {
+        throw new IllegalStateException("Simulated primary crash between B1 and B2 CANONICAL send");
+      }
+      backupB2.applyReplicatedCanonicalAdmissionMatches(b, m, v, canonicalMatches, subGen);
+    });
+
+    // v=1..5 acknowledged cleanly across P, B1, B2 -> ALL replicas hold CANONICAL up to 5
+    for (long v = 1L; v <= 5L; v++) {
+      backupB1.onBucketMutation(bucketId, memberP, v, "doc-" + v, q, false);
+      backupB2.onBucketMutation(bucketId, memberP, v, "doc-" + v, q, false);
+      primary.onBucketMutation(bucketId, memberP, v, "doc-" + v, q, true);
+    }
+    assertThat(primary.getDurableCanonicalFrontier(bucketId, memberP)).isEqualTo(5L);
+    assertThat(backupB1.getDurableCanonicalFrontier(bucketId, memberP)).isEqualTo(5L);
+    assertThat(backupB2.getDurableCanonicalFrontier(bucketId, memberP)).isEqualTo(5L);
+    assertThat(liveSinkEvents).filteredOn(ev -> !ev.isHeartbeat()).hasSize(10);
+
+    // v=6 replicated to B1 and B2 as SPECULATIVE under g0 = {sub-persist, sub-old}
+    backupB1.onBucketMutation(bucketId, memberP, 6L, "doc-6", q, false);
+    backupB2.onBucketMutation(bucketId, memberP, 6L, "doc-6", q, false);
+    assertThat(backupB1.getRetainedTailMutation(bucketId, memberP, 6L).isCanonicalConfirmed())
+        .isFalse();
+    assertThat(backupB1.getRetainedTailMutation(bucketId, memberP, 6L).getAdmissionMatchState())
+        .isEqualTo(RvvMonotonicVectorDispatcher.TailMutation.AdmissionMatchState.SPECULATIVE);
+    assertThat(backupB2.getRetainedTailMutation(bucketId, memberP, 6L).isCanonicalConfirmed())
+        .isFalse();
+    assertThat(backupB2.getRetainedTailMutation(bucketId, memberP, 6L).getAdmissionMatchState())
+        .isEqualTo(RvvMonotonicVectorDispatcher.TailMutation.AdmissionMatchState.SPECULATIVE);
+    // durableCanonicalFrontier advances strictly over contiguous CANONICAL entries -> stays at 5!
+    assertThat(backupB1.getDurableCanonicalFrontier(bucketId, memberP)).isEqualTo(5L);
+    assertThat(backupB2.getDurableCanonicalFrontier(bucketId, memberP)).isEqualTo(5L);
+
+    // Churn commits on all replicas before P computes v=6 canonical matches
+    for (ContinuousVectorQueryService node : new ContinuousVectorQueryService[] {primary, backupB1,
+        backupB2}) {
+      assertThat(node.unregisterSubscription("sub-old")).isTrue();
+      node.registerSubscription("sub-new", q, 0.90f);
+    }
+
+    // P sends CANONICAL(v=6) to B1 ONLY, then crashes strictly BEFORE B2, dispatch, and ACK!
+    failBeforeB2OnV6.set(true);
+    assertThatThrownBy(() -> primary.onBucketMutation(bucketId, memberP, 6L, "doc-6", q, true))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Simulated primary crash between B1 and B2");
+
+    // Strictly pre-dispatch & pre-ACK: ZERO subscribers observed P's match set for v=6!
+    assertThat(liveSinkEvents).noneMatch(ev -> ev.getRegionVersion() == 6L);
+    // B1 received CANONICAL(v=6); B2 still holds SPECULATIVE(v=6) with frontier stuck at 5
+    assertThat(backupB1.getRetainedTailMutation(bucketId, memberP, 6L).isCanonicalConfirmed())
+        .isTrue();
+    assertThat(backupB1.getDurableCanonicalFrontier(bucketId, memberP)).isEqualTo(6L);
+    assertThat(backupB2.getRetainedTailMutation(bucketId, memberP, 6L).isCanonicalConfirmed())
+        .isFalse();
+    assertThat(backupB2.getDurableCanonicalFrontier(bucketId, memberP)).isEqualTo(5L);
+
+    // Further subscription churn on B2 before promotion: sub-promoted added under term-2 gen g2
+    backupB2.registerSubscription("sub-promoted", q, 0.90f);
+    long g2 = backupB2.getSubscriptionGeneration();
+    // Wire promoted B2's canonical replicator to surviving backup B1 so B1 converges to B2's term-2
+    // canonical decision
+    backupB2.setCanonicalAdmissionMatchReplicator(
+        (b, m, v, canonicalMatches, subGen) -> backupB1.applyReplicatedCanonicalAdmissionMatches(
+            b, m, v, canonicalMatches, subGen));
+
+    // B2 promotes: preserves CANONICAL v=1..5 ({sub-persist, sub-old}) and cleanly finalizes
+    // SPECULATIVE v=6 under B2's current RouterSnapshot g2 ({sub-persist, sub-new, sub-promoted})!
+    List<ContinuousVectorEvent> promotedB2Events = backupB2.onPrimaryPromotion(bucketId);
+    for (long v = 1L; v <= 5L; v++) {
+      final long ver = v;
+      assertThat(promotedB2Events).filteredOn(ev -> ev.getRegionVersion() == ver)
+          .extracting(ContinuousVectorEvent::getSubscriptionId)
+          .containsExactlyInAnyOrder("sub-persist", "sub-old");
+    }
+    assertThat(promotedB2Events).filteredOn(ev -> ev.getRegionVersion() == 6L)
+        .extracting(ContinuousVectorEvent::getSubscriptionId)
+        .containsExactlyInAnyOrder("sub-persist", "sub-new", "sub-promoted");
+
+    RvvMonotonicVectorDispatcher.TailMutation finalizedV6 =
+        backupB2.getRetainedTailMutation(bucketId, memberP, 6L);
+    assertThat(finalizedV6.isCanonicalConfirmed()).isTrue();
+    assertThat(finalizedV6.getAdmissionMatchState())
+        .isEqualTo(RvvMonotonicVectorDispatcher.TailMutation.AdmissionMatchState.CANONICAL);
+    assertThat(finalizedV6.getSubscriptionGeneration()).isEqualTo(g2);
+    assertThat(backupB2.getSpeculativeEntriesFinalizedOnPromotionCount()).isEqualTo(1L);
+    assertThat(backupB2.getDurableCanonicalFrontier(bucketId, memberP)).isEqualTo(6L);
+    assertThat(backupB2.getEnqueuedHeadVersion(bucketId, memberP)).isEqualTo(6L);
+    // Surviving backup B1 also converged to B2's term-2 canonical decision for v=6
+    assertThat(backupB1.getRetainedTailMutation(bucketId, memberP, 6L).getAdmissionMatches())
+        .extracting(ChordalVoronoiRouter.MatchResult::getSubscriptionId)
+        .containsExactlyInAnyOrder("sub-persist", "sub-new", "sub-promoted");
+    assertThat(backupB1.getRetainedTailMutation(bucketId, memberP, 6L).getSubscriptionGeneration())
+        .isEqualTo(g2);
+
+    // --- Part (b): Reverse arrival (CANONICAL arrives BEFORE mutation entry on backup) ---
+    List<ChordalVoronoiRouter.MatchResult> v7Canonical = Arrays.asList(
+        new ChordalVoronoiRouter.MatchResult("sub-persist", 1.0f),
+        new ChordalVoronoiRouter.MatchResult("sub-new", 1.0f));
+    boolean updatedInPlace =
+        backupB1.applyReplicatedCanonicalAdmissionMatches(bucketId, memberP, 7L, v7Canonical, g2);
+    assertThat(updatedInPlace).isFalse(); // staged in pendingCanonicalMatchesByMember
+    assertThat(backupB1.getDurableCanonicalFrontier(bucketId, memberP)).isEqualTo(6L);
+
+    // Local subscription churn on B1 before v=7 bucket entry arrives cannot alter canonical v=7!
+    assertThat(backupB1.unregisterSubscription("sub-new")).isTrue();
+    backupB1.onBucketMutation(bucketId, memberP, 7L, "doc-7", q, false);
+    RvvMonotonicVectorDispatcher.TailMutation b1V7 =
+        backupB1.getRetainedTailMutation(bucketId, memberP, 7L);
+    assertThat(b1V7).isNotNull();
+    assertThat(b1V7.isCanonicalConfirmed()).isTrue();
+    assertThat(b1V7.getAdmissionMatchState())
+        .isEqualTo(RvvMonotonicVectorDispatcher.TailMutation.AdmissionMatchState.CANONICAL);
+    assertThat(b1V7.getSubscriptionGeneration()).isEqualTo(g2);
+    assertThat(b1V7.getAdmissionMatches())
+        .extracting(ChordalVoronoiRouter.MatchResult::getSubscriptionId)
+        .containsExactlyInAnyOrder("sub-persist", "sub-new");
+    assertThat(backupB1.getDurableCanonicalFrontier(bucketId, memberP)).isEqualTo(7L);
+
+    // --- Part (c): Partial lower-pin + sessionEpoch update across B1/B2 ---
+    ContinuousVectorQueryService pinPrimary = new ContinuousVectorQueryService(4);
+    ContinuousVectorQueryService pinB1 = new ContinuousVectorQueryService(4);
+    ContinuousVectorQueryService pinB2 = new ContinuousVectorQueryService(4);
+    for (ContinuousVectorQueryService node : new ContinuousVectorQueryService[] {pinPrimary, pinB1,
+        pinB2}) {
+      node.registerSubscription("sub-main", q, 0.90f);
+    }
+    for (long v = 1L; v <= 10L; v++) {
+      pinB1.onBucketMutation(bucketId, memberP, v, "pin-doc-" + v, q, false);
+      pinB2.onBucketMutation(bucketId, memberP, v, "pin-doc-" + v, q, false);
+      pinPrimary.onBucketMutation(bucketId, memberP, v, "pin-doc-" + v, q, true);
+    }
+    for (ContinuousVectorQueryService node : new ContinuousVectorQueryService[] {pinPrimary, pinB1,
+        pinB2}) {
+      node.applyReplicatedFloorAndCheckpoint(bucketId, memberP, 4L, 8L);
+      node.registerSubscriberForCheckpoint("sub-fast");
+      node.acknowledgeSubscriberCheckpoint("sub-fast", bucketId, memberP, 4L, 1L);
+    }
+
+    // P begins lower-pin replication for sub-ret (V_client=5, epoch=2): updates B1 ONLY, crashes
+    // before B2 (strictly before P admits sub-ret or emits any replay)
+    pinPrimary.setCheckpointPinReplicator(
+        new RvvMonotonicVectorDispatcher.CheckpointPinReplicator() {
+          @Override
+          public void replicateFloorAndCheckpointPin(int b, String m, String sub, long floor,
+              long ckpt) {
+            replicateFloorAndCheckpointPinWithAck(b, m, sub, floor, ckpt, 0L);
+          }
+
+          @Override
+          public RvvMonotonicVectorDispatcher.LowerPinAck replicateFloorAndCheckpointPinWithAck(
+              int b, String m, String sub, long floor, long ckpt, long epoch) {
+            pinB1.applyReplicatedLowerPinWithAck(b, m, sub, floor, ckpt, epoch);
+            throw new IllegalStateException("Simulated primary crash before B2 lower-pin epoch");
+          }
+        });
+
+    assertThatThrownBy(() -> pinPrimary.admitAndReplayForReconnectWithResult("sub-ret", bucketId,
+        Collections.singletonMap(memberP, 5L), 2L, null, null))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("before B2 lower-pin epoch");
+
+    // Partial state: B1 applied lower-pin + epoch=2 (rejects stale epoch=1 ACKs), while B2 still
+    // has V_ckpt=8, epoch=0
+    assertThat(pinB1.getCheckpointVersion(bucketId, memberP)).isEqualTo(5L);
+    assertThat(pinB1.getSubscriberSessionEpoch("sub-ret", bucketId)).isEqualTo(2L);
+    assertThat(pinB1.acknowledgeSubscriberCheckpoint("sub-ret", bucketId, memberP, 10L, 1L))
+        .isEqualTo(5L);
+    assertThat(pinB1.getStaleSessionAcksRejectedCount()).isEqualTo(1L);
+    assertThat(pinB2.getCheckpointVersion(bucketId, memberP)).isEqualTo(8L);
+    assertThat(pinB2.getSubscriberSessionEpoch("sub-ret", bucketId)).isZero();
+
+    // Unconfirmed backup B2 promotes, wires its replicator to B1, and client retries reconnect in
+    // bumped epoch=3 at V_client=5 -> B2 lower-pins to 5, bumps B1 monotonically from epoch 2 -> 3,
+    // replays (5, 10], and BOTH B2 and B1 reject stale epoch=1 and epoch=2 ACKs!
+    pinB2.setCheckpointPinReplicator(new RvvMonotonicVectorDispatcher.CheckpointPinReplicator() {
+      @Override
+      public void replicateFloorAndCheckpointPin(int b, String m, String sub, long floor,
+          long ckpt) {
+        pinB1.applyReplicatedLowerPinWithAck(b, m, sub, floor, ckpt, 0L);
+      }
+
+      @Override
+      public RvvMonotonicVectorDispatcher.LowerPinAck replicateFloorAndCheckpointPinWithAck(int b,
+          String m, String sub, long floor, long ckpt, long epoch) {
+        return pinB1.applyReplicatedLowerPinWithAck(b, m, sub, floor, ckpt, epoch);
+      }
+    });
+    RvvMonotonicVectorDispatcher.ReconnectAdmissionResult b2Admission =
+        pinB2.admitAndReplayForReconnectWithResult("sub-ret", bucketId,
+            Collections.singletonMap(memberP, 5L), 3L, null, null);
+    assertThat(b2Admission.isAdmitted()).isTrue();
+    assertThat(b2Admission.getReplayedEvents())
+        .extracting(ContinuousVectorEvent::getRegionVersion)
+        .containsExactly(6L, 7L, 8L, 9L, 10L);
+    assertThat(pinB2.getCheckpointVersion(bucketId, memberP)).isEqualTo(5L);
+    assertThat(pinB2.getSubscriberSessionEpoch("sub-ret", bucketId)).isEqualTo(3L);
+    assertThat(pinB1.getCheckpointVersion(bucketId, memberP)).isEqualTo(5L);
+    assertThat(pinB1.getSubscriberSessionEpoch("sub-ret", bucketId)).isEqualTo(3L);
+
+    // Stale epoch=1 and epoch=2 ACKs are deterministically rejected on BOTH B2 and B1
+    pinB2.acknowledgeSubscriberCheckpoint("sub-fast", bucketId, memberP, 10L, 1L);
+    pinB1.acknowledgeSubscriberCheckpoint("sub-fast", bucketId, memberP, 10L, 1L);
+    assertThat(pinB2.acknowledgeSubscriberCheckpoint("sub-ret", bucketId, memberP, 10L, 1L))
+        .isEqualTo(5L);
+    assertThat(pinB2.acknowledgeSubscriberCheckpoint("sub-ret", bucketId, memberP, 10L, 2L))
+        .isEqualTo(5L);
+    assertThat(pinB1.acknowledgeSubscriberCheckpoint("sub-ret", bucketId, memberP, 10L, 2L))
+        .isEqualTo(5L);
+    assertThat(pinB2.getStaleSessionAcksRejectedCount()).isEqualTo(2L);
+    assertThat(pinB1.getStaleSessionAcksRejectedCount()).isEqualTo(2L);
+
+    // Current epoch=3 ACK advances V_ckpt cleanly to 10 on BOTH B2 and B1
+    assertThat(pinB2.acknowledgeSubscriberCheckpoint("sub-ret", bucketId, memberP, 10L, 3L))
+        .isEqualTo(10L);
+    assertThat(pinB1.acknowledgeSubscriberCheckpoint("sub-ret", bucketId, memberP, 10L, 3L))
+        .isEqualTo(10L);
+  }
+
+  /**
+   * R2 M4 JUnit test verifying the client WAL explicit {@code OrderedIngressBarrier} ({@code L1})
+   * invariant end-to-end across BOTH crash points:
+   * <ol>
+   * <li>Match frame {@code v=10} pauses strictly BEFORE durable {@code OP_FRAME_COMMIT} +
+   * {@code FileChannel.force(true)} while {@code HB(10)} arrives concurrently -> {@code L1} blocks
+   * {@code HB(10)} so {@code W_cov} and {@code V_client} stay strictly {@code < 10} ({@code 9}) ->
+   * abrupt crash before {@code v=10} commits -> WAL reopen truncates incomplete frame -> reconnect
+   * replays {@code v=10} + {@code HB(10)};</li>
+   * <li>Frame {@code v=10} commits {@code OP_FRAME_COMMIT} + {@code force(true)}, {@code L1}
+   * releases {@code HB(10)} which durably records {@code W_cov = 10} while {@code V_client} stays
+   * strictly {@code 9} (blocked by {@code lowestPending = 10}), then client crashes strictly BEFORE
+   * {@code OP_APPLIED} -> WAL reopen recovers {@code pending=3, applied=27, W_cov=10, V_client=9}
+   * -> {@code recover()} applies {@code v=10}, advances {@code V_client=10}, and emits
+   * {@code ACK(10)} to server!</li>
+   * <li>Verifies the handler non-reentrancy contract rejects re-entrant calls from inside
+   * {@link IdempotentRvvConsumer.EffectHandler#apply}.</li>
+   * </ol>
+   */
+  @Test
+  public void delayedFrameAdmissionFollowedByCoveringHeartbeatCrashAndReconnectPreservesWalOrdering()
+      throws Exception {
+    final int bucketId = 0;
+    final String memberId = "mP";
+    final List<String> subs = Arrays.asList("sub-1", "sub-2", "sub-3");
+    final float[] queryVec = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+    Path walPath = Files.createTempFile("rvv-wal-barrier-v31-", ".wal");
+
+    ContinuousVectorQueryService server = new ContinuousVectorQueryService(4);
+    server.setHeartbeatIntervalEvents(64);
+    for (String sub : subs) {
+      server.registerSubscription(sub, queryVec, 0.90f);
+    }
+    for (long v = 1L; v <= 10L; v++) {
+      server.onBucketMutation(bucketId, memberId, v, "doc-" + v, queryVec, true);
+    }
+
+    Set<IdempotentRvvConsumer.EventDeliveryId> sinkApplied = ConcurrentHashMap.newKeySet();
+    AtomicInteger sinkInvocations = new AtomicInteger();
+    IdempotentRvvConsumer.EffectHandler sinkHandler = (ev, id) -> {
+      sinkInvocations.incrementAndGet();
+      sinkApplied.add(id);
+    };
+
+    ExecutorService exec = Executors.newFixedThreadPool(2);
+    try {
+      // Step 1: Process v=1..9 + HB(9) durably on consumer1 (epoch=1)
+      IdempotentRvvConsumer.FileBackedDurableDeliveryStore wal1 =
+          IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+      RvvClientGate gate1 = new RvvClientGate();
+      subs.forEach(gate1::registerSubscription);
+      IdempotentRvvConsumer consumer1 = new IdempotentRvvConsumer(gate1, wal1, sinkHandler);
+      long seq = 0L;
+      for (long v = 1L; v <= 9L; v++) {
+        List<ContinuousVectorEvent> frame = new ArrayList<>(3);
+        for (String sub : subs) {
+          frame.add(new ContinuousVectorEvent(sub, "doc-" + v, 1.0f, bucketId, memberId, v, 1,
+              v * 100L, false));
+        }
+        assertThat(consumer1.processOrderedFrameBatch(frame, 1L, ++seq)).isEqualTo(3);
+      }
+      assertThat(consumer1.processOrderedFrame(
+          ContinuousVectorEvent.watermarkHeartbeat(bucketId, memberId, 9L, 900L), 1L, ++seq))
+              .isTrue();
+      // Durable WAL state after v=1..9 + HB(9): pending=0, applied=27, W_cov=9, V_client=9
+      assertThat(wal1.getPendingIntentsOrdered()).isEmpty();
+      assertThat(sinkApplied).hasSize(27);
+      assertThat(wal1.getCoveringWatermark(bucketId, memberId)).isEqualTo(9L);
+      assertThat(consumer1.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 9L);
+      server.acknowledgeCheckpoint(bucketId, memberId, 9L, 1L);
+      assertThat(server.getCheckpointVersion(bucketId, memberId)).isEqualTo(9L);
+
+      // Step 2 (Sub-case A): Match frame v=10 (seq=11) pauses strictly BEFORE OP_FRAME_COMMIT +
+      // force(true) while HB(10) (seq=12) arrives concurrently -> L1 blocks HB(10)!
+      List<ContinuousVectorEvent> frameV10 = new ArrayList<>(3);
+      for (String sub : subs) {
+        frameV10.add(new ContinuousVectorEvent(sub, "doc-10", 1.0f, bucketId, memberId, 10L, 1,
+            1000L, false));
+      }
+      ContinuousVectorEvent hb10 =
+          ContinuousVectorEvent.watermarkHeartbeat(bucketId, memberId, 10L, 1001L);
+
+      CountDownLatch v10PausedBeforeFrameCommit = new CountDownLatch(1);
+      CountDownLatch releaseV10Crash = new CountDownLatch(1);
+      long v10Seq = ++seq;
+      long hb10Seq = ++seq;
+      consumer1.setBeforeFrameCommitAndForceHookForTest(() -> {
+        v10PausedBeforeFrameCommit.countDown();
+        try {
+          releaseV10Crash.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+        throw new IllegalStateException("Simulated abrupt crash before OP_FRAME_COMMIT + force");
+      });
+
+      Future<?> v10Future = exec.submit(() -> consumer1.processOrderedFrameBatch(frameV10, 1L,
+          v10Seq));
+      assertThat(v10PausedBeforeFrameCommit.await(5, TimeUnit.SECONDS)).isTrue();
+
+      // Launch HB(10) concurrently on thread 2 -> MUST block on OrderedIngressBarrier (L1)!
+      Future<Boolean> hb10Future =
+          exec.submit(() -> consumer1.processOrderedFrame(hb10, 1L, hb10Seq));
+      assertThatThrownBy(() -> hb10Future.get(150, TimeUnit.MILLISECONDS))
+          .isInstanceOf(TimeoutException.class);
+      // Prove W_cov and V_client stay strictly < 10 while v=10 is paused before OP_FRAME_COMMIT!
+      assertThat(wal1.getCoveringWatermark(bucketId, memberId)).isEqualTo(9L);
+      assertThat(consumer1.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 9L);
+
+      // Flush uncommitted OP_FRAME_BEGIN + OP_PENDING bytes to channel WITHOUT OP_FRAME_COMMIT and
+      // simulate abrupt SIGKILL crash!
+      wal1.flushBufferToChannelWithoutForce();
+      wal1.simulateCrashCloseWithoutFlush();
+      // Disconnect epoch bump unblocks & rejects HB(10) cleanly without ever writing W_cov=10
+      consumer1.advanceSessionEpoch(bucketId);
+      releaseV10Crash.countDown();
+      assertThat(hb10Future.get(5, TimeUnit.SECONDS)).isFalse();
+      assertThat(consumer1.getStaleSessionEventsRejectedCount()).isGreaterThanOrEqualTo(1L);
+      assertThatThrownBy(() -> v10Future.get(5, TimeUnit.SECONDS))
+          .hasCauseInstanceOf(IllegalStateException.class);
+
+      // Step 3: Reopen WAL from disk -> incomplete v=10 frame truncated cleanly!
+      // Durable WAL state: pending=0, applied=27, W_cov=9, V_client=9
+      IdempotentRvvConsumer.FileBackedDurableDeliveryStore wal2 =
+          IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+      assertThat(wal2.getIncompleteFramesTruncatedOnOpen()).isEqualTo(1L);
+      assertThat(wal2.getPendingIntentsOrdered()).isEmpty();
+      assertThat(wal2.getCoveringWatermark(bucketId, memberId)).isEqualTo(9L);
+      for (String sub : subs) {
+        assertThat(wal2.getCommittedWatermark(sub, bucketId, memberId)).isEqualTo(9L);
+        assertThat(wal2.isEffectApplied(
+            new IdempotentRvvConsumer.EventDeliveryId(sub, bucketId, memberId, 10L))).isFalse();
+      }
+
+      // Step 4 (Sub-case B): Reconnect in epoch=2 at V_client=9 -> server replays v=10 + HB(10).
+      // Client commits v=10 (OP_FRAME_COMMIT + force(true)), L1 releases HB(10) which persists
+      // W_cov=10 while V_client stays strictly 9, then client crashes strictly BEFORE OP_APPLIED!
+      RvvClientGate gate2 = new RvvClientGate();
+      subs.forEach(gate2::registerSubscription);
+      CountDownLatch v10CommittedPendingBeforeApply = new CountDownLatch(1);
+      CountDownLatch releaseCrashBeforeApplied = new CountDownLatch(1);
+      IdempotentRvvConsumer consumer2 = new IdempotentRvvConsumer(gate2, wal2, sinkHandler,
+          (phase, ev, id) -> {
+            if (phase == IdempotentRvvConsumer.CrashPhase.AFTER_WATERMARK_PERSIST_BEFORE_EFFECT
+                && ev.getRegionVersion() == 10L) {
+              v10CommittedPendingBeforeApply.countDown();
+              try {
+                releaseCrashBeforeApplied.await(10, TimeUnit.SECONDS);
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+              throw new IllegalStateException("Simulated crash after OP_FRAME_COMMIT before APPLY");
+            }
+          });
+      assertThat(consumer2.recover()).isZero();
+      Map<String, Long> reconnectHw = consumer2.getCommittedHighWaterByMember(bucketId);
+      assertThat(reconnectHw).containsEntry(memberId, 9L);
+
+      RvvMonotonicVectorDispatcher.ReconnectAdmissionResult replayRes =
+          server.admitAndReplayForReconnectWithResult("wal-client", bucketId, reconnectHw, 2L,
+              null, null);
+      assertThat(replayRes.isAdmitted()).isTrue();
+      List<ContinuousVectorEvent> replayedV10 = replayRes.getReplayedEvents();
+      assertThat(replayedV10).hasSize(3);
+      assertThat(replayedV10).allMatch(ev -> ev.getRegionVersion() == 10L);
+
+      long epoch2 = consumer2.advanceSessionEpoch(bucketId);
+      Future<?> replayV10Future =
+          exec.submit(() -> consumer2.processOrderedFrameBatch(replayedV10, epoch2, 1L));
+      assertThat(v10CommittedPendingBeforeApply.await(5, TimeUnit.SECONDS)).isTrue();
+
+      // Now v=10 is durably committed (OP_FRAME_COMMIT + force(true)) and L1 has released seq=2:
+      // HB(10) runs and durably persists OP_COVERING_WM(10), while V_client stays strictly 9!
+      assertThat(consumer2.processOrderedFrame(
+          ContinuousVectorEvent.watermarkHeartbeat(bucketId, memberId, 10L, 2000L, true), epoch2,
+          2L)).isTrue();
+      assertThat(wal2.getPendingIntentsOrdered()).hasSize(3);
+      assertThat(wal2.getCoveringWatermark(bucketId, memberId)).isEqualTo(10L);
+      assertThat(consumer2.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 9L);
+
+      // Crash strictly BEFORE OP_APPLIED!
+      wal2.simulateCrashCloseWithoutFlush();
+      releaseCrashBeforeApplied.countDown();
+      assertThatThrownBy(() -> replayV10Future.get(5, TimeUnit.SECONDS))
+          .hasCauseInstanceOf(IllegalStateException.class);
+
+      // Step 5: Reopen WAL from disk -> verify durable state: pending=3, applied=27, W_cov=10,
+      // V_client=9 -> recover() applies v=10, retires PENDING, advances V_client=10, emits ACK(10)!
+      IdempotentRvvConsumer.FileBackedDurableDeliveryStore wal3 =
+          IdempotentRvvConsumer.FileBackedDurableDeliveryStore.open(walPath);
+      try {
+        assertThat(wal3.getIncompleteFramesTruncatedOnOpen()).isZero();
+        assertThat(wal3.getPendingIntentsOrdered()).hasSize(3);
+        assertThat(wal3.getCoveringWatermark(bucketId, memberId)).isEqualTo(10L);
+        for (String sub : subs) {
+          assertThat(wal3.getCommittedWatermark(sub, bucketId, memberId)).isEqualTo(9L);
+          assertThat(wal3.isEffectApplied(
+              new IdempotentRvvConsumer.EventDeliveryId(sub, bucketId, memberId, 10L))).isFalse();
+        }
+
+        RvvClientGate gate3 = new RvvClientGate();
+        subs.forEach(gate3::registerSubscription);
+        List<Long> emittedAcks = new ArrayList<>();
+        IdempotentRvvConsumer consumer3 = new IdempotentRvvConsumer(gate3, wal3, sinkHandler);
+        consumer3.setCheckpointAckListener((b, m, safeHw) -> {
+          emittedAcks.add(safeHw);
+          server.acknowledgeSubscriberCheckpoint("wal-client", b, m, safeHw, 2L);
+          server.acknowledgeCheckpoint(b, m, safeHw, 2L);
+        });
+
+        assertThat(consumer3.recover()).isEqualTo(3);
+        // Final durable WAL state: pending=0, applied=30 (exact-once), W_cov=10, V_client=10,
+        // ACK(10)
+        assertThat(wal3.getPendingIntentsOrdered()).isEmpty();
+        assertThat(sinkApplied).hasSize(30);
+        assertThat(sinkInvocations.get()).isEqualTo(30);
+        assertThat(wal3.getCoveringWatermark(bucketId, memberId)).isEqualTo(10L);
+        assertThat(consumer3.getCommittedHighWaterByMember(bucketId)).containsEntry(memberId, 10L);
+        assertThat(emittedAcks).containsExactly(10L);
+        assertThat(server.getCheckpointVersion(bucketId, memberId)).isEqualTo(10L);
+        assertThat(server.getTailSize(bucketId, memberId)).isZero();
+
+        // Step 6: Verify handler non-reentrancy contract rejects re-entry into
+        // IdempotentRvvConsumer!
+        RvvClientGate reentGate = new RvvClientGate();
+        reentGate.registerSubscription("sub-reent");
+        IdempotentRvvConsumer.InMemoryDurableDeliveryStore reentStore =
+            new IdempotentRvvConsumer.InMemoryDurableDeliveryStore();
+        AtomicReference<IdempotentRvvConsumer> consumerRef = new AtomicReference<>();
+        IdempotentRvvConsumer reentConsumer =
+            new IdempotentRvvConsumer(reentGate, reentStore, (ev, id) -> {
+              consumerRef.get().advanceSessionEpoch(bucketId);
+            });
+        consumerRef.set(reentConsumer);
+        ContinuousVectorEvent reentEv = new ContinuousVectorEvent("sub-reent", "doc-r", 1.0f,
+            bucketId, memberId, 1L, 1, 100L, false);
+        assertThatThrownBy(() -> reentConsumer.processEvent(reentEv))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("must not re-enter IdempotentRvvConsumer");
+      } finally {
+        wal3.close();
+      }
+    } finally {
+      exec.shutdownNow();
+      Files.deleteIfExists(walPath);
+    }
   }
 
   private static void assertDataStrictlyBeforeEqualVersionHeartbeat(
