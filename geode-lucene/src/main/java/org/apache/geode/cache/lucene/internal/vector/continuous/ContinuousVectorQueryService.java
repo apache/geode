@@ -471,6 +471,29 @@ public class ContinuousVectorQueryService {
         canonicalMatches, subscriptionGeneration);
   }
 
+  /**
+   * Term-fenced (Rule 1) application of a replicated canonical decision; see
+   * {@link RvvMonotonicVectorDispatcher#applyReplicatedCanonicalAdmissionMatches(int, String, long, List, long, long)}.
+   */
+  public boolean applyReplicatedCanonicalAdmissionMatches(int bucketId, String memberId,
+      long regionVersion, List<ChordalVoronoiRouter.MatchResult> canonicalMatches,
+      long subscriptionGeneration, long canonicalTerm) {
+    return dispatcher.applyReplicatedCanonicalAdmissionMatches(bucketId, memberId, regionVersion,
+        canonicalMatches, subscriptionGeneration, canonicalTerm);
+  }
+
+  public long getCanonicalTerm(int bucketId) {
+    return dispatcher.getCanonicalTerm(bucketId);
+  }
+
+  public long getStaleCanonicalTermRejectedCount() {
+    return dispatcher.getStaleCanonicalTermRejectedCount();
+  }
+
+  public long getInheritedCanonicalRepublishedCount() {
+    return dispatcher.getInheritedCanonicalRepublishedCount();
+  }
+
   public RvvMonotonicVectorDispatcher.TailMutation getRetainedTailMutation(int bucketId,
       String memberId, long regionVersion) {
     return dispatcher.getRetainedTailMutation(bucketId, memberId, regionVersion);

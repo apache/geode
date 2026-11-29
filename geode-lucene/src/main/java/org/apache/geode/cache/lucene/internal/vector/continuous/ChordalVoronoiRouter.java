@@ -692,8 +692,37 @@ public class ChordalVoronoiRouter {
     }
   }
 
-  /** Immutable lock-free snapshot used by the hot routing path. */
+  /**
+   * Immutable lock-free snapshot used by the hot routing path.
+   *
+   * <p>
+   * <b>Generation-local routing statistics (Algorithm 2, Theorem 3).</b> Every mutable survival-
+   * guard and re-probe statistic ({@code c_s = survivalSampleCount},
+   * {@code p_bar_hat = observedSurvivalEwmaBits}, {@code c_flat = flatRoutesSinceLastProbe},
+   * {@code probeBurstCollected}, {@code probeBurstSurvivalSum}) lives <em>inside</em> the snapshot
+   * and is initialized to {@code (0, NaN, 0, 0, 0.0)} by every constructor invocation. A route that
+   * captured {@code snap} (generation {@code g}) can therefore only ever write {@code snap}'s own
+   * fields: even if it is paused after snapshot validation while subscription churn publishes
+   * {@code snap'} (generation {@code g + 1}), it holds no reference to {@code snap'}'s fields and
+   * cannot contaminate {@code snap'}'s {@code c_s}, {@code p_bar_hat}, {@code c_flat}, or probe
+   * burst. The only cross-generation effect, the {@code FLAT_SIMD} latch / recovery publication, is
+   * additionally generation-checked under {@code writeLock}.
+   */
   private static final class RouterSnapshot {
+    /** Generation-local {@code c_s}: Voronoi survival samples routed against this snapshot. */
+    final AtomicLong survivalSampleCount = new AtomicLong(0L);
+    /** Generation-local {@code p_bar_hat} raw bits; {@code Double.NaN} until the first sample. */
+    final AtomicLong observedSurvivalEwmaBits =
+        new AtomicLong(Double.doubleToRawLongBits(Double.NaN));
+    /** Generation-local {@code c_flat}: FLAT_SIMD routes since the last completed probe burst. */
+    final AtomicLong flatRoutesSinceLastProbe = new AtomicLong(0L);
+    /** Guards {@link #probeBurstCollected} and {@link #probeBurstSurvivalSum}. */
+    final Object probeBurstLock = new Object();
+    /** Generation-local probe burst sample count (guarded by {@link #probeBurstLock}). */
+    int probeBurstCollected = 0;
+    /** Generation-local probe burst survival sum (guarded by {@link #probeBurstLock}). */
+    double probeBurstSurvivalSum = 0.0d;
+
     final RoutingMode mode;
     final int dimension;
     final int subscriptionCount;
@@ -741,6 +770,33 @@ public class ChordalVoronoiRouter {
           snapshotGeneration, new String[0], new float[0], new float[0], new VoronoiCell[0],
           new float[0], null, null, false);
     }
+
+    /**
+     * Returns a copy of this snapshot's immutable routing structure under a fresh
+     * {@code snapshotGeneration} whose generation-local statistics are reset to
+     * {@code (0, NaN, 0, 0, 0.0)}.
+     */
+    RouterSnapshot withFreshStatistics(long newSnapshotGeneration) {
+      return new RouterSnapshot(mode, dimension, subscriptionCount, subscriptionGeneration,
+          newSnapshotGeneration, flatIds, flatVectors, flatThresholds, cells, centroidMatrix,
+          probeCells, probeCentroidMatrix, probeCellsExact);
+    }
+
+    double rawObservedSurvivalEwma() {
+      return Double.longBitsToDouble(observedSurvivalEwmaBits.get());
+    }
+
+    int probeBurstCollected() {
+      synchronized (probeBurstLock) {
+        return probeBurstCollected;
+      }
+    }
+
+    double probeBurstSurvivalSum() {
+      synchronized (probeBurstLock) {
+        return probeBurstSurvivalSum;
+      }
+    }
   }
 
   private final RouterConfig config;
@@ -761,6 +817,12 @@ public class ChordalVoronoiRouter {
   private volatile RouterSnapshot snapshot;
   volatile Runnable beforeLatchLockHookForTest;
   volatile Runnable beforeRecoveryLockHookForTest;
+  /**
+   * Test hook run by a route strictly after it captured and validated its {@code RouterSnapshot}
+   * and strictly before it writes any generation-local statistic (both the Voronoi EWMA path and
+   * the FLAT_SIMD re-probe path).
+   */
+  volatile Runnable afterSnapshotValidationHookForTest;
 
   private final AtomicLong modeTransitionCount = new AtomicLong();
   private final AtomicLong fullReclusterCount = new AtomicLong();
@@ -771,16 +833,16 @@ public class ChordalVoronoiRouter {
   private final AtomicLong totalSubscriptionsPossible = new AtomicLong();
   private final AtomicLong fnrVerificationRuns = new AtomicLong();
   private final AtomicLong fnrVerificationFalseNegatives = new AtomicLong();
-  private final AtomicLong survivalSampleCount = new AtomicLong();
-  private final AtomicLong observedSurvivalEwmaBits =
-      new AtomicLong(Double.doubleToRawLongBits(Double.NaN));
+  // Survival-guard / re-probe statistics (c_s, p_bar_hat, c_flat, probe burst) are
+  // generation-local fields of RouterSnapshot; only the latch flag and lifetime counters are
+  // global.
   private volatile boolean survivalGuardTripped = false;
+  /**
+   * Generation-validated {@code p_bar_hat} that tripped the latch (diagnostic only; NaN if none).
+   */
+  private volatile double survivalRateAtLastLatch = Double.NaN;
   private final AtomicLong survivalGuardReversionCount = new AtomicLong();
   private final AtomicLong survivalGuardRecoveryCount = new AtomicLong();
-  private final AtomicLong flatRoutesSinceLastProbe = new AtomicLong();
-  private final Object probeBurstLock = new Object();
-  private int probeBurstCollected = 0;
-  private double probeBurstSurvivalSum = 0.0d;
 
   public ChordalVoronoiRouter(int dimension) {
     this(RouterConfig.builder(dimension).build());
@@ -1007,28 +1069,71 @@ public class ChordalVoronoiRouter {
     return snapshot.snapshotGeneration;
   }
 
-  /** Package-private test hook exposing current probe burst sample count. */
+  /**
+   * Package-private test hook exposing the current snapshot's generation-local probe burst sample
+   * count.
+   */
   int getProbeBurstCollectedForTest() {
-    synchronized (probeBurstLock) {
-      return probeBurstCollected;
-    }
+    return snapshot.probeBurstCollected();
   }
 
-  /** Package-private test hook exposing current flat routes counter since last probe. */
-  long getFlatRoutesSinceLastProbeForTest() {
-    return flatRoutesSinceLastProbe.get();
+  /** Package-private test hook exposing the current snapshot's probe burst survival sum. */
+  double getProbeBurstSurvivalSumForTest() {
+    return snapshot.probeBurstSurvivalSum();
   }
 
   /**
-   * Package-private test hook exposing raw EWMA bits (including {@code Double.NaN} after reset).
+   * Package-private test hook exposing the current snapshot's generation-local flat routes counter
+   * {@code c_flat} since the last probe.
    */
-  double getRawObservedSurvivalEwmaForTest() {
-    return Double.longBitsToDouble(observedSurvivalEwmaBits.get());
+  long getFlatRoutesSinceLastProbeForTest() {
+    return snapshot.flatRoutesSinceLastProbe.get();
   }
 
-  /** Package-private test hook exposing online survival sample counter. */
+  /**
+   * Package-private test hook exposing the current snapshot's raw generation-local EWMA bits
+   * (including {@code Double.NaN} after reset / fresh publication).
+   */
+  double getRawObservedSurvivalEwmaForTest() {
+    return snapshot.rawObservedSurvivalEwma();
+  }
+
+  /**
+   * Package-private test hook exposing the current snapshot's generation-local survival sample
+   * counter {@code c_s}.
+   */
   long getSurvivalSampleCountForTest() {
-    return survivalSampleCount.get();
+    return snapshot.survivalSampleCount.get();
+  }
+
+  /** Package-private test hook returning the currently published (opaque) snapshot. */
+  Object currentSnapshotForTest() {
+    return snapshot;
+  }
+
+  /** Package-private test hook reading {@code snapshotGeneration} of an opaque snapshot. */
+  static long snapshotGenerationOfForTest(Object snap) {
+    return ((RouterSnapshot) snap).snapshotGeneration;
+  }
+
+  /** Package-private test hook reading generation-local {@code c_s} of an opaque snapshot. */
+  static long survivalSampleCountOfForTest(Object snap) {
+    return ((RouterSnapshot) snap).survivalSampleCount.get();
+  }
+
+  /** Package-private test hook reading generation-local raw EWMA of an opaque snapshot. */
+  static double rawObservedSurvivalEwmaOfForTest(Object snap) {
+    return ((RouterSnapshot) snap).rawObservedSurvivalEwma();
+  }
+
+  /** Package-private test hook reading generation-local {@code c_flat} of an opaque snapshot. */
+  static long flatRoutesSinceLastProbeOfForTest(Object snap) {
+    return ((RouterSnapshot) snap).flatRoutesSinceLastProbe.get();
+  }
+
+  /** Package-private test hook reading generation-local probe burst count of a snapshot. */
+  static int probeBurstCollectedOfForTest(Object snap) {
+    return ((RouterSnapshot) snap).probeBurstCollected();
   }
 
   /**
@@ -1183,17 +1288,32 @@ public class ChordalVoronoiRouter {
     writeLock.lock();
     try {
       resetSurvivalGuardLocked();
+      // Publish a fresh generation whose generation-local statistics are (0, NaN, 0, 0, 0.0); any
+      // in-flight route holding the previous snapshot can only touch that dead generation.
+      this.snapshot = this.snapshot.withFreshStatistics(snapshotGeneration.incrementAndGet());
     } finally {
       writeLock.unlock();
     }
   }
 
   /**
-   * Returns the online EWMA estimate {@code p_bar_hat} of the Voronoi subscription survival rate,
-   * or {@code 0.0} if no Voronoi routes have been observed yet.
+   * Returns the online EWMA estimate {@code p_bar_hat} of the Voronoi subscription survival rate
+   * for the currently published snapshot generation, or {@code 0.0} if no Voronoi routes have been
+   * observed on it yet.
    */
   public double getObservedSurvivalRate() {
-    double val = Double.longBitsToDouble(observedSurvivalEwmaBits.get());
+    double val = snapshot.rawObservedSurvivalEwma();
+    return Double.isNaN(val) ? 0.0d : val;
+  }
+
+  /**
+   * Returns the generation-validated EWMA {@code p_bar_hat} of the {@code CHORDAL_VORONOI}
+   * generation whose survival observations most recently tripped the {@code FLAT_SIMD} latch
+   * (recorded under {@code writeLock} at latch publication), or {@code 0.0} if never tripped. The
+   * freshly published {@code FLAT_SIMD} generation itself starts with {@code p_bar_hat = NaN}.
+   */
+  public double getSurvivalRateAtLastLatch() {
+    double val = survivalRateAtLastLatch;
     return Double.isNaN(val) ? 0.0d : val;
   }
 
@@ -1245,16 +1365,20 @@ public class ChordalVoronoiRouter {
    */
   public RoutingDecision routeNormalizedWithGeneration(float[] unitEmbedding) {
     validateFiniteVector(unitEmbedding);
-    RouterSnapshot snap = this.snapshot;
+    // Algorithm 2 line 1: capture exactly one immutable snapshot (and its generation) per route.
+    final RouterSnapshot snap = this.snapshot;
+    final long routedGeneration = snap.subscriptionGeneration;
     totalRoutedVectors.incrementAndGet();
     if (snap.subscriptionCount == 0) {
-      return new RoutingDecision(Collections.emptyList(), snap.subscriptionGeneration);
+      // M == 0: report the captured snapshot's own generation; no statistic of any generation is
+      // touched, so an empty generation can never perturb a later generation's c_s / p_bar_hat.
+      return new RoutingDecision(Collections.emptyList(), routedGeneration);
     }
     totalSubscriptionsPossible.addAndGet(snap.subscriptionCount);
     List<MatchResult> matches = (snap.mode == RoutingMode.FLAT_SIMD || snap.cells.length == 0)
         ? routeFlatSimd(unitEmbedding, snap)
         : routeChordalVoronoi(unitEmbedding, snap);
-    return new RoutingDecision(matches, snap.subscriptionGeneration);
+    return new RoutingDecision(matches, routedGeneration);
   }
 
   /**
@@ -1336,8 +1460,13 @@ public class ChordalVoronoiRouter {
         fullReclusterCount.get(), totalRoutedVectors.get(), totalCellsEvaluated.get(),
         totalCellsPruned.get(), totalSubscriptionsEvaluated.get(),
         totalSubscriptionsPossible.get(), fnrVerificationRuns.get(),
-        fnrVerificationFalseNegatives.get(), getObservedSurvivalRate(), survivalGuardTripped,
+        fnrVerificationFalseNegatives.get(), getObservedSurvivalRateOf(snap), survivalGuardTripped,
         survivalGuardReversionCount.get(), survivalGuardRecoveryCount.get(), maxCell);
+  }
+
+  private static double getObservedSurvivalRateOf(RouterSnapshot snap) {
+    double val = snap.rawObservedSurvivalEwma();
+    return Double.isNaN(val) ? 0.0d : val;
   }
 
   private List<MatchResult> routeFlatSimd(float[] unitEmbedding, RouterSnapshot snap) {
@@ -1400,23 +1529,30 @@ public class ChordalVoronoiRouter {
     return matches == null ? Collections.emptyList() : matches;
   }
 
-  private void recordSurvivalObservation(double sampleSurvival, RouterSnapshot expectedSnap) {
+  /**
+   * Algorithm 2 (survival EWMA update + generation-checked latch). Every statistic written here is
+   * a field of {@code snap} itself, so a route paused at any point after its validation can only
+   * update the (possibly dead) generation it captured, never a newer published snapshot.
+   */
+  private void recordSurvivalObservation(double sampleSurvival, RouterSnapshot snap) {
     RouterSnapshot preCur = this.snapshot;
-    if (preCur != expectedSnap
-        || preCur.snapshotGeneration != expectedSnap.snapshotGeneration
-        || preCur.subscriptionGeneration != expectedSnap.subscriptionGeneration) {
-      return;
+    if (preCur != snap) {
+      return; // fast path: snap is already dead; its statistics can no longer matter
     }
-    long samples = survivalSampleCount.incrementAndGet();
+    Runnable validatedHook = this.afterSnapshotValidationHookForTest;
+    if (validatedHook != null) {
+      validatedHook.run();
+    }
+    long samples = snap.survivalSampleCount.incrementAndGet();
     double updatedEwma;
     while (true) {
-      long prevBits = observedSurvivalEwmaBits.get();
+      long prevBits = snap.observedSurvivalEwmaBits.get();
       double prev = Double.longBitsToDouble(prevBits);
       updatedEwma = Double.isNaN(prev)
           ? sampleSurvival
           : (DEFAULT_SURVIVAL_EWMA_ALPHA * sampleSurvival
               + (1.0d - DEFAULT_SURVIVAL_EWMA_ALPHA) * prev);
-      if (observedSurvivalEwmaBits.compareAndSet(prevBits,
+      if (snap.observedSurvivalEwmaBits.compareAndSet(prevBits,
           Double.doubleToRawLongBits(updatedEwma))) {
         break;
       }
@@ -1428,7 +1564,7 @@ public class ChordalVoronoiRouter {
       if (hook != null) {
         hook.run();
       }
-      tripSurvivalGuardToFlatSimd(expectedSnap);
+      tripSurvivalGuardToFlatSimd(snap);
     }
   }
 
@@ -1445,10 +1581,10 @@ public class ChordalVoronoiRouter {
         return;
       }
       survivalGuardTripped = true;
+      survivalRateAtLastLatch = cur.rawObservedSurvivalEwma();
       survivalGuardReversionCount.incrementAndGet();
       modeTransitionCount.incrementAndGet();
       subscriptionCellIndex.clear();
-      resetProbeBurstState();
       boolean retainProbeCells = config.getSurvivalGuardReprobeInterval() > 0;
       VoronoiCell[] probeCells = retainProbeCells ? cur.cells : null;
       float[] probeCentroids = retainProbeCells ? cur.centroidMatrix : null;
@@ -1489,29 +1625,32 @@ public class ChordalVoronoiRouter {
         || snap.probeCells.length == 0 || snap.subscriptionCount <= 0) {
       return;
     }
-    long count = flatRoutesSinceLastProbe.incrementAndGet();
+    if (this.snapshot != snap) {
+      return; // fast path: snap is already dead; its c_flat / probe burst can no longer matter
+    }
+    Runnable validatedHook = this.afterSnapshotValidationHookForTest;
+    if (validatedHook != null) {
+      validatedHook.run();
+    }
+    // Generation-local c_flat: a route paused after validation increments only snap's counter.
+    long count = snap.flatRoutesSinceLastProbe.incrementAndGet();
     if (count < reprobeInterval) {
       return;
     }
     // O(Kd) Stage-1 centroid check only — never modifies FLAT_SIMD results or Stage-2 counters
     double sampleSurvival = probeVoronoiSurvivalRate(unitEmbedding, snap);
     boolean shouldRecover = false;
-    synchronized (probeBurstLock) {
-      RouterSnapshot curSnap = this.snapshot;
-      if (!survivalGuardTripped || curSnap != snap
-          || curSnap.snapshotGeneration != snap.snapshotGeneration) {
+    synchronized (snap.probeBurstLock) {
+      if (snap.flatRoutesSinceLastProbe.get() < reprobeInterval) {
         return;
       }
-      if (flatRoutesSinceLastProbe.get() < reprobeInterval) {
-        return;
-      }
-      probeBurstCollected++;
-      probeBurstSurvivalSum += sampleSurvival;
-      if (probeBurstCollected >= DEFAULT_SURVIVAL_GUARD_PROBE_BURST_SIZE) {
-        double pProbe = probeBurstSurvivalSum / probeBurstCollected;
-        probeBurstCollected = 0;
-        probeBurstSurvivalSum = 0.0d;
-        flatRoutesSinceLastProbe.set(0L);
+      snap.probeBurstCollected++;
+      snap.probeBurstSurvivalSum += sampleSurvival;
+      if (snap.probeBurstCollected >= DEFAULT_SURVIVAL_GUARD_PROBE_BURST_SIZE) {
+        double pProbe = snap.probeBurstSurvivalSum / snap.probeBurstCollected;
+        snap.probeBurstCollected = 0;
+        snap.probeBurstSurvivalSum = 0.0d;
+        snap.flatRoutesSinceLastProbe.set(0L);
         double recoveryCeiling =
             config.getMaxVoronoiSurvivalRate() - config.getSurvivalGuardRecoveryMargin();
         if (pProbe <= recoveryCeiling) {
@@ -1524,6 +1663,7 @@ public class ChordalVoronoiRouter {
       if (hook != null) {
         hook.run();
       }
+      // Generation-checked under writeLock: a dead snap can never restore CHORDAL_VORONOI.
       recoverVoronoiFromSurvivalGuard(snap);
     }
   }
@@ -1588,19 +1728,15 @@ public class ChordalVoronoiRouter {
     }
   }
 
-  private void resetProbeBurstState() {
-    flatRoutesSinceLastProbe.set(0L);
-    synchronized (probeBurstLock) {
-      probeBurstCollected = 0;
-      probeBurstSurvivalSum = 0.0d;
-    }
-  }
-
+  /**
+   * Clears the router-global {@code FLAT_SIMD} latch flag. All generation-local statistics
+   * ({@code c_s}, {@code p_bar_hat}, {@code c_flat}, probe burst) are reset implicitly because
+   * every
+   * caller subsequently publishes a freshly constructed {@link RouterSnapshot} whose statistics
+   * start at {@code (0, NaN, 0, 0, 0.0)}.
+   */
   private void resetSurvivalGuardLocked() {
     survivalGuardTripped = false;
-    survivalSampleCount.set(0L);
-    observedSurvivalEwmaBits.set(Double.doubleToRawLongBits(Double.NaN));
-    resetProbeBurstState();
   }
 
   private static List<MatchResult> scanAllSubscriptions(float[] unitEmbedding,
@@ -1912,6 +2048,8 @@ public class ChordalVoronoiRouter {
       VoronoiCell[] probeCells = null;
       float[] probeCentroids = null;
       boolean probeCellsExact = false;
+      // Pre-churn and post-churn survival samples are never mixed: the snapshot published below
+      // carries its own fresh generation-local (c_flat, probe burst) = (0, 0, 0.0).
       if (survivalGuardTripped && config.getSurvivalGuardReprobeInterval() > 0
           && mCrit != Integer.MAX_VALUE && count > lowerSwitchThreshold && count >= 2) {
         RouterSnapshot prev = this.snapshot;
@@ -1920,18 +2058,12 @@ public class ChordalVoronoiRouter {
           probeCells = prev.probeCells;
           probeCentroids = prev.probeCentroidMatrix;
           probeCellsExact = false;
-          // Reset partial probe burst samples & counter on churn so pre-churn and post-churn
-          // survival samples are never mixed across snapshot generations.
-          resetProbeBurstState();
         } else {
           probeCells = buildSphericalVoronoiCells(list, dim);
           probeCentroids = buildCentroidMatrix(probeCells, dim);
           probeCellsExact = true;
           churnSinceLastCluster = 0;
-          resetProbeBurstState();
         }
-      } else {
-        resetProbeBurstState();
       }
       this.snapshot = new RouterSnapshot(RoutingMode.FLAT_SIMD, dim, count, subGen, nextSnapGen,
           flatIds, flatVecs, flatThresholds, new VoronoiCell[0], new float[0], probeCells,

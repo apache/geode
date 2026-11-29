@@ -666,7 +666,10 @@ public class ChordalVoronoiRouterTest {
     assertThat(router.isSurvivalGuardTripped()).isTrue();
     assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.FLAT_SIMD);
     assertThat(router.getEffectiveMCrit()).isEqualTo(Integer.MAX_VALUE);
-    assertThat(router.getObservedSurvivalRate()).isGreaterThanOrEqualTo(0.85d);
+    // The tripping CHORDAL_VORONOI generation's EWMA is recorded at latch publication; the newly
+    // published FLAT_SIMD generation starts with its own generation-local p_bar_hat = NaN.
+    assertThat(router.getSurvivalRateAtLastLatch()).isGreaterThanOrEqualTo(0.85d);
+    assertThat(router.getObservedSurvivalRate()).isZero();
     assertThat(router.getTelemetry().getSurvivalGuardReversionCount()).isEqualTo(1L);
     assertThat(router.getTelemetry().getActiveClusterCount()).isZero();
 
@@ -1698,7 +1701,19 @@ public class ChordalVoronoiRouterTest {
     assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.CHORDAL_VORONOI);
     assertThat(router.getTelemetry().getSurvivalGuardReversionCount()).isZero();
 
-    // Next fresh route on current snapshot g+1 cleanly trips the FLAT_SIMD latch!
+    // v32 generation-local statistics: the freshly published g+1 snapshot starts at
+    // (c_s, p_bar_hat) = (0, NaN), so it must accumulate its OWN 32 samples before latching; the
+    // stale g route's 32 samples never leak into g+1.
+    assertThat(router.getSurvivalSampleCountForTest()).isZero();
+    assertThat(Double.isNaN(router.getRawObservedSurvivalEwmaForTest())).isTrue();
+    for (int i = 1; i <= 31; i++) {
+      router.route(anchorA);
+      assertThat(router.isSurvivalGuardTripped()).isFalse();
+      assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.CHORDAL_VORONOI);
+    }
+    assertThat(router.getSurvivalSampleCountForTest()).isEqualTo(31L);
+
+    // 32nd fresh route on current snapshot g+1 cleanly trips the FLAT_SIMD latch!
     router.route(anchorA);
     assertThat(router.isSurvivalGuardTripped()).isTrue();
     assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.FLAT_SIMD);
@@ -1730,6 +1745,157 @@ public class ChordalVoronoiRouterTest {
     assertThat(router.route(anchorNew))
         .extracting(ChordalVoronoiRouter.MatchResult::getSubscriptionId)
         .contains("alg2-v31-race-sub");
+  }
+
+  /**
+   * v32 R1 M4 + R2 M4 (Theorem 3 / Algorithm 2 generation-local statistics): a route paused
+   * strictly AFTER capturing and validating {@code snap} (generation {@code g}) while subscription
+   * churn publishes a fresh {@code snap'} (generation {@code g + 1}) can only write {@code snap}'s
+   * own dead generation-local fields. Covers BOTH (A) the {@code CHORDAL_VORONOI} EWMA path, where
+   * the stale route even supplies the 32nd sample of its dead generation and reaches the latch, and
+   * (B) the {@code FLAT_SIMD} re-probe path with a partially collected probe burst. In both cases
+   * {@code snap'}'s {@code c_s == 0}, {@code isNaN(p_bar_hat)}, {@code c_flat == 0}, probe burst
+   * {@code == (0, 0.0)}, and routing mode are untouched.
+   */
+  @Test
+  public void staleRoutePausedAfterValidationCannotContaminateNewGenerationCountersOrEwma() {
+    int dim = 64;
+    Random rng = new Random(20261232L);
+    float[] anchorA = new float[dim];
+    anchorA[0] = 1.0f;
+    float[] anchorNew = new float[dim];
+    anchorNew[1] = 1.0f;
+    float[] orthogonalNonMatch = new float[dim];
+    orthogonalNonMatch[2] = 1.0f;
+
+    RouterConfig cfg = RouterConfig.builder(dim)
+        .numClusters(8)
+        .expectedSurvivalFraction(0.15d)
+        .hysteresisDelta(0.10d)
+        .maxVoronoiSurvivalRate(ChordalVoronoiRouter.DEFAULT_MAX_VORONOI_SURVIVAL_RATE)
+        .survivalGuardMinSamples(ChordalVoronoiRouter.DEFAULT_SURVIVAL_GUARD_MIN_SAMPLES)
+        .survivalGuardReprobeInterval(8)
+        .survivalGuardRecoveryMargin(ChordalVoronoiRouter.DEFAULT_SURVIVAL_GUARD_RECOVERY_MARGIN)
+        .randomSeed(20261232L)
+        .build();
+    ChordalVoronoiRouter router = new ChordalVoronoiRouter(cfg);
+    int mUp = router.getUpperSwitchThreshold();
+    List<VectorSubscription> subs = new ArrayList<>(mUp + 24);
+    for (int i = 0; i < mUp + 24; i++) {
+      subs.add(new VectorSubscription("alg2-v32-" + i, perturbVector(rng, anchorA, 0.04f), 0.70f));
+    }
+    router.addSubscriptions(subs);
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.CHORDAL_VORONOI);
+
+    // ---- Part A: CHORDAL_VORONOI EWMA path ----
+    // Accumulate 31 samples on generation g (one short of the 32-sample latch threshold).
+    for (int i = 0; i < 31; i++) {
+      router.route(anchorA);
+    }
+    assertThat(router.getSurvivalSampleCountForTest()).isEqualTo(31L);
+    assertThat(router.isSurvivalGuardTripped()).isFalse();
+
+    Object[] capturedA = new Object[2]; // {snap (gen g), snap' (gen g + 1)}
+    int[] validatedHookFired = new int[] {0};
+    int[] latchHookFired = new int[] {0};
+    router.afterSnapshotValidationHookForTest = () -> {
+      // Runs strictly after the route captured + validated snap and before any statistic write.
+      router.afterSnapshotValidationHookForTest = null;
+      validatedHookFired[0]++;
+      capturedA[0] = router.currentSnapshotForTest();
+      router.addSubscription(new VectorSubscription("alg2-v32-churn-a", anchorNew, 0.95f));
+      capturedA[1] = router.currentSnapshotForTest();
+    };
+    router.beforeLatchLockHookForTest = () -> latchHookFired[0]++;
+    try {
+      router.route(anchorA); // paused route on g; released after g + 1 is published
+    } finally {
+      router.afterSnapshotValidationHookForTest = null;
+      router.beforeLatchLockHookForTest = null;
+    }
+    assertThat(validatedHookFired[0]).isEqualTo(1);
+    long g = ChordalVoronoiRouter.snapshotGenerationOfForTest(capturedA[0]);
+    assertThat(ChordalVoronoiRouter.snapshotGenerationOfForTest(capturedA[1])).isEqualTo(g + 1L);
+    assertThat(router.getSnapshotGeneration()).isEqualTo(g + 1L);
+    // The stale route wrote ONLY its own dead generation g: its 32nd sample even reached the latch
+    // on g's statistics, which the generation-checked writeLock publication rejected.
+    assertThat(ChordalVoronoiRouter.survivalSampleCountOfForTest(capturedA[0])).isEqualTo(32L);
+    assertThat(latchHookFired[0]).isEqualTo(1);
+    // snap' (g + 1) generation-local statistics are 100% untouched.
+    assertThat(router.getSurvivalSampleCountForTest()).isZero();
+    assertThat(Double.isNaN(router.getRawObservedSurvivalEwmaForTest())).isTrue();
+    assertThat(router.getFlatRoutesSinceLastProbeForTest()).isZero();
+    assertThat(router.getProbeBurstCollectedForTest()).isZero();
+    assertThat(router.getProbeBurstSurvivalSumForTest()).isEqualTo(0.0d);
+    assertThat(ChordalVoronoiRouter.survivalSampleCountOfForTest(capturedA[1])).isZero();
+    assertThat(Double.isNaN(ChordalVoronoiRouter.rawObservedSurvivalEwmaOfForTest(capturedA[1])))
+        .isTrue();
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.CHORDAL_VORONOI);
+    assertThat(router.isSurvivalGuardTripped()).isFalse();
+    assertThat(router.getTelemetry().getSurvivalGuardReversionCount()).isZero();
+    assertThat(router.getObservedSurvivalRate()).isZero();
+
+    // g + 1 must now accumulate its OWN 32 samples before latching.
+    for (int i = 1; i <= 31; i++) {
+      router.route(anchorA);
+      assertThat(router.isSurvivalGuardTripped()).isFalse();
+    }
+    router.route(anchorA);
+    assertThat(router.isSurvivalGuardTripped()).isTrue();
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.FLAT_SIMD);
+
+    // ---- Part B: FLAT_SIMD re-probe path (c_flat + partial probe burst) ----
+    // reprobeInterval = 8: routes 1..7 only bump c_flat, routes 8..12 collect 5 burst samples.
+    for (int i = 0; i < 12; i++) {
+      router.route(orthogonalNonMatch);
+    }
+    assertThat(router.getFlatRoutesSinceLastProbeForTest()).isEqualTo(12L);
+    assertThat(router.getProbeBurstCollectedForTest()).isEqualTo(5);
+
+    Object[] capturedB = new Object[2];
+    router.afterSnapshotValidationHookForTest = () -> {
+      router.afterSnapshotValidationHookForTest = null;
+      validatedHookFired[0]++;
+      capturedB[0] = router.currentSnapshotForTest();
+      router.addSubscription(new VectorSubscription("alg2-v32-churn-b", anchorNew, 0.95f));
+      capturedB[1] = router.currentSnapshotForTest();
+    };
+    try {
+      router.route(orthogonalNonMatch); // paused FLAT_SIMD route on h; released after h + 1
+    } finally {
+      router.afterSnapshotValidationHookForTest = null;
+    }
+    assertThat(validatedHookFired[0]).isEqualTo(2);
+    long h = ChordalVoronoiRouter.snapshotGenerationOfForTest(capturedB[0]);
+    assertThat(ChordalVoronoiRouter.snapshotGenerationOfForTest(capturedB[1])).isEqualTo(h + 1L);
+    assertThat(router.getSnapshotGeneration()).isEqualTo(h + 1L);
+    // Stale write landed only in dead generation h (c_flat 12 -> 13, burst 5 -> 6).
+    assertThat(ChordalVoronoiRouter.flatRoutesSinceLastProbeOfForTest(capturedB[0]))
+        .isEqualTo(13L);
+    assertThat(ChordalVoronoiRouter.probeBurstCollectedOfForTest(capturedB[0])).isEqualTo(6);
+    // snap' (h + 1) is 100% untouched.
+    assertThat(router.getFlatRoutesSinceLastProbeForTest()).isZero();
+    assertThat(router.getProbeBurstCollectedForTest()).isZero();
+    assertThat(router.getProbeBurstSurvivalSumForTest()).isEqualTo(0.0d);
+    assertThat(router.getSurvivalSampleCountForTest()).isZero();
+    assertThat(Double.isNaN(router.getRawObservedSurvivalEwmaForTest())).isTrue();
+    assertThat(router.getCurrentMode()).isEqualTo(RoutingMode.FLAT_SIMD);
+    assertThat(router.isSurvivalGuardTripped()).isTrue();
+    assertThat(router.getSurvivalGuardRecoveryCount()).isZero();
+
+    // Zero-subscriber (M == 0) branch reports the captured snapshot's own generation and writes no
+    // statistic of any generation.
+    ChordalVoronoiRouter empty = new ChordalVoronoiRouter(cfg);
+    empty.addSubscription(new VectorSubscription("alg2-v32-solo", anchorA, 0.9f));
+    assertThat(empty.removeSubscription("alg2-v32-solo")).isTrue();
+    long emptyGen = empty.getSubscriptionGeneration();
+    ChordalVoronoiRouter.RoutingDecision emptyDecision =
+        empty.routeNormalizedWithGeneration(anchorA);
+    assertThat(emptyDecision.getMatches()).isEmpty();
+    assertThat(emptyDecision.getSubscriptionGeneration()).isEqualTo(emptyGen).isEqualTo(2L);
+    assertThat(empty.getSurvivalSampleCountForTest()).isZero();
+    assertThat(Double.isNaN(empty.getRawObservedSurvivalEwmaForTest())).isTrue();
+    assertThat(empty.getFlatRoutesSinceLastProbeForTest()).isZero();
   }
 
   private static float[] randomUnitVector(Random rng, int dim) {

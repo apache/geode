@@ -99,6 +99,13 @@ public class RvvMonotonicVectorDispatcher {
   public static final long DEFAULT_MAX_HOLDBACK_AGE_MILLIS = 5_000L;
 
   /**
+   * Monotonic primary {@code canonicalTerm} stamped by a never-promoted original bucket primary.
+   * Every primary promotion advances the bucket's term to {@code max(observed) + 1}; speculative
+   * entries carry term {@code 0}.
+   */
+  public static final long INITIAL_CANONICAL_TERM = 1L;
+
+  /**
    * Callback invoked whenever a per-{@code (bucketId, memberId)} holdback gap is force-closed due
    * to exceeding {@code maxHoldbackGap} or {@code maxHoldbackAgeMillis}, notifying listeners that
    * the skipped version hole requires subscriber resynchronization.
@@ -243,6 +250,44 @@ public class RvvMonotonicVectorDispatcher {
   public interface CanonicalAdmissionMatchReplicator {
     void replicateCanonicalAdmissionMatches(int bucketId, String memberId, long regionVersion,
         List<ChordalVoronoiRouter.MatchResult> canonicalMatches, long subscriptionGeneration);
+
+    /**
+     * Term-stamped variant always invoked by the dispatcher. Legacy (term-less) replicators drop
+     * {@code canonicalTerm}; {@link TermFencedCanonicalAdmissionMatchReplicator} implementations
+     * forward it to
+     * {@link RvvMonotonicVectorDispatcher#applyReplicatedCanonicalAdmissionMatches(int, String, long, List, long, long)}
+     * on every surviving promotable backup so Rule 1 term fencing applies.
+     */
+    default void replicateCanonicalAdmissionMatches(int bucketId, String memberId,
+        long regionVersion, List<ChordalVoronoiRouter.MatchResult> canonicalMatches,
+        long subscriptionGeneration, long canonicalTerm) {
+      replicateCanonicalAdmissionMatches(bucketId, memberId, regionVersion, canonicalMatches,
+          subscriptionGeneration);
+    }
+  }
+
+  /**
+   * Term-fenced {@link CanonicalAdmissionMatchReplicator}: synchronously replicates the canonical
+   * decision {@code (canonicalMatches, subscriptionGeneration, canonicalTerm)} for
+   * {@code (bucketId, memberId, regionVersion)} to ALL surviving promotable backups and returns
+   * only
+   * after every backup applied it (or throws, aborting dispatch / promotion publication).
+   */
+  @FunctionalInterface
+  public interface TermFencedCanonicalAdmissionMatchReplicator
+      extends CanonicalAdmissionMatchReplicator {
+    @Override
+    default void replicateCanonicalAdmissionMatches(int bucketId, String memberId,
+        long regionVersion, List<ChordalVoronoiRouter.MatchResult> canonicalMatches,
+        long subscriptionGeneration) {
+      replicateCanonicalAdmissionMatches(bucketId, memberId, regionVersion, canonicalMatches,
+          subscriptionGeneration, 0L);
+    }
+
+    @Override
+    void replicateCanonicalAdmissionMatches(int bucketId, String memberId, long regionVersion,
+        List<ChordalVoronoiRouter.MatchResult> canonicalMatches, long subscriptionGeneration,
+        long canonicalTerm);
   }
 
   /**
@@ -385,6 +430,11 @@ public class RvvMonotonicVectorDispatcher {
     private final List<ChordalVoronoiRouter.MatchResult> admissionMatches;
     private final long subscriptionGeneration;
     private final boolean canonicalAdmissionMatches;
+    /**
+     * Monotonic primary term {@code canonicalTerm >= 0} under which this entry's canonical decision
+     * was made ({@code 0} for speculative entries or legacy term-less canonical decisions).
+     */
+    private final long canonicalTerm;
 
     public TailMutation(Object key, float[] normalizedVector, int bucketId, String memberId,
         long regionVersion, int entryVersion, long timestamp) {
@@ -403,6 +453,19 @@ public class RvvMonotonicVectorDispatcher {
         long regionVersion, int entryVersion, long timestamp,
         List<ChordalVoronoiRouter.MatchResult> admissionMatches, long subscriptionGeneration,
         boolean canonicalAdmissionMatches) {
+      this(key, normalizedVector, bucketId, memberId, regionVersion, entryVersion, timestamp,
+          admissionMatches, subscriptionGeneration, canonicalAdmissionMatches, 0L);
+    }
+
+    /**
+     * Creates a retained tail entry whose (canonical) admission decision is stamped with the
+     * monotonic primary term {@code canonicalTerm} (ignored and forced to {@code 0} for speculative
+     * entries).
+     */
+    public TailMutation(Object key, float[] normalizedVector, int bucketId, String memberId,
+        long regionVersion, int entryVersion, long timestamp,
+        List<ChordalVoronoiRouter.MatchResult> admissionMatches, long subscriptionGeneration,
+        boolean canonicalAdmissionMatches, long canonicalTerm) {
       if (memberId == null || memberId.isEmpty()) {
         throw new IllegalArgumentException("memberId must not be null or empty");
       }
@@ -423,6 +486,7 @@ public class RvvMonotonicVectorDispatcher {
           : Collections.unmodifiableList(new ArrayList<>(admissionMatches));
       this.subscriptionGeneration = Math.max(0L, subscriptionGeneration);
       this.canonicalAdmissionMatches = canonicalAdmissionMatches && admissionMatches != null;
+      this.canonicalTerm = this.canonicalAdmissionMatches ? Math.max(0L, canonicalTerm) : 0L;
     }
 
     private TailMutation(int bucketId, String memberId, long regionVersion, long timestamp) {
@@ -443,22 +507,32 @@ public class RvvMonotonicVectorDispatcher {
       this.admissionMatches = Collections.emptyList();
       this.subscriptionGeneration = 0L;
       this.canonicalAdmissionMatches = true;
+      this.canonicalTerm = 0L;
     }
 
     /**
      * Returns an immutable copy of this {@code TailMutation} whose speculative local match set has
      * been overwritten by the primary-authoritative canonical match set and subscription
-     * generation.
+     * generation, retaining this entry's current {@code canonicalTerm} (legacy term-less path).
      */
     TailMutation withCanonicalAdmissionMatches(
         List<ChordalVoronoiRouter.MatchResult> canonicalMatches, long subGen) {
+      return withCanonicalAdmissionMatches(canonicalMatches, subGen, canonicalTerm);
+    }
+
+    /**
+     * Returns an immutable copy of this {@code TailMutation} carrying the canonical decision
+     * {@code (canonicalMatches, subGen)} stamped with monotonic primary term {@code term}.
+     */
+    TailMutation withCanonicalAdmissionMatches(
+        List<ChordalVoronoiRouter.MatchResult> canonicalMatches, long subGen, long term) {
       if (nonMatchingMarker) {
         return this;
       }
       List<ChordalVoronoiRouter.MatchResult> safeMatches =
           canonicalMatches == null ? Collections.emptyList() : canonicalMatches;
       return new TailMutation(key, normalizedVector, bucketId, memberId, regionVersion,
-          entryVersion, timestamp, safeMatches, subGen, true);
+          entryVersion, timestamp, safeMatches, subGen, true, term);
     }
 
     static TailMutation nonMatchingMarker(int bucketId, String memberId, long regionVersion,
@@ -494,6 +568,14 @@ public class RvvMonotonicVectorDispatcher {
 
     public long getSubscriptionGeneration() {
       return subscriptionGeneration;
+    }
+
+    /**
+     * Returns the monotonic primary term under which this entry's canonical decision was made
+     * ({@code 0} for {@link AdmissionMatchState#SPECULATIVE} entries).
+     */
+    public long getCanonicalTerm() {
+      return canonicalTerm;
     }
 
     /**
@@ -603,16 +685,44 @@ public class RvvMonotonicVectorDispatcher {
   private static final class CanonicalMatchRecord {
     final List<ChordalVoronoiRouter.MatchResult> matches;
     final long subscriptionGeneration;
+    final long canonicalTerm;
 
     CanonicalMatchRecord(List<ChordalVoronoiRouter.MatchResult> matches,
-        long subscriptionGeneration) {
+        long subscriptionGeneration, long canonicalTerm) {
       this.matches = matches == null ? Collections.emptyList()
           : Collections.unmodifiableList(new ArrayList<>(matches));
       this.subscriptionGeneration = Math.max(0L, subscriptionGeneration);
+      this.canonicalTerm = Math.max(0L, canonicalTerm);
     }
   }
 
+  /** Outcome of applying a replicated canonical decision on a backup replica. */
+  enum CanonicalApplyOutcome {
+    /** Installed onto an already-buffered tail / holdback entry. */
+    UPDATED_IN_PLACE,
+    /** Staged in {@code pendingCanonicalMatchesByMember} until the bucket entry arrives. */
+    STAGED,
+    /** Rejected: strictly lower {@code canonicalTerm} than the retained canonical decision. */
+    REJECTED_STALE_TERM,
+    /** Ignored: same {@code canonicalTerm} canonical decision already retained (idempotent). */
+    DUPLICATE_TERM,
+    /** Ignored: {@code regionVersion <= V_floor}. */
+    BELOW_FLOOR
+  }
+
   private static final class BucketState {
+    /**
+     * Highest monotonic primary term observed for this bucket (own promotions and replicated
+     * canonical decisions). A never-promoted original primary stamps
+     * {@link #INITIAL_CANONICAL_TERM}.
+     */
+    volatile long canonicalTerm = INITIAL_CANONICAL_TERM;
+    /**
+     * Term under which this replica currently acts as PROMOTED primary ({@code 0} if never
+     * promoted). Inherited canonical entries with {@code canonicalTerm < promotedPrimaryTerm} must
+     * be re-published to all surviving backups before being exposed (Rule 2).
+     */
+    long promotedPrimaryTerm = 0L;
     final Map<String, TreeMap<Long, TailMutation>> tailByMember = new HashMap<>();
     final Map<String, TreeMap<Long, CanonicalMatchRecord>> pendingCanonicalMatchesByMember =
         new HashMap<>();
@@ -779,7 +889,7 @@ public class RvvMonotonicVectorDispatcher {
       if (!enforceContiguous) {
         if (stream != null && !stream.isEmpty()) {
           for (Map.Entry<Long, TailMutation> entry : stream.tailMap(frontier, false).entrySet()) {
-            if (entry.getValue().isCanonicalConfirmed()) {
+            if (isDurablyCanonicalLocked(entry.getValue())) {
               frontier = entry.getKey();
             } else {
               break;
@@ -800,7 +910,7 @@ public class RvvMonotonicVectorDispatcher {
       if (stream != null && !stream.isEmpty()) {
         for (Map.Entry<Long, TailMutation> entry : stream.tailMap(frontier, false).entrySet()) {
           long v = entry.getKey();
-          if (v == frontier + 1L && v <= ceiling && entry.getValue().isCanonicalConfirmed()) {
+          if (v == frontier + 1L && v <= ceiling && isDurablyCanonicalLocked(entry.getValue())) {
             frontier = v;
           } else {
             break;
@@ -808,6 +918,20 @@ public class RvvMonotonicVectorDispatcher {
         }
       }
       return frontier;
+    }
+
+    /**
+     * Rule 2 publication guard for {@code V_canon}: on a promoted primary (term
+     * {@code promotedPrimaryTerm > 0}) an inherited canonical entry counts toward the durable
+     * canonical frontier only once it has been re-published to all surviving promotable backups
+     * under the promoted term ({@code canonicalTerm >= promotedPrimaryTerm}).
+     */
+    private boolean isDurablyCanonicalLocked(TailMutation mutation) {
+      if (!mutation.isCanonicalConfirmed()) {
+        return false;
+      }
+      return mutation.isNonMatchingMarker() || promotedPrimaryTerm <= 0L
+          || mutation.getCanonicalTerm() >= promotedPrimaryTerm;
     }
 
     long getSinkDeliveredVersion(String memberId) {
@@ -828,12 +952,13 @@ public class RvvMonotonicVectorDispatcher {
       }
       TreeMap<Long, CanonicalMatchRecord> pendingCanonical =
           pendingCanonicalMatchesByMember.get(mutation.memberId);
-      if (pendingCanonical != null && !mutation.isCanonicalAdmissionMatches()
-          && !mutation.isNonMatchingMarker()) {
-        CanonicalMatchRecord canonical = pendingCanonical.remove(mutation.regionVersion);
-        if (canonical != null) {
+      if (pendingCanonical != null && !mutation.isNonMatchingMarker()) {
+        CanonicalMatchRecord canonical = pendingCanonical.get(mutation.regionVersion);
+        if (canonical != null && (!mutation.isCanonicalAdmissionMatches()
+            || canonical.canonicalTerm > mutation.getCanonicalTerm())) {
+          pendingCanonical.remove(mutation.regionVersion);
           mutation = mutation.withCanonicalAdmissionMatches(canonical.matches,
-              canonical.subscriptionGeneration);
+              canonical.subscriptionGeneration, canonical.canonicalTerm);
         }
       }
       TreeMap<Long, TailMutation> stream =
@@ -841,8 +966,10 @@ public class RvvMonotonicVectorDispatcher {
       TailMutation existing = stream.get(mutation.regionVersion);
       if (existing == null) {
         stream.put(mutation.regionVersion, mutation);
-      } else if (!existing.isCanonicalAdmissionMatches()
-          && mutation.isCanonicalAdmissionMatches()) {
+      } else if (mutation.isCanonicalAdmissionMatches()
+          && (!existing.isCanonicalAdmissionMatches()
+              || mutation.getCanonicalTerm() > existing.getCanonicalTerm())) {
+        // Rule 1: canonical-to-canonical replacement only under a strictly higher canonicalTerm
         stream.put(mutation.regionVersion, mutation);
       }
       List<Long> evictedVersions = null;
@@ -862,40 +989,112 @@ public class RvvMonotonicVectorDispatcher {
       return evictedVersions == null ? Collections.emptyList() : evictedVersions;
     }
 
+    /**
+     * Legacy term-less canonical application (unconditional overwrite, retaining each entry's
+     * existing {@code canonicalTerm}). Prefer the term-fenced
+     * {@link #applyCanonicalAdmissionMatches(String, long, List, long, long, boolean)}.
+     */
     synchronized boolean applyCanonicalAdmissionMatches(String memberId, long regionVersion,
         List<ChordalVoronoiRouter.MatchResult> canonicalMatches, long subscriptionGeneration) {
+      return applyCanonicalAdmissionMatches(memberId, regionVersion, canonicalMatches,
+          subscriptionGeneration, -1L, false) == CanonicalApplyOutcome.UPDATED_IN_PLACE;
+    }
+
+    /**
+     * Applies a replicated canonical decision. When {@code termFenced}, enforces Rule 1: an
+     * incoming
+     * decision {@code (canonicalMatches, subscriptionGeneration, canonicalTerm)} replaces a
+     * retained
+     * entry (tail, holdback, or staged pending record) iff that entry is not yet canonical or
+     * {@code canonicalTerm > existing.canonicalTerm}; a strictly lower term is rejected as stale
+     * and
+     * an equal term is an idempotent duplicate. The bucket's observed term advances monotonically.
+     */
+    synchronized CanonicalApplyOutcome applyCanonicalAdmissionMatches(String memberId,
+        long regionVersion, List<ChordalVoronoiRouter.MatchResult> canonicalMatches,
+        long subscriptionGeneration, long incomingTerm, boolean termFenced) {
       long floor = replayFloorByMember.getOrDefault(memberId, 0L);
       if (regionVersion <= floor) {
-        return false;
+        return CanonicalApplyOutcome.BELOW_FLOOR;
+      }
+      if (termFenced && incomingTerm > canonicalTerm) {
+        canonicalTerm = incomingTerm;
       }
       List<ChordalVoronoiRouter.MatchResult> safeMatches = canonicalMatches == null
           ? Collections.emptyList()
           : Collections.unmodifiableList(new ArrayList<>(canonicalMatches));
-      boolean updatedInPlace = false;
       TreeMap<Long, TailMutation> stream = tailByMember.get(memberId);
-      if (stream != null) {
-        TailMutation existing = stream.get(regionVersion);
-        if (existing != null) {
-          stream.put(regionVersion,
-              existing.withCanonicalAdmissionMatches(safeMatches, subscriptionGeneration));
-          updatedInPlace = true;
+      TailMutation existing = stream == null ? null : stream.get(regionVersion);
+      TreeMap<Long, TailMutation> held = holdbackByMember.get(memberId);
+      TailMutation existingHeld = held == null ? null : held.get(regionVersion);
+      TreeMap<Long, CanonicalMatchRecord> pending = pendingCanonicalMatchesByMember.get(memberId);
+      CanonicalMatchRecord existingPending = pending == null ? null : pending.get(regionVersion);
+      if (termFenced) {
+        CanonicalApplyOutcome fence = fenceCanonicalTerm(existing, incomingTerm);
+        if (fence == null) {
+          fence = fenceCanonicalTerm(existingHeld, incomingTerm);
+        }
+        if (fence == null && existing == null && existingHeld == null
+            && existingPending != null) {
+          if (incomingTerm < existingPending.canonicalTerm) {
+            fence = CanonicalApplyOutcome.REJECTED_STALE_TERM;
+          } else if (incomingTerm == existingPending.canonicalTerm) {
+            fence = CanonicalApplyOutcome.DUPLICATE_TERM;
+          }
+        }
+        if (fence != null) {
+          return fence;
         }
       }
-      TreeMap<Long, TailMutation> held = holdbackByMember.get(memberId);
-      if (held != null) {
-        TailMutation existingHeld = held.get(regionVersion);
-        if (existingHeld != null) {
-          held.put(regionVersion,
-              existingHeld.withCanonicalAdmissionMatches(safeMatches, subscriptionGeneration));
-          updatedInPlace = true;
-        }
+      boolean updatedInPlace = false;
+      if (existing != null) {
+        stream.put(regionVersion, termFenced
+            ? existing.withCanonicalAdmissionMatches(safeMatches, subscriptionGeneration,
+                incomingTerm)
+            : existing.withCanonicalAdmissionMatches(safeMatches, subscriptionGeneration));
+        updatedInPlace = true;
+      }
+      if (existingHeld != null) {
+        held.put(regionVersion, termFenced
+            ? existingHeld.withCanonicalAdmissionMatches(safeMatches, subscriptionGeneration,
+                incomingTerm)
+            : existingHeld.withCanonicalAdmissionMatches(safeMatches, subscriptionGeneration));
+        updatedInPlace = true;
       }
       if (!updatedInPlace) {
         pendingCanonicalMatchesByMember
             .computeIfAbsent(memberId, ignored -> new TreeMap<>())
-            .put(regionVersion, new CanonicalMatchRecord(safeMatches, subscriptionGeneration));
+            .put(regionVersion, new CanonicalMatchRecord(safeMatches, subscriptionGeneration,
+                termFenced ? incomingTerm : 0L));
+        return CanonicalApplyOutcome.STAGED;
       }
-      return updatedInPlace;
+      return CanonicalApplyOutcome.UPDATED_IN_PLACE;
+    }
+
+    private static CanonicalApplyOutcome fenceCanonicalTerm(TailMutation existing,
+        long incomingTerm) {
+      if (existing == null || existing.isNonMatchingMarker()
+          || !existing.isCanonicalConfirmed()) {
+        return null;
+      }
+      if (incomingTerm < existing.getCanonicalTerm()) {
+        return CanonicalApplyOutcome.REJECTED_STALE_TERM;
+      }
+      if (incomingTerm == existing.getCanonicalTerm()) {
+        return CanonicalApplyOutcome.DUPLICATE_TERM;
+      }
+      return null;
+    }
+
+    /**
+     * Rule 2 entry point: advances this bucket to promoted-primary term
+     * {@code max(observed + 1, requestedTerm)} and returns it.
+     */
+    synchronized long beginPromotionTerm(long requestedTerm) {
+      long newTerm = Math.max(canonicalTerm + 1L, requestedTerm);
+      canonicalTerm = newTerm;
+      promotedPrimaryTerm = newTerm;
+      return newTerm;
     }
 
     synchronized TailMutation getTailMutation(String memberId, long regionVersion) {
@@ -1352,6 +1551,8 @@ public class RvvMonotonicVectorDispatcher {
   private final AtomicLong canonicalAdmissionMatchesReplicatedCount = new AtomicLong();
   private final AtomicLong canonicalAdmissionMatchesAppliedCount = new AtomicLong();
   private final AtomicLong speculativeEntriesFinalizedOnPromotionCount = new AtomicLong();
+  private final AtomicLong staleCanonicalTermRejectedCount = new AtomicLong();
+  private final AtomicLong inheritedCanonicalRepublishedCount = new AtomicLong();
   private final Object idleSchedulerLock = new Object();
   private volatile Executor dispatchExecutor;
   private volatile int heartbeatIntervalEvents;
@@ -1738,6 +1939,60 @@ public class RvvMonotonicVectorDispatcher {
   }
 
   /**
+   * Term-fenced application (Rule 1) of a replicated canonical decision
+   * {@code (canonicalMatches, subscriptionGeneration, canonicalTerm)} for
+   * {@code (bucketId, memberId, regionVersion)}. The decision is accepted iff the retained entry is
+   * not yet canonical or {@code canonicalTerm > existing.getCanonicalTerm()}: a promoted
+   * successor's higher-term decision {@code (C2, term=2)} overwrites a stale term-1 {@code C1},
+   * while a delayed lower-term {@code (C1, term=1)} is rejected (counted in
+   * {@link #getStaleCanonicalTermRejectedCount()}); an equal-term re-delivery is an idempotent
+   * no-op. The bucket's observed {@code canonicalTerm} advances monotonically to
+   * {@code max(observed, canonicalTerm)}.
+   *
+   * @return {@code true} iff an already-buffered {@link TailMutation} was updated in place.
+   */
+  public boolean applyReplicatedCanonicalAdmissionMatches(int bucketId, String memberId,
+      long regionVersion, List<ChordalVoronoiRouter.MatchResult> canonicalMatches,
+      long subscriptionGeneration, long canonicalTerm) {
+    if (memberId == null || memberId.isEmpty() || regionVersion <= 0L) {
+      return false;
+    }
+    if (canonicalTerm < 0L) {
+      throw new IllegalArgumentException("canonicalTerm must be >= 0, got: " + canonicalTerm);
+    }
+    canonicalAdmissionMatchesAppliedCount.incrementAndGet();
+    BucketState state = bucketStates.computeIfAbsent(bucketId, ignored -> new BucketState());
+    CanonicalApplyOutcome outcome = state.applyCanonicalAdmissionMatches(memberId,
+        regionVersion, canonicalMatches, subscriptionGeneration, canonicalTerm, true);
+    if (outcome == CanonicalApplyOutcome.REJECTED_STALE_TERM) {
+      staleCanonicalTermRejectedCount.incrementAndGet();
+    }
+    return outcome == CanonicalApplyOutcome.UPDATED_IN_PLACE;
+  }
+
+  /**
+   * Returns the highest monotonic primary {@code canonicalTerm} observed for {@code bucketId}
+   * ({@link #INITIAL_CANONICAL_TERM} for a never-promoted bucket).
+   */
+  public long getCanonicalTerm(int bucketId) {
+    BucketState state = bucketStates.get(bucketId);
+    return state == null ? INITIAL_CANONICAL_TERM : state.canonicalTerm;
+  }
+
+  /** Number of replicated canonical decisions rejected by Rule 1 for carrying a stale term. */
+  public long getStaleCanonicalTermRejectedCount() {
+    return staleCanonicalTermRejectedCount.get();
+  }
+
+  /**
+   * Number of inherited canonical entries re-published under a promoted term to all surviving
+   * backups before exposure (Rule 2 publication guard).
+   */
+  public long getInheritedCanonicalRepublishedCount() {
+    return inheritedCanonicalRepublishedCount.get();
+  }
+
+  /**
    * Returns the retained {@link TailMutation} for {@code (bucketId, memberId, regionVersion)}, or
    * {@code null} if absent or compacted.
    */
@@ -1815,18 +2070,21 @@ public class RvvMonotonicVectorDispatcher {
         router.routeNormalizedWithGeneration(normalized);
     List<ChordalVoronoiRouter.MatchResult> admissionMatches = decision.getMatches();
     long subGen = decision.getSubscriptionGeneration();
+    // Every canonical decision is stamped with this primary's monotonic canonicalTerm
+    long primaryTerm = isPrimary ? state.canonicalTerm : 0L;
 
     if (isPrimary) {
       CanonicalAdmissionMatchReplicator matchReplicator = this.canonicalAdmissionMatchReplicator;
       if (matchReplicator != null) {
         matchReplicator.replicateCanonicalAdmissionMatches(bucketId, memberId, effectiveVersion,
-            admissionMatches, subGen);
+            admissionMatches, subGen, primaryTerm);
         canonicalAdmissionMatchesReplicatedCount.incrementAndGet();
       }
     }
 
     TailMutation mutation = new TailMutation(key, normalized, bucketId, memberId, effectiveVersion,
-        entryVersion, System.currentTimeMillis(), admissionMatches, subGen, isPrimary);
+        entryVersion, System.currentTimeMillis(), admissionMatches, subGen, isPrimary,
+        primaryTerm);
 
     List<TailOverflowRecord> overflows = null;
     List<HoldbackGapRecord> gapRecords = null;
@@ -1977,6 +2235,7 @@ public class RvvMonotonicVectorDispatcher {
     List<ContinuousVectorEvent> emitted = new ArrayList<>();
     synchronized (subscriberRegistryLock) {
       synchronized (state) {
+        state.beginPromotionTerm(0L);
         List<TailMutation> toReplay = state.collectReplayableTail(recoveredBucketEntries,
             maxTailPerStream, overflows);
         reconcileOverflowRecordsLocked(state, overflows);
@@ -2051,6 +2310,22 @@ public class RvvMonotonicVectorDispatcher {
    */
   public List<ContinuousVectorEvent> onPrimaryPromotion(int bucketId,
       Collection<TailMutation> recoveredBucketEntries) {
+    return onPrimaryPromotion(bucketId, recoveredBucketEntries, 0L);
+  }
+
+  /**
+   * Promotes this replica to primary for {@code bucketId} under monotonic primary term
+   * {@code max(observedTerm + 1, requestedTerm)} and replays all uncheckpointed tail mutations.
+   * Rule 2 publication guard: every replayed entry (speculative entries finalized now, and
+   * inherited
+   * canonical entries whose {@code canonicalTerm} is older than the promoted term) is re-published
+   * as {@code (matches, subscriptionGeneration, newTerm)} via
+   * {@link CanonicalAdmissionMatchReplicator}
+   * to ALL surviving promotable backups strictly BEFORE its version is exposed to subscribers,
+   * advanced into {@code durableCanonicalFrontier}, or covered by a promotion watermark heartbeat.
+   */
+  public List<ContinuousVectorEvent> onPrimaryPromotion(int bucketId,
+      Collection<TailMutation> recoveredBucketEntries, long requestedTerm) {
     totalPromotionsHandled.incrementAndGet();
     BucketState state = bucketStates.computeIfAbsent(bucketId, ignored -> new BucketState());
     List<TailOverflowRecord> overflows = new ArrayList<>();
@@ -2058,6 +2333,7 @@ public class RvvMonotonicVectorDispatcher {
     List<ContinuousVectorEvent> emitted = new ArrayList<>();
     synchronized (subscriberRegistryLock) {
       synchronized (state) {
+        state.beginPromotionTerm(requestedTerm);
         List<TailMutation> toReplay = state.collectReplayableTail(recoveredBucketEntries,
             maxTailPerStream, overflows);
         reconcileOverflowRecordsLocked(state, overflows);
@@ -2126,7 +2402,8 @@ public class RvvMonotonicVectorDispatcher {
       List<TailMutation> toReplay = state.collectReplayableTailForReconnect(bucketId,
           clientHighWaterByMember, enforceContiguousVersions, maxVersionByMember, floorViolations);
       for (TailMutation mutation : toReplay) {
-        emitted.addAll(evaluateAndDispatch(state, mutation, true, targetSink));
+        TailMutation published = publishBeforeReconnectExposureLocked(state, mutation);
+        emitted.addAll(evaluateAndDispatch(state, published, true, targetSink));
       }
       emitStreamWatermarksLocked(state, bucketId, maxVersionByMember, targetSink);
       if (onReplayedUnderLock != null) {
@@ -2331,7 +2608,8 @@ public class RvvMonotonicVectorDispatcher {
                 null,
                 maxVersionByMember, floorViolations);
             for (TailMutation mutation : toReplay) {
-              emitted.addAll(evaluateAndDispatch(state, mutation, true, targetSink));
+              TailMutation published = publishBeforeReconnectExposureLocked(state, mutation);
+              emitted.addAll(evaluateAndDispatch(state, published, true, targetSink));
             }
             emitStreamWatermarksLocked(state, bucketId, maxVersionByMember, targetSink);
             if (onReplayedUnderLock != null) {
@@ -3458,13 +3736,36 @@ public class RvvMonotonicVectorDispatcher {
    */
   private TailMutation finalizeSpeculativeOnPromotionLocked(BucketState state,
       TailMutation mutation) {
-    if (mutation.isNonMatchingMarker() || mutation.isCanonicalConfirmed()) {
+    if (!needsCanonicalPublicationLocked(state, mutation)) {
       return mutation;
     }
-    ChordalVoronoiRouter.RoutingDecision decision =
-        router.routeNormalizedWithGeneration(mutation.getNormalizedVectorUnsafe());
-    TailMutation finalized = mutation.withCanonicalAdmissionMatches(decision.getMatches(),
-        decision.getSubscriptionGeneration());
+    // Rule 2 (publication guard): the decision exposed for v under this replica's promoted term is
+    // either the inherited canonical decision (re-stamped with the new term) or, for a speculative
+    // entry, a freshly derived canonical decision. It is replicated to ALL surviving promotable
+    // backups strictly BEFORE the caller dispatches v, advances durableCanonicalFrontier, or emits
+    // a
+    // covering heartbeat; a replication failure propagates and aborts exposure of v.
+    long term = state.canonicalTerm;
+    boolean inherited = mutation.isCanonicalConfirmed();
+    List<ChordalVoronoiRouter.MatchResult> matches;
+    long subGen;
+    if (inherited) {
+      matches = mutation.getAdmissionMatches();
+      subGen = mutation.getSubscriptionGeneration();
+    } else {
+      ChordalVoronoiRouter.RoutingDecision decision =
+          router.routeNormalizedWithGeneration(mutation.getNormalizedVectorUnsafe());
+      matches = decision.getMatches();
+      subGen = decision.getSubscriptionGeneration();
+    }
+    TailMutation finalized = mutation.withCanonicalAdmissionMatches(matches, subGen, term);
+    CanonicalAdmissionMatchReplicator matchReplicator = this.canonicalAdmissionMatchReplicator;
+    if (matchReplicator != null) {
+      matchReplicator.replicateCanonicalAdmissionMatches(mutation.bucketId, mutation.memberId,
+          mutation.regionVersion, finalized.getAdmissionMatches(),
+          finalized.getSubscriptionGeneration(), term);
+      canonicalAdmissionMatchesReplicatedCount.incrementAndGet();
+    }
     TreeMap<Long, TailMutation> stream = state.tailByMember.get(mutation.memberId);
     if (stream != null) {
       stream.put(mutation.regionVersion, finalized);
@@ -3473,15 +3774,43 @@ public class RvvMonotonicVectorDispatcher {
     if (held != null && held.containsKey(mutation.regionVersion)) {
       held.put(mutation.regionVersion, finalized);
     }
-    CanonicalAdmissionMatchReplicator matchReplicator = this.canonicalAdmissionMatchReplicator;
-    if (matchReplicator != null) {
-      matchReplicator.replicateCanonicalAdmissionMatches(mutation.bucketId, mutation.memberId,
-          mutation.regionVersion, finalized.getAdmissionMatches(),
-          finalized.getSubscriptionGeneration());
-      canonicalAdmissionMatchesReplicatedCount.incrementAndGet();
+    if (inherited) {
+      inheritedCanonicalRepublishedCount.incrementAndGet();
+    } else {
+      speculativeEntriesFinalizedOnPromotionCount.incrementAndGet();
     }
-    speculativeEntriesFinalizedOnPromotionCount.incrementAndGet();
     return finalized;
+  }
+
+  /**
+   * Rule 2 publication guard on reconnect replay: on a promoted primary, a retained entry whose
+   * decision is still speculative or was inherited from an older term is re-published to all
+   * surviving promotable backups under the promoted term strictly BEFORE it is replayed (and before
+   * the covering reconnect watermark heartbeat emitted after the replay loop).
+   */
+  private TailMutation publishBeforeReconnectExposureLocked(BucketState state,
+      TailMutation mutation) {
+    if (state.promotedPrimaryTerm > 0L && needsCanonicalPublicationLocked(state, mutation)) {
+      return finalizeSpeculativeOnPromotionLocked(state, mutation);
+    }
+    return mutation;
+  }
+
+  /**
+   * Returns {@code true} iff {@code mutation} must be (re-)published before exposure: it is still
+   * {@code SPECULATIVE}, or this replica is a promoted primary and the entry's canonical decision
+   * was inherited from an older term ({@code canonicalTerm < promotedPrimaryTerm}).
+   */
+  private static boolean needsCanonicalPublicationLocked(BucketState state,
+      TailMutation mutation) {
+    if (mutation.isNonMatchingMarker()) {
+      return false;
+    }
+    if (!mutation.isCanonicalConfirmed()) {
+      return true;
+    }
+    return state.promotedPrimaryTerm > 0L
+        && mutation.getCanonicalTerm() < state.promotedPrimaryTerm;
   }
 
   private void replayTailOnPromotionLocked(BucketState state, int bucketId,
@@ -3602,7 +3931,7 @@ public class RvvMonotonicVectorDispatcher {
 
   private List<ContinuousVectorEvent> dispatchSingleVersionLocked(BucketState state,
       TailMutation mutation, boolean replayed) {
-    if (!mutation.isNonMatchingMarker() && !mutation.isCanonicalConfirmed()) {
+    if (needsCanonicalPublicationLocked(state, mutation)) {
       mutation = finalizeSpeculativeOnPromotionLocked(state, mutation);
     }
     state.lastDispatchedVersionByMember.merge(mutation.memberId, mutation.regionVersion, Math::max);

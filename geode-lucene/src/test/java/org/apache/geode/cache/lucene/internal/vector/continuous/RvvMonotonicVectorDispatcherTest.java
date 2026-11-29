@@ -7310,6 +7310,255 @@ public class RvvMonotonicVectorDispatcherTest {
     }
   }
 
+  /**
+   * Term-fenced fan-out replicator applying {@code (C, subGen, term)} on every surviving backup.
+   */
+  private static RvvMonotonicVectorDispatcher.TermFencedCanonicalAdmissionMatchReplicator termFencedFanOut(
+      ContinuousVectorQueryService... survivingBackups) {
+    return (b, m, v, matches, subGen, term) -> {
+      for (ContinuousVectorQueryService backup : survivingBackups) {
+        backup.applyReplicatedCanonicalAdmissionMatches(b, m, v, matches, subGen, term);
+      }
+    };
+  }
+
+  private static List<String> subscriptionIdsAt(List<ContinuousVectorEvent> events, long version) {
+    List<String> ids = new ArrayList<>();
+    for (ContinuousVectorEvent ev : events) {
+      if (!ev.isHeartbeat() && ev.getRegionVersion() == version) {
+        ids.add(ev.getSubscriptionId());
+      }
+    }
+    return ids;
+  }
+
+  private static List<String> idsOf(List<ChordalVoronoiRouter.MatchResult> matches) {
+    List<String> ids = new ArrayList<>();
+    for (ChordalVoronoiRouter.MatchResult m : matches) {
+      ids.add(m.getSubscriptionId());
+    }
+    return ids;
+  }
+
+  /**
+   * Shared {@code r = 3} prefix for the v32 Theorem 3 term-fencing tests: P (term 1) admits
+   * {@code v = 1..5} canonically on P, B1, B2; then {@code v = 6} is replicated SPECULATIVE to B1
+   * and
+   * B2, subscription churn commits ({@code sub-old -> sub-new}), and P publishes its term-1
+   * canonical {@code C1 = {sub-persist, sub-new}} to B1 ONLY before crashing (pre-dispatch,
+   * pre-ACK). The P -> B1 message is also captured for delayed old-term redelivery.
+   */
+  private static List<ChordalVoronoiRouter.MatchResult> admitPrefixAndCrashPrimaryAfterPartialC1(
+      ContinuousVectorQueryService primary, ContinuousVectorQueryService b1,
+      ContinuousVectorQueryService b2, List<ContinuousVectorEvent> primarySink,
+      AtomicReference<Runnable> delayedOldTermC1ToB1) {
+    float[] q = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+    for (ContinuousVectorQueryService node : new ContinuousVectorQueryService[] {primary, b1, b2}) {
+      node.registerSubscription("sub-persist", q, 0.90f);
+      node.registerSubscription("sub-old", q, 0.90f);
+    }
+    primary.addEventSink(primarySink::add);
+    AtomicBoolean crashBeforeB2OnV6 = new AtomicBoolean(false);
+    List<List<ChordalVoronoiRouter.MatchResult>> c1Holder = new ArrayList<>();
+    RvvMonotonicVectorDispatcher.TermFencedCanonicalAdmissionMatchReplicator pRepl =
+        (b, m, v, matches, subGen, term) -> {
+          b1.applyReplicatedCanonicalAdmissionMatches(b, m, v, matches, subGen, term);
+          if (crashBeforeB2OnV6.get() && v == 6L) {
+            c1Holder.add(matches);
+            delayedOldTermC1ToB1.set(
+                () -> b1.applyReplicatedCanonicalAdmissionMatches(b, m, v, matches, subGen, term));
+            throw new IllegalStateException("Simulated P crash after C1->B1, before C1->B2");
+          }
+          b2.applyReplicatedCanonicalAdmissionMatches(b, m, v, matches, subGen, term);
+        };
+    primary.setCanonicalAdmissionMatchReplicator(pRepl);
+    for (long v = 1L; v <= 5L; v++) {
+      b1.onBucketMutation(0, "mP", v, "doc-" + v, q, false);
+      b2.onBucketMutation(0, "mP", v, "doc-" + v, q, false);
+      primary.onBucketMutation(0, "mP", v, "doc-" + v, q, true);
+    }
+    for (ContinuousVectorQueryService node : new ContinuousVectorQueryService[] {primary, b1, b2}) {
+      assertThat(node.getDurableCanonicalFrontier(0, "mP")).isEqualTo(5L);
+      assertThat(node.getRetainedTailMutation(0, "mP", 5L).getCanonicalTerm())
+          .isEqualTo(RvvMonotonicVectorDispatcher.INITIAL_CANONICAL_TERM);
+    }
+    b1.onBucketMutation(0, "mP", 6L, "doc-6", q, false);
+    b2.onBucketMutation(0, "mP", 6L, "doc-6", q, false);
+    for (ContinuousVectorQueryService node : new ContinuousVectorQueryService[] {primary, b1, b2}) {
+      assertThat(node.unregisterSubscription("sub-old")).isTrue();
+      node.registerSubscription("sub-new", q, 0.90f);
+    }
+    crashBeforeB2OnV6.set(true);
+    assertThatThrownBy(() -> primary.onBucketMutation(0, "mP", 6L, "doc-6", q, true))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Simulated P crash after C1->B1");
+    assertThat(primarySink).noneMatch(ev -> ev.getRegionVersion() == 6L);
+    assertThat(c1Holder).hasSize(1);
+    List<ChordalVoronoiRouter.MatchResult> c1 = c1Holder.get(0);
+    assertThat(idsOf(c1)).containsExactlyInAnyOrder("sub-persist", "sub-new");
+    RvvMonotonicVectorDispatcher.TailMutation b1v6 = b1.getRetainedTailMutation(0, "mP", 6L);
+    assertThat(b1v6.isCanonicalConfirmed()).isTrue();
+    assertThat(b1v6.getCanonicalTerm()).isEqualTo(1L);
+    assertThat(b2.getRetainedTailMutation(0, "mP", 6L).isCanonicalConfirmed()).isFalse();
+    assertThat(b2.getRetainedTailMutation(0, "mP", 6L).getCanonicalTerm()).isZero();
+    return c1;
+  }
+
+  /**
+   * v32 R1 M2 + R2 M3 (Theorem 3 Rule 1, first successor = B2): with {@code C1 != C2}, subscription
+   * churn, delayed old-term delivery, and a second primary crash ({@code f = 2 < r = 3}). B2
+   * promotes first (term 2), derives {@code C2 != C1} for its speculative {@code v = 6}, and
+   * replicates {@code (C2, term=2)}, which OVERWRITES B1's stale term-1 {@code C1}; a delayed
+   * {@code (C1, term=1)} is then REJECTED. B2 crashes and B1 promotes (term 3), replaying strictly
+   * {@code C2} despite further local churn.
+   */
+  @Test
+  public void canonicalTermFencingB2PromotesFirstOverwritesStaleC1RejectsDelayedOldTermAndSecondCrashReplaysC2() {
+    float[] q = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+    ContinuousVectorQueryService primary = new ContinuousVectorQueryService(4);
+    ContinuousVectorQueryService b1 = new ContinuousVectorQueryService(4);
+    ContinuousVectorQueryService b2 = new ContinuousVectorQueryService(4);
+    List<ContinuousVectorEvent> primarySink = new ArrayList<>();
+    AtomicReference<Runnable> delayedC1 = new AtomicReference<>();
+    List<ChordalVoronoiRouter.MatchResult> c1 =
+        admitPrefixAndCrashPrimaryAfterPartialC1(primary, b1, b2, primarySink, delayedC1);
+
+    // More churn on the survivors before B2 promotes -> B2 derives C2 != C1
+    b1.registerSubscription("sub-promoted", q, 0.90f);
+    b2.registerSubscription("sub-promoted", q, 0.90f);
+
+    // First failure: B2 promotes (term 2) with surviving backup B1
+    b2.setCanonicalAdmissionMatchReplicator(termFencedFanOut(b1));
+    List<ContinuousVectorEvent> b2Events = b2.onPrimaryPromotion(0);
+    assertThat(b2.getCanonicalTerm(0)).isEqualTo(2L);
+    RvvMonotonicVectorDispatcher.TailMutation b2v6 = b2.getRetainedTailMutation(0, "mP", 6L);
+    List<ChordalVoronoiRouter.MatchResult> c2 = b2v6.getAdmissionMatches();
+    assertThat(idsOf(c2)).containsExactlyInAnyOrder("sub-persist", "sub-new", "sub-promoted");
+    assertThat(idsOf(c2)).isNotEqualTo(idsOf(c1));
+    assertThat(b2v6.getCanonicalTerm()).isEqualTo(2L);
+    assertThat(subscriptionIdsAt(b2Events, 6L))
+        .containsExactlyInAnyOrder("sub-persist", "sub-new", "sub-promoted");
+    assertThat(b2.getSpeculativeEntriesFinalizedOnPromotionCount()).isEqualTo(1L);
+    assertThat(b2.getInheritedCanonicalRepublishedCount()).isEqualTo(5L);
+    assertThat(b2.getDurableCanonicalFrontier(0, "mP")).isEqualTo(6L);
+
+    // Rule 1: B2's higher-term (C2, term=2) overwrote B1's stale term-1 C1
+    RvvMonotonicVectorDispatcher.TailMutation b1v6 = b1.getRetainedTailMutation(0, "mP", 6L);
+    assertThat(idsOf(b1v6.getAdmissionMatches()))
+        .containsExactlyInAnyOrder("sub-persist", "sub-new", "sub-promoted");
+    assertThat(b1v6.getCanonicalTerm()).isEqualTo(2L);
+    assertThat(b1.getCanonicalTerm(0)).isEqualTo(2L);
+    assertThat(b1.getRetainedTailMutation(0, "mP", 5L).getCanonicalTerm()).isEqualTo(2L);
+
+    // Delayed P -> B1 (C1, term=1) arrives late: REJECTED as stale, C2 retained
+    delayedC1.get().run();
+    assertThat(b1.getStaleCanonicalTermRejectedCount()).isEqualTo(1L);
+    b1v6 = b1.getRetainedTailMutation(0, "mP", 6L);
+    assertThat(idsOf(b1v6.getAdmissionMatches()))
+        .containsExactlyInAnyOrder("sub-persist", "sub-new", "sub-promoted");
+    assertThat(b1v6.getCanonicalTerm()).isEqualTo(2L);
+    // A same-term re-delivery is an idempotent no-op (not counted as stale)
+    assertThat(b1.applyReplicatedCanonicalAdmissionMatches(0, "mP", 6L, c1, 0L, 2L)).isFalse();
+    assertThat(b1.getStaleCanonicalTermRejectedCount()).isEqualTo(1L);
+    assertThat(idsOf(b1.getRetainedTailMutation(0, "mP", 6L).getAdmissionMatches()))
+        .containsExactlyInAnyOrder("sub-persist", "sub-new", "sub-promoted");
+
+    // Second failure (f = 2 < r = 3): B2 crashes; further churn on B1 so re-derivation would differ
+    assertThat(b1.unregisterSubscription("sub-new")).isTrue();
+    List<ContinuousVectorEvent> b1Events = b1.onPrimaryPromotion(0);
+    assertThat(b1.getCanonicalTerm(0)).isEqualTo(3L);
+    // B1 replays STRICTLY C2 (never C1, never a fresh re-derivation)
+    assertThat(subscriptionIdsAt(b1Events, 6L))
+        .containsExactlyInAnyOrder("sub-persist", "sub-new", "sub-promoted");
+    for (long v = 1L; v <= 5L; v++) {
+      assertThat(subscriptionIdsAt(b1Events, v)).containsExactlyInAnyOrder("sub-persist",
+          "sub-old");
+    }
+    assertThat(b1.getSpeculativeEntriesFinalizedOnPromotionCount()).isZero();
+    assertThat(b1.getInheritedCanonicalRepublishedCount()).isEqualTo(6L);
+    assertThat(b1.getRetainedTailMutation(0, "mP", 6L).getCanonicalTerm()).isEqualTo(3L);
+    assertThat(b1.getDurableCanonicalFrontier(0, "mP")).isEqualTo(6L);
+  }
+
+  /**
+   * v32 R1 M2 + R2 M3 (Theorem 3 Rule 2, first successor = B1): B1 inherited P's un-committed
+   * term-1
+   * {@code C1} (absent from B2). On promotion to term 2, the publication guard replicates
+   * {@code (C1, term=2)} to B2 strictly BEFORE {@code v = 6} is dispatched, before
+   * {@code durableCanonicalFrontier} advances past 5, and before the covering promotion heartbeat;
+   * a delayed {@code (C1, term=1)} to B2 is rejected. B1 then crashes and B2 promotes (term 3),
+   * replaying strictly {@code C1} although B2's own router would now derive {@code C2 != C1}.
+   */
+  @Test
+  public void publicationGuardB1PromotesFirstReplicatesInheritedC1BeforeExposureAndSecondCrashReplaysC1() {
+    float[] q = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+    ContinuousVectorQueryService primary = new ContinuousVectorQueryService(4);
+    ContinuousVectorQueryService b1 = new ContinuousVectorQueryService(4);
+    ContinuousVectorQueryService b2 = new ContinuousVectorQueryService(4);
+    List<ContinuousVectorEvent> primarySink = new ArrayList<>();
+    AtomicReference<Runnable> delayedC1ToB1 = new AtomicReference<>();
+    List<ChordalVoronoiRouter.MatchResult> c1 =
+        admitPrefixAndCrashPrimaryAfterPartialC1(primary, b1, b2, primarySink, delayedC1ToB1);
+
+    // Churn on survivors: B2's own router would now derive C2 = {persist, new, promoted} != C1
+    b1.registerSubscription("sub-promoted", q, 0.90f);
+    b2.registerSubscription("sub-promoted", q, 0.90f);
+
+    // Instrument ordering: replication of v=6 to B2 vs. exposure (data / covering HB) on B1
+    List<String> order = new ArrayList<>();
+    long[] frontierAtV6Replication = new long[] {-1L};
+    b1.addEventSink(ev -> order.add((ev.isHeartbeat() ? "HB" : "D") + ev.getRegionVersion()));
+    RvvMonotonicVectorDispatcher.TermFencedCanonicalAdmissionMatchReplicator fanOutB2 =
+        termFencedFanOut(b2);
+    b1.setCanonicalAdmissionMatchReplicator(
+        (RvvMonotonicVectorDispatcher.TermFencedCanonicalAdmissionMatchReplicator) (b, m, v,
+            matches, subGen, term) -> {
+          if (v == 6L) {
+            frontierAtV6Replication[0] = b1.getDurableCanonicalFrontier(0, "mP");
+          }
+          order.add("R" + v + "@t" + term);
+          fanOutB2.replicateCanonicalAdmissionMatches(b, m, v, matches, subGen, term);
+        });
+
+    // First failure: B1 promotes (term 2)
+    List<ContinuousVectorEvent> b1Events = b1.onPrimaryPromotion(0);
+    assertThat(b1.getCanonicalTerm(0)).isEqualTo(2L);
+    assertThat(subscriptionIdsAt(b1Events, 6L)).containsExactlyInAnyOrder("sub-persist",
+        "sub-new");
+    assertThat(b1.getSpeculativeEntriesFinalizedOnPromotionCount()).isZero();
+    assertThat(b1.getInheritedCanonicalRepublishedCount()).isEqualTo(6L);
+    // Publication guard: (C1, term=2) reached B2 strictly BEFORE D6 and the covering HB(6), and
+    // strictly before durableCanonicalFrontier advanced past 5
+    int r6 = order.indexOf("R6@t2");
+    assertThat(r6).isGreaterThanOrEqualTo(0);
+    assertThat(order.indexOf("D6")).isGreaterThan(r6);
+    assertThat(order.indexOf("HB6")).isGreaterThan(r6);
+    assertThat(order.subList(0, r6)).doesNotContain("D6", "HB6");
+    assertThat(frontierAtV6Replication[0]).isEqualTo(5L);
+    assertThat(b1.getDurableCanonicalFrontier(0, "mP")).isEqualTo(6L);
+    RvvMonotonicVectorDispatcher.TailMutation b2v6 = b2.getRetainedTailMutation(0, "mP", 6L);
+    assertThat(b2v6.isCanonicalConfirmed()).isTrue();
+    assertThat(b2v6.getCanonicalTerm()).isEqualTo(2L);
+    assertThat(idsOf(b2v6.getAdmissionMatches())).containsExactlyInAnyOrder("sub-persist",
+        "sub-new");
+    assertThat(b2.getCanonicalTerm(0)).isEqualTo(2L);
+
+    // Delayed old-term (C1, term=1) to B2 is rejected as stale
+    assertThat(b2.applyReplicatedCanonicalAdmissionMatches(0, "mP", 6L, c1, 0L, 1L)).isFalse();
+    assertThat(b2.getStaleCanonicalTermRejectedCount()).isEqualTo(1L);
+    assertThat(b2.getRetainedTailMutation(0, "mP", 6L).getCanonicalTerm()).isEqualTo(2L);
+
+    // Second failure (f = 2 < r = 3): B1 crashes; B2 promotes (term 3) and replays strictly C1
+    List<ContinuousVectorEvent> b2Events = b2.onPrimaryPromotion(0);
+    assertThat(b2.getCanonicalTerm(0)).isEqualTo(3L);
+    assertThat(subscriptionIdsAt(b2Events, 6L)).containsExactlyInAnyOrder("sub-persist",
+        "sub-new");
+    assertThat(subscriptionIdsAt(b2Events, 6L)).doesNotContain("sub-promoted");
+    assertThat(b2.getSpeculativeEntriesFinalizedOnPromotionCount()).isZero();
+    assertThat(b2.getRetainedTailMutation(0, "mP", 6L).getCanonicalTerm()).isEqualTo(3L);
+    assertThat(b2.getDurableCanonicalFrontier(0, "mP")).isEqualTo(6L);
+  }
+
   private static void assertDataStrictlyBeforeEqualVersionHeartbeat(
       List<ContinuousVectorEvent> wireEvents) {
     Set<String> seenHeartbeats = new HashSet<>();
