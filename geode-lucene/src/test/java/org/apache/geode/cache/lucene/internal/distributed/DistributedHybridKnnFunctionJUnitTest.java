@@ -5584,6 +5584,648 @@ public class DistributedHybridKnnFunctionJUnitTest {
     }
   }
 
+  /**
+   * Verifies Theorem 2(1) v30 (R1 M2 + R2 M2) arbitrary {@code rf >= 2} / 3-backup partial-subset
+   * history partition ({@code S = {B1, B3} != {B1, B2, B3}}):
+   * <ol>
+   * <li>Unacknowledged overwrite ({@code k-ov: v1 -> v2}) and destroy ({@code k-del -> tombstone})
+   * reach ONLY proper subset {@code {B1, B3}} ({@code B2} still holds {@code k-ov=v1, k-del=v1,
+   * k-base=vBase}) before primary {@code P} crashes. {@code B1} promotes, serves {@code r_1}
+   * observing {@code (k-ov=v2, k-base=vBase)} with {@code k-del} absent, and crashes prior to
+   * Lucene flush.</li>
+   * <li><b>Sub-case (i) — Class L (explicit rollback boundary):</b> {@code B2} promotes and
+   * completes hydration {@code t_hyd(B2)} locally BEFORE receiving {@code w} from surviving
+   * replica {@code B3}; {@code B2} cleanly serves {@code (k-base=vBase, k-del=v1, k-ov=v1)} on
+   * both Path A and Path B with zero buffer corruption or stale tombstones.</li>
+   * <li><b>Sub-case (ii) — Class G preservation:</b> Surviving replica {@code B3} replicates
+   * {@code w} ({@code k-ov=v2, k-del=tombstone}) to {@code B2} strictly BEFORE {@code B2}
+   * completes hydration {@code t_hyd(B2)}; {@code B2} promotes (blocking concurrent reader
+   * {@code r_2} on {@code hydrationLatch} until {@code t_hyd(B2)}) and serves strictly
+   * {@code (k-ov=v2, k-base=vBase)} with {@code k-del} absent on both Path A and Path B (draining
+   * Tier-0 cleanly to {@code 0}).</li>
+   * </ol>
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void threeBackupPartialSubsetDemonstratesClassLRollbackAndClassGRecoveryPreservation()
+      throws Exception {
+    float[] queryVec = new float[] {1.0f, 0.0f};
+    float[] v1 = new float[] {0.35f, (float) Math.sqrt(1.0 - 0.35 * 0.35)};
+    float[] vBase = new float[] {0.72f, (float) Math.sqrt(1.0 - 0.72 * 0.72)};
+    float[] v2 = new float[] {0.98f, (float) Math.sqrt(1.0 - 0.98 * 0.98)};
+    float scoreV1 = VectorSimilarityScorer.score(queryVec, v1, VectorSimilarityFunction.COSINE);
+    float scoreBase =
+        VectorSimilarityScorer.score(queryVec, vBase, VectorSimilarityFunction.COSINE);
+    float scoreV2 = VectorSimilarityScorer.score(queryVec, v2, VectorSimilarityFunction.COSINE);
+
+    Object[] payloadV1 = new Object[] {v1, "books"};
+    Object[] payloadBase = new Object[] {vBase, "books"};
+    Object[] payloadV2 = new Object[] {v2, "books"};
+
+    LuceneSerializer<Object[]> serializer = (idx, pair) -> {
+      Document doc = new Document();
+      doc.add(new KnnFloatVectorField(VECTOR_FIELD, (float[]) pair[0],
+          VectorSimilarityFunction.COSINE));
+      doc.add(new StringField("category", (String) pair[1], Field.Store.NO));
+      return Collections.singletonList(doc);
+    };
+
+    BucketAdvisor advisor = mock(BucketAdvisor.class);
+    when(advisor.isPrimary()).thenReturn(true);
+
+    // Replica B1 & surviving replica B3 both received unacknowledged w = {k-ov=v2, k-del=tomb}.
+    RegionEntry reB1TombDel = mock(RegionEntry.class);
+    when(reB1TombDel.isTombstone()).thenReturn(true);
+    when(reB1TombDel.getKey()).thenReturn("k-del");
+    RegionMap regionMapB1 = mock(RegionMap.class);
+    when(regionMapB1.regionEntries()).thenReturn(Collections.singleton(reB1TombDel));
+
+    EntrySnapshot esB1Ov = mock(EntrySnapshot.class);
+    when(esB1Ov.getRawValue(true)).thenReturn(payloadV2);
+    EntrySnapshot esB1Base = mock(EntrySnapshot.class);
+    when(esB1Base.getRawValue(true)).thenReturn(payloadBase);
+
+    BucketRegion bucketB1 = mock(BucketRegion.class);
+    when(bucketB1.getId()).thenReturn(0);
+    when(bucketB1.isDestroyed()).thenReturn(false);
+    when(bucketB1.isEmpty()).thenReturn(false);
+    when(bucketB1.getBucketAdvisor()).thenReturn(advisor);
+    when(bucketB1.keySet()).thenReturn(Set.of("k-ov", "k-base"));
+    when(bucketB1.getEntry("k-ov")).thenReturn(esB1Ov);
+    when(bucketB1.getEntry("k-base")).thenReturn(esB1Base);
+    when(bucketB1.getEntry("k-del")).thenReturn(null);
+    when(bucketB1.getRegionMap()).thenReturn(regionMapB1);
+
+    // B3 holds the exact same durable state {k-ov=v2, k-del=tomb, k-base=vBase} to source GII.
+    Map<String, Object[]> b3LiveState = Map.of("k-ov", payloadV2, "k-base", payloadBase);
+    Set<String> b3Tombstones = Set.of("k-del");
+
+    // B2 initially did NOT receive w: holds {k-ov=v1, k-del=v1, k-base=vBase}.
+    java.util.concurrent.atomic.AtomicReference<Map<String, Object[]>> b2LiveStateRef =
+        new java.util.concurrent.atomic.AtomicReference<>(
+            Map.of("k-ov", payloadV1, "k-del", payloadV1, "k-base", payloadBase));
+    java.util.concurrent.atomic.AtomicReference<Set<String>> b2TombstonesRef =
+        new java.util.concurrent.atomic.AtomicReference<>(Collections.emptySet());
+    java.util.concurrent.atomic.AtomicBoolean gateB2Hydration = new AtomicBoolean(false);
+    CountDownLatch b2HydrationEntered = new CountDownLatch(1);
+    CountDownLatch allowB2HydrationFinish = new CountDownLatch(1);
+
+    RegionMap regionMapB2 = mock(RegionMap.class);
+    when(regionMapB2.regionEntries()).thenAnswer(inv -> {
+      Set<RegionEntry> tombEntries = new HashSet<>();
+      for (String tombKey : b2TombstonesRef.get()) {
+        RegionEntry re = mock(RegionEntry.class);
+        when(re.isTombstone()).thenReturn(true);
+        when(re.getKey()).thenReturn(tombKey);
+        tombEntries.add(re);
+      }
+      return tombEntries;
+    });
+
+    BucketRegion bucketB2 = mock(BucketRegion.class);
+    when(bucketB2.getId()).thenReturn(0);
+    when(bucketB2.isDestroyed()).thenReturn(false);
+    when(bucketB2.isEmpty()).thenReturn(false);
+    when(bucketB2.getBucketAdvisor()).thenReturn(advisor);
+    when(bucketB2.getRegionMap()).thenReturn(regionMapB2);
+    when(bucketB2.keySet()).thenAnswer(inv -> {
+      if (gateB2Hydration.get()) {
+        b2HydrationEntered.countDown();
+        allowB2HydrationFinish.await(5, TimeUnit.SECONDS);
+      }
+      return b2LiveStateRef.get().keySet();
+    });
+    when(bucketB2.getEntry(any())).thenAnswer(inv -> {
+      Object[] val = b2LiveStateRef.get().get(inv.getArgument(0));
+      if (val == null) {
+        return null;
+      }
+      EntrySnapshot snap = mock(EntrySnapshot.class);
+      when(snap.getRawValue(true)).thenReturn(val);
+      return snap;
+    });
+
+    java.util.concurrent.atomic.AtomicReference<BucketRegion> activeBucketRef =
+        new java.util.concurrent.atomic.AtomicReference<>(bucketB1);
+    PartitionedRegionDataStore dataStore = mock(PartitionedRegionDataStore.class);
+    when(dataStore.getLocalBucketById(0)).thenAnswer(inv -> activeBucketRef.get());
+
+    PartitionedRegion pr = mock(PartitionedRegion.class);
+    when(pr.getFullPath()).thenReturn(REGION_PATH);
+    when(pr.getRegionService()).thenReturn(mockCache);
+    when(pr.getDataStore()).thenReturn(dataStore);
+    when(pr.isDestroyed()).thenReturn(false);
+
+    when(mockContext.getDataSet()).thenReturn(pr);
+    when(mockIndex.getRegionPath()).thenReturn(REGION_PATH);
+    when(mockIndex.getName()).thenReturn(INDEX_NAME);
+    when(mockRepoManager.getIndex()).thenReturn(mockIndex);
+
+    Tier0VectorBucketListener<String, Object[]> listener = new Tier0VectorBucketListener<>(
+        INDEX_NAME, pair -> (float[]) pair[0], pair -> Map.of("category", (String) pair[1]));
+    PartitionListener partitionListener = listener.createPartitionListener();
+    partitionListener.afterRegionCreate(pr);
+
+    Tier0VectorRegistry registry = Tier0VectorRegistry.forCache(mockCache);
+
+    HybridKnnQueryContext hybridCtx = HybridKnnQueryContext
+        .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+        .similarityFunction(VectorSimilarityFunction.COSINE)
+        .addMetadataFilter("category", "books")
+        .build();
+    HybridKnnQueryContext fuzzyCtx = HybridKnnQueryContext
+        .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+        .similarityFunction(VectorSimilarityFunction.COSINE)
+        .filterQuery("category:boks~1", "category")
+        .build();
+
+    // --- Sub-case (i): Class L rollback when B2 hydrates BEFORE B3 -> B2 recovery ---
+    try (ByteBuffersDirectory dir = new ByteBuffersDirectory();
+        IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+      IndexRepositoryImpl repo = new IndexRepositoryImpl(
+          bucketB1, writer, serializer, mockStats, bucketB1, null, "lock", mockIndex);
+      repo.update("k-ov", payloadV1);
+      repo.update("k-del", payloadV1);
+      repo.update("k-base", payloadBase);
+      repo.commitAndRefreshBlocking();
+      when(mockRepoManager.getRepositoriesByBucket(eq(mockContext), eq(false)))
+          .thenReturn(Map.of(0, repo));
+
+      // B1 promotes and exposes w ({k-ov=v2, k-base=vBase}, k-del absent).
+      partitionListener.afterPrimary(0);
+      ResultSender<TopEntriesCollector> r1Sender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(r1Sender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> r1Captor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(r1Sender).lastResult(r1Captor.capture());
+      List<EntryScore<Object>> r1Hits = r1Captor.getValue().getEntries().getHits();
+      assertThat(r1Hits).extracting(EntryScore::getKey).containsExactly("k-ov", "k-base");
+      assertThat(r1Hits.get(0).getScore()).isCloseTo(scoreV2, within(1e-4f));
+      assertThat(r1Hits.get(1).getScore()).isCloseTo(scoreBase, within(1e-4f));
+
+      // B1 crashes; B2 hydrates locally BEFORE B3 -> B2 recovery delivers w (Class L).
+      partitionListener.afterSecondary(0);
+      activeBucketRef.set(bucketB2);
+      partitionListener.afterPrimary(0);
+
+      ResultSender<TopEntriesCollector> r2ClassLSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(r2ClassLSender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      ArgumentCaptor<TopEntriesCollector> r2ClassLCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(r2ClassLSender).lastResult(r2ClassLCaptor.capture());
+      List<EntryScore<Object>> r2ClassLHits = r2ClassLCaptor.getValue().getEntries().getHits();
+      assertThat(r2ClassLHits).extracting(EntryScore::getKey)
+          .containsExactly("k-base", "k-del", "k-ov");
+      assertThat(r2ClassLHits.get(0).getScore()).isCloseTo(scoreBase, within(1e-4f));
+      assertThat(r2ClassLHits.get(1).getScore()).isCloseTo(scoreV1, within(1e-4f));
+      assertThat(r2ClassLHits.get(2).getScore()).isCloseTo(scoreV1, within(1e-4f));
+
+      // Path B on B2 under Class L also cleanly returns B2's durable state and drains Tier-0.
+      ResultSender<TopEntriesCollector> r2ClassLPathBSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(r2ClassLPathBSender);
+      when(mockContext.getArguments()).thenReturn(fuzzyCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      assertThat(registry.getBuffer(REGION_PATH, INDEX_NAME, 0).getTotalSize()).isEqualTo(0);
+      ArgumentCaptor<TopEntriesCollector> r2ClassLPathBCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(r2ClassLPathBSender).lastResult(r2ClassLPathBCaptor.capture());
+      List<EntryScore<Object>> r2ClassLPathBHits =
+          r2ClassLPathBCaptor.getValue().getEntries().getHits();
+      assertThat(r2ClassLPathBHits).extracting(EntryScore::getKey)
+          .containsExactly("k-base", "k-del", "k-ov");
+    }
+
+    // --- Sub-case (ii): Class G preservation when B3 -> B2 recovery finishes BEFORE t_hyd(B2) ---
+    partitionListener.afterSecondary(0);
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try (ByteBuffersDirectory dir = new ByteBuffersDirectory();
+        IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+      IndexRepositoryImpl repo = new IndexRepositoryImpl(
+          bucketB2, writer, serializer, mockStats, bucketB2, null, "lock", mockIndex);
+      repo.update("k-ov", payloadV1);
+      repo.update("k-del", payloadV1);
+      repo.update("k-base", payloadBase);
+      repo.commitAndRefreshBlocking();
+      when(mockRepoManager.getRepositoriesByBucket(eq(mockContext), eq(false)))
+          .thenReturn(Map.of(0, repo));
+
+      // Surviving replica B3 completes GII recovery to B2 strictly BEFORE B2 finishes t_hyd(B2).
+      b2LiveStateRef.set(b3LiveState);
+      b2TombstonesRef.set(b3Tombstones);
+      gateB2Hydration.set(true);
+
+      Future<?> b2PromoFuture = pool.submit(() -> partitionListener.afterPrimary(0));
+      assertThat(b2HydrationEntered.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(registry.isHydrating(REGION_PATH, INDEX_NAME, 0)).isTrue();
+
+      ResultSender<TopEntriesCollector> r2ClassGSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(r2ClassGSender);
+      when(mockContext.getArguments()).thenReturn(hybridCtx);
+      Future<?> r2Future =
+          pool.submit(() -> new DistributedHybridKnnFunction().execute(mockContext));
+      Thread.sleep(25L);
+      assertThat(r2Future.isDone()).isFalse();
+
+      allowB2HydrationFinish.countDown();
+      b2PromoFuture.get(5, TimeUnit.SECONDS);
+      r2Future.get(5, TimeUnit.SECONDS);
+
+      ArgumentCaptor<TopEntriesCollector> r2ClassGCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(r2ClassGSender).lastResult(r2ClassGCaptor.capture());
+      List<EntryScore<Object>> r2ClassGHits = r2ClassGCaptor.getValue().getEntries().getHits();
+      assertThat(r2ClassGHits).extracting(EntryScore::getKey).containsExactly("k-ov", "k-base");
+      assertThat(r2ClassGHits.get(0).getScore()).isCloseTo(scoreV2, within(1e-4f));
+      assertThat(r2ClassGHits.get(1).getScore()).isCloseTo(scoreBase, within(1e-4f));
+
+      // Path B on B2 under Class G also observes (k-ov=v2, k-base=vBase) and drains Tier-0 to 0.
+      ResultSender<TopEntriesCollector> r2ClassGPathBSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(r2ClassGPathBSender);
+      when(mockContext.getArguments()).thenReturn(fuzzyCtx);
+      new DistributedHybridKnnFunction().execute(mockContext);
+      assertThat(registry.getBuffer(REGION_PATH, INDEX_NAME, 0).getTotalSize()).isEqualTo(0);
+      ArgumentCaptor<TopEntriesCollector> r2ClassGPathBCaptor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(r2ClassGPathBSender).lastResult(r2ClassGPathBCaptor.capture());
+      List<EntryScore<Object>> r2ClassGPathBHits =
+          r2ClassGPathBCaptor.getValue().getEntries().getHits();
+      assertThat(r2ClassGPathBHits).extracting(EntryScore::getKey)
+          .containsExactly("k-ov", "k-base");
+      assertThat(r2ClassGPathBHits.get(0).getScore()).isCloseTo(scoreV2, within(1e-4f));
+      assertThat(r2ClassGPathBHits.get(1).getScore()).isCloseTo(scoreBase, within(1e-4f));
+    } finally {
+      allowB2HydrationFinish.countDown();
+      pool.shutdownNow();
+    }
+  }
+
+  /**
+   * Verifies Algorithm 1 Path B (v30 R1 M3 + R2 M2) lock discipline and failure modes:
+   * <ol>
+   * <li><b>Path A–Path B lock contention:</b> Path A holds {@code flushLock} and pauses before
+   * {@code evictCommittedEntries} (which acquires {@code pathBBarrierLock.readLock}). Path B
+   * acquires {@code pathBBarrierLock.writeLock}, fails non-blocking {@code flushLock.tryLock()},
+   * drops {@code pathBBarrierLock.writeLock} so Path A completes cleanly with ZERO AB-BA deadlock,
+   * then re-acquires {@code pathBBarrierLock.writeLock}, drains Tier-0, and returns exact hits.
+   * </li>
+   * <li><b>Demotion-during-retry:</b> While Path B drops {@code pathBBarrierLock.writeLock} and
+   * awaits {@code flushLock}, bucket 0 is demoted ({@code isPrimary -> false},
+   * {@code removeBucket} advances {@code ownershipGeneration}). When {@code flushLock} releases,
+   * Path B re-acquires {@code pathBBarrierLock.writeLock}, immediately detects
+   * {@code !isOwnershipCutValid}, aborts cleanly with {@link PrimaryBucketException}, and releases
+   * {@code pathBBarrierLock.writeLock}.</li>
+   * <li><b>Post-commit / pre-refresh abort:</b> Real {@link IndexRepositoryImpl} succeeds
+   * {@code writer.commit()} and throws strictly BEFORE {@code SearcherManager.maybeRefreshBlocking}
+   * runs. {@code abortFlush} restores all batch entries into {@code E_active}, both
+   * {@code flushLock} and {@code pathBBarrierLock.writeLock} unlock cleanly, {@code searcherEpoch}
+   * advances monotonically, an immediate Path A read sees non-regressing visibility without a
+   * refreshed searcher, and a subsequent Path B read completes the refresh and drains Tier-0 to
+   * {@code 0}.</li>
+   * </ol>
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void pathBContentionDropAndRetryDemotionDuringRetryAndPostCommitPreRefreshAbort()
+      throws Exception {
+    float[] queryVec = new float[] {1.0f, 0.0f};
+    float[] vBase = new float[] {0.50f, (float) Math.sqrt(1.0 - 0.25)};
+    float[] vPathA = new float[] {0.90f, (float) Math.sqrt(1.0 - 0.81)};
+    float[] vNew = new float[] {0.99f, (float) Math.sqrt(1.0 - 0.99 * 0.99)};
+    float[] vStale = new float[] {0.95f, (float) Math.sqrt(1.0 - 0.95 * 0.95)};
+    float scoreBase =
+        VectorSimilarityScorer.score(queryVec, vBase, VectorSimilarityFunction.COSINE);
+    float scorePathA =
+        VectorSimilarityScorer.score(queryVec, vPathA, VectorSimilarityFunction.COSINE);
+    float scoreNew = VectorSimilarityScorer.score(queryVec, vNew, VectorSimilarityFunction.COSINE);
+
+    Object[] payloadBase = new Object[] {vBase, "books"};
+    Object[] payloadPathA = new Object[] {vPathA, "books"};
+    Object[] payloadNew = new Object[] {vNew, "books"};
+    Object[] payloadStale = new Object[] {vStale, "books"};
+
+    LuceneSerializer<Object[]> serializer = (idx, pair) -> {
+      Document doc = new Document();
+      doc.add(new KnnFloatVectorField(VECTOR_FIELD, (float[]) pair[0],
+          VectorSimilarityFunction.COSINE));
+      doc.add(new StringField("category", (String) pair[1], Field.Store.NO));
+      return Collections.singletonList(doc);
+    };
+
+    AtomicBoolean isPrimary = new AtomicBoolean(true);
+    BucketAdvisor advisor = mock(BucketAdvisor.class);
+    when(advisor.isPrimary()).thenAnswer(inv -> isPrimary.get());
+
+    BucketRegion bucket0 = mock(BucketRegion.class);
+    when(bucket0.getId()).thenReturn(0);
+    when(bucket0.isDestroyed()).thenReturn(false);
+    when(bucket0.getBucketAdvisor()).thenReturn(advisor);
+
+    PartitionedRegionDataStore dataStore = mock(PartitionedRegionDataStore.class);
+    when(dataStore.getLocalBucketById(0)).thenReturn(bucket0);
+    PartitionedRegion pr = mock(PartitionedRegion.class);
+    when(pr.getFullPath()).thenReturn(REGION_PATH);
+    when(pr.getRegionService()).thenReturn(mockCache);
+    when(pr.getDataStore()).thenReturn(dataStore);
+    when(pr.isDestroyed()).thenReturn(false);
+
+    when(mockContext.getDataSet()).thenReturn(pr);
+    when(mockIndex.getRegionPath()).thenReturn(REGION_PATH);
+    when(mockIndex.getName()).thenReturn(INDEX_NAME);
+    when(mockRepoManager.getIndex()).thenReturn(mockIndex);
+
+    HybridKnnQueryContext fuzzyCtx = HybridKnnQueryContext
+        .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+        .similarityFunction(VectorSimilarityFunction.COSINE)
+        .filterQuery("category:boks~1", "category")
+        .build();
+    HybridKnnQueryContext supportedCtx = HybridKnnQueryContext
+        .builder(INDEX_NAME, VECTOR_FIELD, queryVec, 5)
+        .similarityFunction(VectorSimilarityFunction.COSINE)
+        .addMetadataFilter("category", "books")
+        .build();
+
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      // --- Sub-case (i): Path A-Path B lock contention (zero AB-BA deadlock) ---
+      Tier0VectorRegistry registry = Tier0VectorRegistry.forCache(mockCache);
+      Tier0VectorDeltaBuffer<Object> buffer1 =
+          registry.getOrCreateBuffer(REGION_PATH, INDEX_NAME, 0);
+
+      CountDownLatch pathAHoldingFlushLock = new CountDownLatch(1);
+      CountDownLatch allowPathAEvict = new CountDownLatch(1);
+      AtomicBoolean pathAEvictionCompleted = new AtomicBoolean(false);
+
+      try (ByteBuffersDirectory dir = new ByteBuffersDirectory();
+          IndexWriter writer =
+              new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+        IndexRepositoryImpl repo = new IndexRepositoryImpl(
+            bucket0, writer, serializer, mockStats, bucket0, null, "lock", mockIndex);
+        repo.update("k-base", payloadBase);
+        repo.commitAndRefreshBlocking();
+
+        long seqA = buffer1.put("k-pathA", vPathA, Map.of("category", "books"), payloadPathA);
+        buffer1.put("k-extra", vNew, Map.of("category", "books"), payloadNew);
+        Tier0VectorDeltaBuffer.DeltaEntry<Object> entryA = buffer1.getEntry("k-pathA");
+        assertThat(seqA).isGreaterThan(0L);
+
+        when(mockRepoManager.getRepositoriesByBucket(eq(mockContext), eq(false)))
+            .thenReturn(Map.of(0, repo));
+        ResultSender<TopEntriesCollector> contentionSender = mock(ResultSender.class);
+        when(mockContext.getResultSender()).thenReturn(contentionSender);
+        when(mockContext.getArguments()).thenReturn(fuzzyCtx);
+
+        // Path A thread acquires flushLock first (strict order: flushLock -> pathB.readLock).
+        Future<?> pathAFuture = pool.submit(() -> {
+          java.util.concurrent.locks.ReentrantLock flushLock = buffer1.getFlushLock();
+          flushLock.lock();
+          try {
+            repo.update("k-pathA", payloadPathA);
+            repo.commitAndRefreshBlocking();
+            pathAHoldingFlushLock.countDown();
+            if (!allowPathAEvict.await(5, TimeUnit.SECONDS)) {
+              throw new IllegalStateException("allowPathAEvict timed out");
+            }
+            // Requires pathBBarrierLock.readLock(): succeeds ONLY because Path B dropped
+            // pathBBarrierLock.writeLock() when flushLock.tryLock() returned false!
+            buffer1.evictCommittedEntries(Map.of("k-pathA", entryA));
+            pathAEvictionCompleted.set(true);
+            return null;
+          } finally {
+            flushLock.unlock();
+          }
+        });
+
+        assertThat(pathAHoldingFlushLock.await(5, TimeUnit.SECONDS)).isTrue();
+        Future<?> pathBFuture =
+            pool.submit(() -> new DistributedHybridKnnFunction().execute(mockContext));
+        // Give Path B time to acquire pathBWrite, fail flushLock.tryLock(), and drop pathBWrite.
+        Thread.sleep(30L);
+        assertThat(pathBFuture.isDone()).isFalse();
+
+        allowPathAEvict.countDown();
+        pathAFuture.get(5, TimeUnit.SECONDS);
+        pathBFuture.get(5, TimeUnit.SECONDS);
+
+        assertThat(pathAEvictionCompleted.get()).isTrue();
+        assertThat(buffer1.isPathBWriteHeldByCurrentThread()).isFalse();
+        assertThat(buffer1.isFlushLocked()).isFalse();
+        assertThat(buffer1.getTotalSize()).isEqualTo(0);
+
+        ArgumentCaptor<TopEntriesCollector> captor =
+            ArgumentCaptor.forClass(TopEntriesCollector.class);
+        verify(contentionSender).lastResult(captor.capture());
+        List<EntryScore<Object>> hits = captor.getValue().getEntries().getHits();
+        assertThat(hits).extracting(EntryScore::getKey)
+            .containsExactly("k-extra", "k-pathA", "k-base");
+        assertThat(hits.get(0).getScore()).isCloseTo(scoreNew, within(1e-4f));
+        assertThat(hits.get(1).getScore()).isCloseTo(scorePathA, within(1e-4f));
+        assertThat(hits.get(2).getScore()).isCloseTo(scoreBase, within(1e-4f));
+      }
+
+      // --- Sub-case (ii): Demotion-during-retry aborts cleanly with PrimaryBucketException ---
+      Tier0VectorRegistry.removeCache(mockCache);
+      registry = Tier0VectorRegistry.forCache(mockCache);
+      Tier0VectorDeltaBuffer<Object> buffer2 =
+          registry.getOrCreateBuffer(REGION_PATH, INDEX_NAME, 0);
+      buffer2.put("k-demote", vNew, Map.of("category", "books"), payloadNew);
+
+      CountDownLatch holderAcquiredFlushLock = new CountDownLatch(1);
+      CountDownLatch releaseHolderFlushLock = new CountDownLatch(1);
+
+      try (ByteBuffersDirectory dir = new ByteBuffersDirectory();
+          IndexWriter writer =
+              new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+        IndexRepositoryImpl repo = new IndexRepositoryImpl(
+            bucket0, writer, serializer, mockStats, bucket0, null, "lock", mockIndex);
+        when(mockRepoManager.getRepositoriesByBucket(eq(mockContext), eq(false)))
+            .thenReturn(Map.of(0, repo));
+        ResultSender<TopEntriesCollector> demoteSender = mock(ResultSender.class);
+        when(mockContext.getResultSender()).thenReturn(demoteSender);
+        when(mockContext.getArguments()).thenReturn(fuzzyCtx);
+
+        Future<?> flushHolder = pool.submit(() -> {
+          java.util.concurrent.locks.ReentrantLock flushLock = buffer2.getFlushLock();
+          flushLock.lock();
+          try {
+            holderAcquiredFlushLock.countDown();
+            releaseHolderFlushLock.await(5, TimeUnit.SECONDS);
+            return null;
+          } finally {
+            flushLock.unlock();
+          }
+        });
+
+        assertThat(holderAcquiredFlushLock.await(5, TimeUnit.SECONDS)).isTrue();
+        Future<?> pathBDemoteFuture =
+            pool.submit(() -> new DistributedHybridKnnFunction().execute(mockContext));
+        Thread.sleep(30L);
+        assertThat(pathBDemoteFuture.isDone()).isFalse();
+
+        // Demote bucket 0 while Path B is waiting in contention retry loop.
+        isPrimary.set(false);
+        registry.removeBucket(REGION_PATH, INDEX_NAME, 0);
+        releaseHolderFlushLock.countDown();
+        flushHolder.get(5, TimeUnit.SECONDS);
+
+        assertThatThrownBy(() -> pathBDemoteFuture.get(5, TimeUnit.SECONDS))
+            .hasCauseInstanceOf(InternalFunctionInvocationTargetException.class)
+            .hasRootCauseInstanceOf(PrimaryBucketException.class);
+        assertThat(buffer2.isPathBWriteHeldByCurrentThread()).isFalse();
+        assertThat(buffer2.isFlushLocked()).isFalse();
+      } finally {
+        isPrimary.set(true);
+        releaseHolderFlushLock.countDown();
+      }
+
+      // --- Sub-case (iii): Post-commit / pre-refresh abort preserves non-regressing visibility ---
+      Tier0VectorRegistry.removeCache(mockCache);
+      registry = Tier0VectorRegistry.forCache(mockCache);
+      Tier0VectorDeltaBuffer<Object> buffer3 =
+          registry.getOrCreateBuffer(REGION_PATH, INDEX_NAME, 0);
+
+      try (ByteBuffersDirectory dir = new ByteBuffersDirectory();
+          IndexWriter writer =
+              new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+        IndexRepositoryImpl repo = new IndexRepositoryImpl(
+            bucket0, writer, serializer, mockStats, bucket0, null, "lock", mockIndex);
+        repo.update("k-base", payloadBase);
+        repo.update("k-stale", payloadStale);
+        repo.commitAndRefreshBlocking();
+        long epochBeforeAbort = repo.getSearcherEpoch();
+        assertThat(epochBeforeAbort % 2L).isEqualTo(0L);
+
+        buffer3.put("k-new", vNew, Map.of("category", "books"), payloadNew);
+        buffer3.destroy("k-stale");
+
+        when(mockRepoManager.getRepositoriesByBucket(eq(mockContext), eq(false)))
+            .thenReturn(Map.of(0, repo));
+
+        // Inject one-shot failure strictly AFTER writer.commit() and BEFORE maybeRefreshBlocking().
+        AtomicBoolean injectedAbort = new AtomicBoolean(false);
+        IndexRepositoryImpl.setAfterCommitBeforeRefreshHookForTest(() -> {
+          if (injectedAbort.compareAndSet(false, true)) {
+            throw new IllegalStateException("simulated post-commit pre-refresh failure");
+          }
+        });
+        try {
+          ResultSender<TopEntriesCollector> abortSender = mock(ResultSender.class);
+          when(mockContext.getResultSender()).thenReturn(abortSender);
+          when(mockContext.getArguments()).thenReturn(fuzzyCtx);
+          assertThatThrownBy(() -> new DistributedHybridKnnFunction().execute(mockContext))
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessageContaining("post-commit pre-refresh");
+        } finally {
+          IndexRepositoryImpl.setAfterCommitBeforeRefreshHookForTest(null);
+        }
+
+        assertThat(injectedAbort.get()).isTrue();
+        assertThat(buffer3.isFlushing()).isFalse();
+        assertThat(buffer3.isFlushLocked()).isFalse();
+        assertThat(buffer3.isPathBWriteHeldByCurrentThread()).isFalse();
+        assertThat(repo.getSearcherEpoch()).isGreaterThan(epochBeforeAbort);
+        assertThat(repo.getSearcherEpoch() % 2L).isEqualTo(0L);
+        // abortFlush restored k-new (live) and k-stale (tombstone) into E_active!
+        Tier0VectorDeltaBuffer.Snapshot<Object> restoredSnap = buffer3.snapshot();
+        assertThat(restoredSnap.getLiveEntries()).containsOnlyKeys("k-new");
+        assertThat(restoredSnap.getTombstonedKeys()).containsExactly("k-stale");
+
+        // Immediate Path A read sees non-regressing visibility even before SearcherManager refresh!
+        ResultSender<TopEntriesCollector> afterAbortPathASender = mock(ResultSender.class);
+        when(mockContext.getResultSender()).thenReturn(afterAbortPathASender);
+        when(mockContext.getArguments()).thenReturn(supportedCtx);
+        new DistributedHybridKnnFunction().execute(mockContext);
+        ArgumentCaptor<TopEntriesCollector> pathACaptor =
+            ArgumentCaptor.forClass(TopEntriesCollector.class);
+        verify(afterAbortPathASender).lastResult(pathACaptor.capture());
+        List<EntryScore<Object>> pathAHits = pathACaptor.getValue().getEntries().getHits();
+        assertThat(pathAHits).extracting(EntryScore::getKey).containsExactly("k-new", "k-base");
+        assertThat(pathAHits.get(0).getScore()).isCloseTo(scoreNew, within(1e-4f));
+        assertThat(pathAHits.get(1).getScore()).isCloseTo(scoreBase, within(1e-4f));
+
+        // Subsequent Path B read drains restored Tier-0 + refreshes SearcherManager cleanly to 0!
+        ResultSender<TopEntriesCollector> retryPathBSender = mock(ResultSender.class);
+        when(mockContext.getResultSender()).thenReturn(retryPathBSender);
+        when(mockContext.getArguments()).thenReturn(fuzzyCtx);
+        new DistributedHybridKnnFunction().execute(mockContext);
+        assertThat(buffer3.getTotalSize()).isEqualTo(0);
+        assertThat(buffer3.isPathBWriteHeldByCurrentThread()).isFalse();
+        ArgumentCaptor<TopEntriesCollector> pathBCaptor =
+            ArgumentCaptor.forClass(TopEntriesCollector.class);
+        verify(retryPathBSender).lastResult(pathBCaptor.capture());
+        List<EntryScore<Object>> pathBHits = pathBCaptor.getValue().getEntries().getHits();
+        assertThat(pathBHits).extracting(EntryScore::getKey).containsExactly("k-new", "k-base");
+        assertThat(pathBHits.get(0).getScore()).isCloseTo(scoreNew, within(1e-4f));
+        assertThat(pathBHits.get(1).getScore()).isCloseTo(scoreBase, within(1e-4f));
+      }
+    } finally {
+      IndexRepositoryImpl.setAfterCommitBeforeRefreshHookForTest(null);
+      pool.shutdownNow();
+    }
+  }
+
+  /**
+   * Verifies deterministic tie-breaking (score descending, {@code String.valueOf(key)} ascending)
+   * both inside {@link Tier0VectorDeltaBuffer.Snapshot#search} when {@code > k} entries tie on
+   * exact FP32 score and across the Lucene + Tier-0 merge in {@link DistributedHybridKnnFunction}.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void deterministicTieBreakOrdersEqualScoresByKeyAscendingAcrossTier0AndMerge()
+      throws Exception {
+    float[] unit = new float[] {1.0f, 0.0f, 0.0f, 0.0f};
+    Tier0VectorRegistry registry = Tier0VectorRegistry.forCache(mockCache);
+    Tier0VectorDeltaBuffer<Object> buffer = registry.getOrCreateBuffer(REGION_PATH, INDEX_NAME, 0);
+    // Insert in reverse/mixed order to catch any HashMap iteration-order sensitivity.
+    buffer.put("k-d", unit, Map.of("tag", "tie"));
+    buffer.put("k-b", unit, Map.of("tag", "tie"));
+    buffer.put("k-c", unit, Map.of("tag", "tie"));
+    buffer.put("k-a", unit, Map.of("tag", "tie"));
+
+    List<EntryScore<Object>> tier0Top2 = buffer.snapshot().search(
+        unit, 2, VectorSimilarityFunction.COSINE, meta -> "tie".equals(meta.get("tag")));
+    assertThat(tier0Top2).extracting(EntryScore::getKey).containsExactly("k-a", "k-b");
+
+    LuceneSerializer<float[]> serializer = (idx, vec) -> {
+      Document doc = new Document();
+      doc.add(new KnnFloatVectorField(VECTOR_FIELD, vec, VectorSimilarityFunction.COSINE));
+      doc.add(new StringField("tag", "tie", Field.Store.NO));
+      return Collections.singletonList(doc);
+    };
+
+    try (ByteBuffersDirectory dir = new ByteBuffersDirectory();
+        IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+      IndexRepositoryImpl repo = new IndexRepositoryImpl(
+          mockRegion, writer, serializer, mockStats, mockRegion, null, "lock", mockIndex);
+      repo.update("k-e", unit);
+      repo.update("k-0", unit);
+      repo.commitAndRefreshBlocking();
+      when(mockRepoManager.getRepositoriesByBucket(eq(mockContext), eq(false)))
+          .thenReturn(Map.of(0, repo));
+
+      ResultSender<TopEntriesCollector> tieSender = mock(ResultSender.class);
+      when(mockContext.getResultSender()).thenReturn(tieSender);
+      HybridKnnQueryContext ctx = HybridKnnQueryContext
+          .builder(INDEX_NAME, VECTOR_FIELD, unit, 3)
+          .similarityFunction(VectorSimilarityFunction.COSINE)
+          .addMetadataFilter("tag", "tie")
+          .build();
+      when(mockContext.getArguments()).thenReturn(ctx);
+
+      new DistributedHybridKnnFunction().execute(mockContext);
+
+      ArgumentCaptor<TopEntriesCollector> captor =
+          ArgumentCaptor.forClass(TopEntriesCollector.class);
+      verify(tieSender).lastResult(captor.capture());
+      List<EntryScore<Object>> tieHits = captor.getValue().getEntries().getHits();
+      assertThat(tieHits).extracting(EntryScore::getKey)
+          .containsExactly("k-0", "k-a", "k-b");
+    }
+  }
+
   @SuppressWarnings("unchecked")
   private List<EntryScore<Object>> executeHybridQuery(float[] query, int k, int rerankFactor) {
     ResultSender<TopEntriesCollector> localSender = mock(ResultSender.class);

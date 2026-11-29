@@ -63,12 +63,15 @@ import org.apache.geode.internal.cache.ha.ThreadIdentifier;
  * <p>
  * <b>Theorem 2(1) Observable Read Contract (per-bucket cut/representation linearizability):</b>
  * Every hybrid read linearized at {@code t_r} evaluates the single consistent logical cut
- * {@code Base(t_r) U Tier0(t_r)}. Queries execute exact top-{@code k} scoring over all Tier-0
- * entries ({@code S_live} + {@code T_mask}) and for exact-filter/exact-scan queries, while
- * approximate Lucene HNSW queries ({@code KnnFloatVectorQuery}) over flushed {@code Base} segments
- * satisfy index-snapshot consistency: every flushed write up to {@code t_r} is present in
- * {@code Base(t_r)} and every overwritten or tombstoned key is masked out, so any omission of a
- * flushed entry is approximate HNSW recall error and never stale visibility.
+ * {@code Base(t_r) U Tier0(t_r)}. Exact FP32 top-{@code k} holds strictly in exhaustive FP32 mode
+ * (scoring every eligible unmasked {@code Base(t_r)} document and every eligible live
+ * {@code Tier0(t_r)} entry with reference FP32 similarity under deterministic tie-break: score
+ * descending, {@code String.valueOf(key)} ascending). Plain SQ8, SQ8 with finite-beam FP32 rerank
+ * ({@code RR-iso} / {@code RR-m}), and unquantized HNSW ANN satisfy cut-consistent visibility:
+ * every flushed write up to {@code t_r} is visible in {@code Base(t_r)} and every overwritten or
+ * tombstoned key is masked out, so any ranking or recall error on {@code Base(t_r)} arises
+ * strictly from quantization, finite rerank beam width, or HNSW ANN traversal — never from stale
+ * or missing index visibility.
  *
  * @param <K> region key type
  */
@@ -1356,9 +1359,11 @@ public class Tier0VectorDeltaBuffer<K> {
     }
 
     /**
-     * Executes an exact SIMD-friendly batch vector scan over live Tier-0 entries ({@code S_live})
-     * satisfying the optional {@code metadataFilter}, returning exact top-{@code k} hits in
-     * descending score order under the Theorem 2(1) observable read contract.
+     * Executes an exact SIMD-friendly FP32 batch vector scan over live Tier-0 entries
+     * ({@code S_live}) satisfying the optional {@code metadataFilter}, returning exact
+     * top-{@code k}
+     * hits ordered deterministically by score descending and {@code String.valueOf(key)} ascending
+     * under the Theorem 2(1) observable read contract.
      */
     public List<EntryScore<K>> search(float[] queryVector, int k,
         VectorSimilarityFunction similarity, Predicate<Map<String, Object>> metadataFilter) {
@@ -1390,20 +1395,29 @@ public class Tier0VectorDeltaBuffer<K> {
       float[] scores = new float[count];
       VectorSimilarityScorer.scoreBatch(queryVector, batchVectors, count, similarity, scores);
 
-      // Min-heap of size k so top-k scoring runs in O(n log k)
-      PriorityQueue<EntryScore<K>> minHeap = new PriorityQueue<>(Math.min(k, count),
-          Comparator.comparingDouble(EntryScore::getScore));
+      // Min-heap of size k ordered worst-first (score ascending, then String.valueOf(key)
+      // descending) so top-k selection runs in O(n log k) and ties break deterministically by key
+      // ascending, matching DistributedHybridKnnFunction.SCORE_DESC_COMPARATOR.
+      Comparator<EntryScore<K>> worstFirst = (a, b) -> {
+        int cmp = Float.compare(a.getScore(), b.getScore());
+        if (cmp != 0) {
+          return cmp;
+        }
+        return String.valueOf(b.getKey()).compareTo(String.valueOf(a.getKey()));
+      };
+      PriorityQueue<EntryScore<K>> minHeap = new PriorityQueue<>(Math.min(k, count), worstFirst);
 
       for (int i = 0; i < count; i++) {
         float score = scores[i];
         if (Float.isNaN(score)) {
           continue;
         }
+        EntryScore<K> candidate = new EntryScore<>(matchedKeys.get(i), score);
         if (minHeap.size() < k) {
-          minHeap.offer(new EntryScore<>(matchedKeys.get(i), score));
-        } else if (score > minHeap.peek().getScore()) {
+          minHeap.offer(candidate);
+        } else if (worstFirst.compare(candidate, minHeap.peek()) > 0) {
           minHeap.poll();
-          minHeap.offer(new EntryScore<>(matchedKeys.get(i), score));
+          minHeap.offer(candidate);
         }
       }
 

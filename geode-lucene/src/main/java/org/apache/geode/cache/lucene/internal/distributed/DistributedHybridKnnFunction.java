@@ -107,14 +107,44 @@ import org.apache.geode.security.ResourcePermission;
  * </ol>
  *
  * <p>
- * <b>Theorem 2(1) Observable Read Contract:</b> On each bucket, a read linearized at {@code t_r}
- * observes the per-bucket cut/representation {@code Base(t_r) U Tier0(t_r)}: exact top-{@code k}
- * for exact-filter/exact-scan queries and for all Tier-0 entries ({@code S_live} +
- * {@code T_mask}), and index-snapshot consistency for approximate Lucene HNSW queries
- * ({@link KnnFloatVectorQuery}) over flushed segments ({@code Base}). Because superseded and
- * deleted keys are masked out and all flushed commits up to {@code t_r} are visible in
- * {@code Base(t_r)}, any omission of a flushed entry is approximate HNSW recall error, never stale
- * visibility.
+ * <b>Theorem 2(1) Observable Read Contract &amp; Per-Codec Merge Scoring:</b> On each bucket, a
+ * read linearized at {@code t_r} observes the single consistent logical cut
+ * {@code Base(t_r) U Tier0(t_r)}. Tier-0 live entries ({@code S_live}) are always scored with exact
+ * FP32 {@link org.apache.geode.cache.lucene.internal.vector.VectorSimilarityScorer}, merged with
+ * unmasked Lucene {@code Base(t_r)} candidates under highest-epoch precedence (keys in
+ * {@code T_mask} override or mask {@code Base(t_r)}), and sorted deterministically by
+ * {@code SCORE_DESC_COMPARATOR} (float score descending, {@code String.valueOf(key)} ascending):
+ * <ul>
+ * <li><b>Exhaustive FP32 mode</b> (unquantized FP32 codec where Lucene scores every eligible
+ * unmasked {@code Base(t_r)} document with exact FP32 similarity): yields <b>exact FP32
+ * top-{@code k}</b> over {@code Base(t_r) U Tier0(t_r)}.</li>
+ * <li><b>Plain SQ8</b> ({@code rerankOversampleFactor == 1 && !rerankBeamCandidates}): merges exact
+ * FP32 Tier-0 scores with SQ8-quantized HNSW {@code Base(t_r)} scores; satisfies cut-consistent
+ * visibility, with ranking error strictly from SQ8 quantization, cross-tier score mismatch, and
+ * HNSW ANN recall.</li>
+ * <li><b>SQ8 + finite-beam FP32 rerank</b> ({@code RR-iso}: {@code rerankOversampleFactor == 1,
+ * rerankBeamCandidates == true}; {@code RR-m}: {@code rerankOversampleFactor == m in [2, 64]}):
+ * {@code IndexRepositoryImpl.queryWithFp32Rerank} rescores all HNSW beam candidates with exact
+ * stored FP32 vectors via {@code VectorSimilarityScorer} before merging with exact FP32 Tier-0
+ * scores on a single FP32 scale; satisfies cut-consistent visibility, with recall error strictly
+ * from finite beam width and HNSW ANN traversal.</li>
+ * <li><b>Unquantized FP32 HNSW ANN</b>: merges exact FP32 Tier-0 scores with FP32 HNSW
+ * {@code Base(t_r)} scores; satisfies cut-consistent visibility, with recall error strictly from
+ * HNSW ANN traversal (never stale or missing index visibility).</li>
+ * </ul>
+ *
+ * <p>
+ * <b>Algorithm 1 Path B Lock Discipline:</b> Path A ({@code LuceneEventListener}) strictly obeys
+ * {@code flushLock -> pathBBarrierLock.readLock -> evictionLock}. Path B holds
+ * {@code pathBBarrierLock.writeLock} across {@code flushBucketForUnsupportedFilter} and Lucene
+ * {@code IndexSearcher} pinning, acquiring {@code flushLock} exclusively via non-blocking
+ * {@code flushLock.tryLock()} inside {@link Tier0VectorRegistry#flushBuffer}. On Path A contention,
+ * Path B immediately drops {@code pathBBarrierLock.writeLock}, waits in bounded slices on
+ * {@code flushLock}, re-acquires {@code pathBBarrierLock.writeLock}, and re-validates
+ * {@code isOwnershipCutValid} (aborting cleanly on demotion-during-retry) before retrying,
+ * guaranteeing zero lock-order inversion and zero AB-BA deadlock. On a post-commit/pre-refresh
+ * abort, {@link Tier0VectorDeltaBuffer#abortFlush} restores entries to {@code E_active} and
+ * {@code searcherEpoch} advances monotonically so subsequent reads never regress.
  */
 public class DistributedHybridKnnFunction implements InternalFunction<HybridKnnQueryContext> {
   private static final long serialVersionUID = 1L;
@@ -910,6 +940,23 @@ public class DistributedHybridKnnFunction implements InternalFunction<HybridKnnQ
     }
   }
 
+  /**
+   * Synchronously drains Tier-0 ({@code E_active} and {@code E_flushing}) into Lucene and performs
+   * a blocking searcher refresh while the caller holds {@code pathBBarrierLock.writeLock}.
+   *
+   * <p>
+   * Preserves zero lock-order inversion against Path A ({@code flushLock ->
+   * pathBBarrierLock.readLock -> evictionLock}): {@link Tier0VectorRegistry#flushBuffer} attempts
+   * non-blocking {@code flushLock.tryLock()} while {@code pathBBarrierLock.writeLock} is held. If
+   * Path A currently owns {@code flushLock}, this method temporarily drops
+   * {@code pathBBarrierLock.writeLock}, awaits {@code flushLock} in bounded slices (up to
+   * {@code maxConcurrentFlushWaitMillisForTest}), re-acquires {@code pathBBarrierLock.writeLock} in
+   * a {@code finally} block, and loops back to re-validate {@code isOwnershipCutValid} (immediately
+   * aborting via {@code PrimaryBucketException} if the bucket was demoted during the retry wait).
+   * If a flush fails post-commit/pre-refresh, {@link Tier0VectorRegistry#flushBuffer} invokes
+   * {@link Tier0VectorDeltaBuffer#abortFlush} so all entries remain safely in {@code E_active} and
+   * visibility never regresses.
+   */
   private void flushBucketForUnsupportedFilter(Cache cache, Region<?, ?> region, String regionPath,
       String indexName, int bucketId, Tier0VectorRegistry registry,
       Tier0VectorDeltaBuffer<Object> buffer, IndexRepository repo, long expectedGen,
