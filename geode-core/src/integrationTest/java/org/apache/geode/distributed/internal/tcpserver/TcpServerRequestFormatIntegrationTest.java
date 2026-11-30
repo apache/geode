@@ -31,13 +31,17 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
+import org.apache.geode.cache.client.internal.locator.LocatorStatusRequest;
 import org.apache.geode.distributed.internal.LocatorRequestDeserializer;
+import org.apache.geode.distributed.internal.membership.gms.locator.GetViewRequest;
 import org.apache.geode.internal.HeapDataOutputStream;
 import org.apache.geode.internal.InternalDataSerializer;
 import org.apache.geode.internal.serialization.DSFIDSerializer;
 import org.apache.geode.internal.serialization.KnownVersion;
 import org.apache.geode.logging.internal.executors.LoggingExecutors;
+import org.apache.geode.management.internal.JmxManagerLocatorRequest;
 import org.apache.geode.management.internal.configuration.messages.ClusterManagementServiceInfoRequest;
+import org.apache.geode.management.internal.functions.CliFunctionResult;
 import org.apache.geode.test.junit.categories.MembershipTest;
 
 /**
@@ -127,6 +131,33 @@ public class TcpServerRequestFormatIntegrationTest {
 
     assertThat(ProbeObject.reconstructed).isFalse();
     assertThat(handledRequest.get()).isNull();
+  }
+
+  /**
+   * A request carried as a fixed id whose type the locator does not expect is not handled.
+   * {@link CliFunctionResult} is not a locator request type.
+   */
+  @Test
+  public void doesNotReadUnexpectedFixedIdRequest() throws Exception {
+    sendRequest(new CliFunctionResult("member"));
+
+    assertThat(handledRequest.get()).isNull();
+  }
+
+  /**
+   * Requests carried as a fixed id whose type the locator expects are read.
+   */
+  @Test
+  public void readsExpectedFixedIdRequests() throws Exception {
+    assertRequestIsHandled(new LocatorStatusRequest(), LocatorStatusRequest.class);
+    assertRequestIsHandled(new JmxManagerLocatorRequest(), JmxManagerLocatorRequest.class);
+    assertRequestIsHandled(new GetViewRequest(), GetViewRequest.class);
+  }
+
+  private void assertRequestIsHandled(Object request, Class<?> type) throws Exception {
+    handledRequest.set(null);
+    sendRequest(request);
+    await().untilAsserted(() -> assertThat(handledRequest.get()).isInstanceOf(type));
   }
 
   /**
