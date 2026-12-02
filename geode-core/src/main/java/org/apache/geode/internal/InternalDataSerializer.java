@@ -2393,11 +2393,11 @@ public abstract class InternalDataSerializer extends DataSerializer {
     }
     switch (headerDSCode) {
       case DS_FIXED_ID_BYTE:
-        return dsfidFactory.create(in.readByte(), in);
+        return readExpectedFixedIdObject(in.readByte(), in, classIsExpected);
       case DS_FIXED_ID_SHORT:
-        return dsfidFactory.create(in.readShort(), in);
+        return readExpectedFixedIdObject(in.readShort(), in, classIsExpected);
       case DS_FIXED_ID_INT:
-        return dsfidFactory.create(in.readInt(), in);
+        return readExpectedFixedIdObject(in.readInt(), in, classIsExpected);
       case DS_NO_FIXED_ID:
       case DATA_SERIALIZABLE:
         return readDataSerializable(in, classIsExpected);
@@ -2409,6 +2409,18 @@ public abstract class InternalDataSerializer extends DataSerializer {
       default:
         throw new IOException("Unexpected request format: " + headerDSCode);
     }
+  }
+
+  /**
+   * Reads a fixed-id object if the type registered for that id is one of the expected types.
+   */
+  private static Object readExpectedFixedIdObject(final int dsfid, final DataInput in,
+      final Predicate<String> classIsExpected) throws IOException, ClassNotFoundException {
+    final Class<?> c = dsfidSerializer.getClassForDSFID(dsfid);
+    if (c == null || !classIsExpected.test(c.getName())) {
+      throw new IOException("Unexpected fixed id: " + dsfid);
+    }
+    return dsfidFactory.create(dsfid, in);
   }
 
   private static Object readDataSerializable(final DataInput in,
