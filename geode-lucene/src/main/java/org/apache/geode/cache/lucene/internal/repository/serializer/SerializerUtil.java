@@ -162,6 +162,40 @@ public class SerializerUtil {
   /**
    * Convert a Apache Geode key into a key search term that can be used to update or delete the
    * document associated with this key.
+   *
+   * <p>
+   * <b>Encoding:</b> a {@link String} key maps to the {@code _KEY} term whose bytes are the
+   * UTF-8 encoding of the string; every other key maps to the binary {@code _KEY} term holding
+   * {@link DataSerializer#writeObject} bytes, whose first byte is the {@code DSCODE} type header
+   * (e.g., {@code INTEGER = 57}, {@code LONG = 58}, {@code UUID = 98}) followed by the
+   * type-specific payload (e.g., {@code Integer(1) -> [57, 0, 0, 0, 1]}).
+   *
+   * <p>
+   * <b>Supported key domain (injectivity):</b> {@code toKeyTerm} is injective — distinct keys
+   * ({@code !k1.equals(k2)}) yield distinct terms, so {@code IndexWriter.updateDocuments} /
+   * {@code deleteDocuments} never replace or delete another key's document — over every region
+   * key domain {@code D} satisfying:
+   * <ol>
+   * <li><b>String keys</b> are well-formed UTF-16 (UTF-8 is injective on well-formed strings;
+   * unpaired surrogates are replaced by U+FFFD and are unsupported);</li>
+   * <li><b>Non-String keys</b> have a deterministic, equality-determined
+   * {@code DataSerializer} encoding ({@code k1.equals(k2) <=> bytes(k1) == bytes(k2)}): e.g.,
+   * {@code Integer}, {@code Long}, {@code UUID}, and {@code DataSerializable} keys whose
+   * {@code toData} writes exactly their {@code equals} state in a fixed order. The leading
+   * {@code DSCODE} header separates distinct well-known types, so heterogeneous non-String keys
+   * (e.g., {@code Integer(1)} vs. {@code Long(1L)}) never collide;</li>
+   * <li><b>Mixed String / non-String domains</b> are supported iff no String key's UTF-8 bytes
+   * equal any non-String key's {@code DataSerializer} bytes. Homogeneous String-only and
+   * non-String-only domains satisfy this unconditionally, as does {@code Integer(1)} vs.
+   * {@code String("1")} ({@code [57, 0, 0, 0, 1]} vs. {@code [0x31]}); the pathological pair
+   * {@code Integer(1)} vs. the 5-char string {@code '9', (char) 0, (char) 0, (char) 0, (char) 1}
+   * (UTF-8 {@code [57, 0, 0, 0, 1]}) is outside the domain.</li>
+   * </ol>
+   * Together with a {@code LuceneSerializer} emitting at most one document per region entry (the
+   * single-document-per-entry contract required of vector index serializers), injectivity yields
+   * the 1-live-document-per-key invariant
+   * relied upon by the exhaustive FP32 collector ({@code IndexRepositoryImpl.update} atomically
+   * replaces exactly the documents of {@code key} and no other key).
    */
   public static Term toKeyTerm(Object key) {
     if (key instanceof String) {
