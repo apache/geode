@@ -366,6 +366,17 @@ public class DSFIDSerializerImpl implements DSFIDSerializer {
     }
   }
 
+  @Override
+  public Class<?> getClassForDSFID(int dsfid) {
+    final Constructor<?> cons;
+    if (dsfid >= Byte.MIN_VALUE && dsfid <= Byte.MAX_VALUE) {
+      cons = dsfidMap[dsfid + Byte.MAX_VALUE + 1];
+    } else {
+      cons = dsfidMap2.get(dsfid);
+    }
+    return cons == null ? null : cons.getDeclaringClass();
+  }
+
   public Object create(int dsfid, DataInput in) throws IOException, ClassNotFoundException {
     final Constructor<?> cons;
     if (dsfid >= Byte.MIN_VALUE && dsfid <= Byte.MAX_VALUE) {
