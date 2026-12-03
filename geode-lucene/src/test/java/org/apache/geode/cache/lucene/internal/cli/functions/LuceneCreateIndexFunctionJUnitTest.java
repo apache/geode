@@ -25,7 +25,6 @@ import static org.mockito.Mockito.when;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import org.apache.lucene.analysis.core.KeywordAnalyzer;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
@@ -101,9 +100,10 @@ public class LuceneCreateIndexFunctionJUnitTest {
     verify(factory).addField(eq("field3"), isA(StandardAnalyzer.class));
     verify(factory).create(eq("index1"), eq(SEPARATOR + "region1"), eq(false));
 
-    ArgumentCaptor<Set> resultCaptor = ArgumentCaptor.forClass(Set.class);
+    ArgumentCaptor<CliFunctionResult> resultCaptor =
+        ArgumentCaptor.forClass(CliFunctionResult.class);
     verify(resultSender).lastResult(resultCaptor.capture());
-    CliFunctionResult result = (CliFunctionResult) resultCaptor.getValue();
+    CliFunctionResult result = resultCaptor.getValue();
 
     assertEquals(expectedResult, result);
   }
@@ -124,9 +124,10 @@ public class LuceneCreateIndexFunctionJUnitTest {
     verify(factory).addField(eq("field3"));
     verify(factory).create(eq("index1"), eq(SEPARATOR + "region1"), eq(false));
 
-    ArgumentCaptor<Set> resultCaptor = ArgumentCaptor.forClass(Set.class);
+    ArgumentCaptor<CliFunctionResult> resultCaptor =
+        ArgumentCaptor.forClass(CliFunctionResult.class);
     verify(resultSender).lastResult(resultCaptor.capture());
-    CliFunctionResult result = (CliFunctionResult) resultCaptor.getValue();
+    CliFunctionResult result = resultCaptor.getValue();
 
     assertEquals(expectedResult, result);
   }
@@ -148,9 +149,10 @@ public class LuceneCreateIndexFunctionJUnitTest {
     verify(factory).setLuceneSerializer(isA(PrimitiveSerializer.class));
     verify(factory).create(eq("index1"), eq(SEPARATOR + "region1"), eq(false));
 
-    ArgumentCaptor<Set> resultCaptor = ArgumentCaptor.forClass(Set.class);
+    ArgumentCaptor<CliFunctionResult> resultCaptor =
+        ArgumentCaptor.forClass(CliFunctionResult.class);
     verify(resultSender).lastResult(resultCaptor.capture());
-    CliFunctionResult result = (CliFunctionResult) resultCaptor.getValue();
+    CliFunctionResult result = resultCaptor.getValue();
 
     assertEquals(expectedResult, result);
   }

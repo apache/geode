@@ -68,6 +68,6 @@ public class LuceneRegionListenerJUnitTest {
         fields, analyzer, null, serializer);
     listener.beforeCreate(null, regionPath, attributes, internalRegionArgs);
     verify(service).beforeDataRegionCreated(eq(name), eq(SEPARATOR + regionPath), eq(attributes),
-        eq(analyzer), any(), eq(aeqId), eq(serializer), any());
+        eq(analyzer), any(), eq(aeqId), eq(serializer), any(String[].class));
   }
 }

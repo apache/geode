@@ -85,7 +85,7 @@ public class TXManagerImplTest {
     when(msg.canStartRemoteTransaction()).thenReturn(true);
     when(msg.canParticipateInTransaction()).thenReturn(true);
 
-    spyCache = spy(Fakes.cache());
+    spyCache = Fakes.cache();
     InternalDistributedSystem distributedSystem = mock(InternalDistributedSystem.class);
     doReturn(distributedSystem).when(spyCache).getDistributedSystem();
     when(distributedSystem.getDistributionManager()).thenReturn(dm);
