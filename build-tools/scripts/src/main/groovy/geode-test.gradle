@@ -172,6 +172,12 @@ configure([integrationTest, distributedTest, performanceTest]) {
   }
 }
 
+if (project.hasProperty('testJVM') && !testJVM.trim().isEmpty()) {
+  tasks.withType(Test).configureEach {
+    executable = "${testJVM}/bin/java"
+  }
+}
+
 // apply common test configuration
 gradle.taskGraph.whenReady({ graph ->
   tasks.withType(Test).each { test ->
@@ -268,9 +274,6 @@ gradle.taskGraph.whenReady({ graph ->
         if(testJVMVer.toInteger() >= 17) {
           jvmArgs += "--add-exports=java.base/jdk.internal.util.random=ALL-UNNAMED"
         }
-      }
-      if (project.hasProperty('testJVM') && !testJVM.trim().isEmpty()) {
-        executable = "${testJVM}/bin/java"
       }
 
       def basePort = 'dunit.debug.basePort'
