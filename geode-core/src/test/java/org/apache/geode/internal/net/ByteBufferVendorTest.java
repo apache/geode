@@ -45,7 +45,7 @@ public class ByteBufferVendorTest {
   public void before() {
     poolMock = mock(BufferPool.class);
     sharingVendor =
-        new ByteBufferVendor(mock(ByteBuffer.class), BufferPool.BufferType.TRACKED_SENDER,
+        new ByteBufferVendor(ByteBuffer.allocate(8), BufferPool.BufferType.TRACKED_SENDER,
             poolMock);
     clientHasOpenedResource = new CountDownLatch(1);
     clientMayComplete = new CountDownLatch(1);
