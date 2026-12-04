@@ -139,10 +139,9 @@ public class DestroyJndiBindingFunctionTest {
 
     when(context.getArguments()).thenReturn(new Object[] {"jndi1", true});
     when(context.getResultSender()).thenReturn(resultSender);
-    DestroyJndiBindingFunction destroyFunctionSpy = spy(destroyJndiBindingFunction);
-    doReturn(false).when(destroyFunctionSpy).isValidDataSource(any());
+    doReturn(false).when(destroyJndiBindingFunction).isValidDataSource(any());
 
-    destroyFunctionSpy.execute(context);
+    destroyJndiBindingFunction.execute(context);
     verify(resultSender).lastResult(resultCaptor.capture());
 
 
