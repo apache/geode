@@ -29,6 +29,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.geode.CancelCriterion;
+import org.apache.geode.internal.cache.DiskInitFile.DiskRegionFlag;
 import org.apache.geode.internal.cache.persistence.DiskExceptionHandler;
 
 public class DiskRegionTest {
@@ -44,7 +45,7 @@ public class DiskRegionTest {
     diskRegion = spy(new DiskRegion(diskStoreImpl, "testRegion",
         false, true, false, false,
         mock(DiskRegionStats.class), mock(CancelCriterion.class), mock(DiskExceptionHandler.class),
-        null, mock(EnumSet.class), null, 0,
+        null, EnumSet.noneOf(DiskRegionFlag.class), null, 0,
         null, false));
   }
 

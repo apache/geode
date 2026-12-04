@@ -43,11 +43,11 @@ public class PartTest {
   public void shouldBeMockable() throws Exception {
     Part mockPart = mock(Part.class);
     OutputStream mockOutputStream = mock(OutputStream.class);
-    ByteBuffer mockByteBuffer = mock(ByteBuffer.class);
+    ByteBuffer byteBuffer = ByteBuffer.allocate(8);
 
-    mockPart.writeTo(mockOutputStream, mockByteBuffer);
+    mockPart.writeTo(mockOutputStream, byteBuffer);
 
-    verify(mockPart, times(1)).writeTo(mockOutputStream, mockByteBuffer);
+    verify(mockPart, times(1)).writeTo(mockOutputStream, byteBuffer);
   }
 
   @Test
@@ -90,7 +90,7 @@ public class PartTest {
     HeapDataOutputStream heapDataOutputStream = mock(HeapDataOutputStream.class);
     when(heapDataOutputStream.size()).thenReturn(1000);
     OutputStream outputStream = mock(OutputStream.class);
-    ByteBuffer byteBuffer = mock(ByteBuffer.class);
+    ByteBuffer byteBuffer = ByteBuffer.allocate(8);
     doThrow(new EOFException("test")).when(heapDataOutputStream).sendTo(eq(outputStream),
         eq(byteBuffer));
 
@@ -108,7 +108,7 @@ public class PartTest {
     HeapDataOutputStream heapDataOutputStream = mock(HeapDataOutputStream.class);
     when(heapDataOutputStream.size()).thenReturn(1000);
     OutputStream outputStream = mock(OutputStream.class);
-    ByteBuffer byteBuffer = mock(ByteBuffer.class);
+    ByteBuffer byteBuffer = ByteBuffer.allocate(8);
 
     Part part = new Part();
     part.setPartState(heapDataOutputStream, false);
@@ -122,7 +122,7 @@ public class PartTest {
   public void writeToByteBufferResetsPartOnException() throws Exception {
     HeapDataOutputStream heapDataOutputStream = mock(HeapDataOutputStream.class);
     when(heapDataOutputStream.size()).thenReturn(1000);
-    ByteBuffer byteBuffer = mock(ByteBuffer.class);
+    ByteBuffer byteBuffer = ByteBuffer.allocate(8);
     doThrow(new BufferOverflowException()).when(heapDataOutputStream).sendTo(eq(byteBuffer));
 
     Part part = new Part();
@@ -138,7 +138,7 @@ public class PartTest {
   public void writeToByteBufferResetsPartOnSuccess() throws Exception {
     HeapDataOutputStream heapDataOutputStream = mock(HeapDataOutputStream.class);
     when(heapDataOutputStream.size()).thenReturn(1000);
-    ByteBuffer byteBuffer = mock(ByteBuffer.class);
+    ByteBuffer byteBuffer = ByteBuffer.allocate(8);
 
     Part part = new Part();
     part.setPartState(heapDataOutputStream, false);
@@ -153,7 +153,7 @@ public class PartTest {
     HeapDataOutputStream heapDataOutputStream = mock(HeapDataOutputStream.class);
     when(heapDataOutputStream.size()).thenReturn(1000);
     SocketChannel socketChannel = mock(SocketChannel.class);
-    ByteBuffer byteBuffer = mock(ByteBuffer.class);
+    ByteBuffer byteBuffer = ByteBuffer.allocate(8);
     doThrow(new BufferOverflowException()).when(heapDataOutputStream).sendTo(eq(socketChannel),
         eq(byteBuffer));
 
@@ -171,7 +171,7 @@ public class PartTest {
     HeapDataOutputStream heapDataOutputStream = mock(HeapDataOutputStream.class);
     when(heapDataOutputStream.size()).thenReturn(1000);
     SocketChannel socketChannel = mock(SocketChannel.class);
-    ByteBuffer byteBuffer = mock(ByteBuffer.class);
+    ByteBuffer byteBuffer = ByteBuffer.allocate(8);
 
     Part part = new Part();
     part.setPartState(heapDataOutputStream, false);
