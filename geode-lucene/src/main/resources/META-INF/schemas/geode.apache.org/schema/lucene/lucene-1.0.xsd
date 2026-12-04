@@ -45,22 +45,29 @@ XML schema for Lucene indexes in Geode.
   </xsd:annotation>
   <xsd:element name="index">
     <xsd:complexType>
-    	<xsd:sequence>
-    	  <xsd:element name="field" maxOccurs="unbounded">
-			<xsd:complexType>
-				<xsd:attribute name="name" type="xsd:string" />
-				<xsd:attribute name="analyzer" type="xsd:string" />
-			</xsd:complexType>
-    	  </xsd:element>
-			<xsd:element name="serializer" minOccurs="0" maxOccurs="1" type="gf:declarable-type">
-				<xsd:annotation>
-					<xsd:documentation>
-						A serializer controls how objects are converted to lucene documents
-					</xsd:documentation>
-				</xsd:annotation>
-			</xsd:element>
-    	</xsd:sequence>
-    	<xsd:attribute name="name" type="xsd:string"/>
+        <xsd:sequence>
+          <xsd:element name="field" minOccurs="0" maxOccurs="unbounded">
+            <xsd:complexType>
+                <xsd:attribute name="name" type="xsd:string" />
+                <xsd:attribute name="analyzer" type="xsd:string" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="vector-field" minOccurs="0" maxOccurs="unbounded">
+            <xsd:complexType>
+                <xsd:attribute name="name" type="xsd:string" use="required" />
+                <xsd:attribute name="dimension" type="xsd:int" use="required" />
+                <xsd:attribute name="similarity" type="xsd:string" default="COSINE" />
+            </xsd:complexType>
+          </xsd:element>
+            <xsd:element name="serializer" minOccurs="0" maxOccurs="1" type="gf:declarable-type">
+                <xsd:annotation>
+                    <xsd:documentation>
+                        A serializer controls how objects are converted to lucene documents
+                    </xsd:documentation>
+                </xsd:annotation>
+            </xsd:element>
+        </xsd:sequence>
+        <xsd:attribute name="name" type="xsd:string"/>
     </xsd:complexType>
   </xsd:element>
 </xsd:schema>
