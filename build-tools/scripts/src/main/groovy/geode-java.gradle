@@ -34,6 +34,11 @@ if (versionMajor < 17) {
   throw new GradleException("Java version 17 or later required, but was " + javaVersion)
 }
 
+java {
+  sourceCompatibility = JavaVersion.VERSION_17
+  targetCompatibility = JavaVersion.VERSION_17
+}
+
 // apply compiler options
 gradle.taskGraph.whenReady({ graph ->
   tasks.withType(JavaCompile).each { javac ->
@@ -45,7 +50,8 @@ gradle.taskGraph.whenReady({ graph ->
         '--add-exports=jdk.unsupported/sun.misc=ALL-UNNAMED',
         '--add-exports=jdk.unsupported/sun.reflect=ALL-UNNAMED',
         '-Xlint:-removal',
-        '-Xlint:-deprecation'
+        '-Xlint:-deprecation',
+        '-Xlint:-options'
       ])
     }
     javac.options.incremental = true
