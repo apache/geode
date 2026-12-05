@@ -109,7 +109,8 @@ public class JdkEncapsulationTest {
   public void canMakeEncapsulatedFieldsAccessibleInPackagesOpenedByArgumentFile() {
     // A few of the packages opened by this argument file are specific to Linux JDKs. Running this
     // test on other operating systems might emit some warnings, but they are harmless.
-    String argumentFileName = "open-all-jdk-packages-linux-openjdk-17";
+    String argumentFileName = "open-all-jdk-packages-linux-openjdk-"
+        + (JavaVersions.current().specificationVersion() >= 21 ? "21" : "17");
     Path argumentFilePath = Paths.get(System.getenv("GEODE_HOME"), "config", argumentFileName)
         .toAbsolutePath().normalize();
 
