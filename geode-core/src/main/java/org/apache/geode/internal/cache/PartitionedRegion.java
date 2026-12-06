@@ -1466,6 +1466,13 @@ public class PartitionedRegion extends LocalRegion
 
         PRSanityCheckMessage.schedule(this);
       } else {
+        Collection<CacheServiceProfile> profiles = getCacheServiceProfiles().values();
+        if (!profiles.isEmpty()) {
+          Set<Node> hosts = prConfig.getNodes();
+          for (CacheServiceProfile profile : profiles) {
+            validateCacheServiceProfileMemberCompatibility(profile, hosts);
+          }
+        }
         validator.validatePartitionAttrsFromPRConfig(prConfig);
         if (storesData) {
           validator.validatePersistentMatchBetweenDataStores(prConfig);
@@ -1569,6 +1576,29 @@ public class PartitionedRegion extends LocalRegion
         if (logger.isDebugEnabled()) {
           logger.debug(es.getMessage(), es);
         }
+      }
+    }
+  }
+
+  public void validateCacheServiceProfileMemberCompatibility(CacheServiceProfile profile) {
+    RegionLock lock = getRegionLock();
+    lock.lock();
+    try {
+      PartitionRegionConfig config = getPRRoot().get(getRegionIdentifier());
+      if (config != null) {
+        validateCacheServiceProfileMemberCompatibility(profile, config.getNodes());
+      }
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private void validateCacheServiceProfileMemberCompatibility(CacheServiceProfile profile,
+      Set<Node> hosts) {
+    for (Node host : hosts) {
+      String error = profile.checkMemberCompatibility(getFullPath(), host.getMemberId());
+      if (error != null) {
+        throw new IllegalStateException(error);
       }
     }
   }

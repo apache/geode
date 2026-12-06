@@ -397,7 +397,7 @@ public class DestroyLuceneIndexCommandsDUnitTest implements Serializable {
     };
 
     doAnswer(invokeBeforeAfterDataRegionCreated).when(luceneServiceSpy)
-        .afterDataRegionCreated(any());
+        .afterDataRegionCreated(any(), any());
   }
 
   private void waitForIndexCreationInProgress() throws Exception {

@@ -15,6 +15,7 @@
 
 package org.apache.geode.cache.lucene;
 
+import java.util.Collections;
 import java.util.Map;
 
 import org.apache.lucene.analysis.Analyzer;
@@ -56,11 +57,9 @@ public interface LuceneIndex {
   String getRegionPath();
 
   /**
-   * Returns a string array containing the fields on which the LuceneIndex was created. These fields
-   * are assigned using the addField method while creating the LuceneIndex using
-   * {@link LuceneService#createIndexFactory()}
+   * Returns the lexical field names. Use {@link #getVectorFields()} for configured vector fields.
    *
-   * @return String array containing the field names
+   * @return lexical field names, or an empty array for a vector-only index
    */
   String[] getFieldNames();
 
@@ -88,5 +87,17 @@ public interface LuceneIndex {
    */
 
   boolean isIndexingInProgress();
+
+  /**
+   * Returns an unmodifiable map of vector field names to their {@link VectorIndexMetadata}
+   * descriptors configured on this index.
+   *
+   * @return map of vector field names to {@link VectorIndexMetadata}, or an empty map if no vector
+   *         fields are configured
+   * @since Geode 2.1
+   */
+  default Map<String, VectorIndexMetadata> getVectorFields() {
+    return Collections.emptyMap();
+  }
 
 }
