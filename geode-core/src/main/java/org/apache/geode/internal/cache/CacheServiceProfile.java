@@ -15,6 +15,7 @@
 package org.apache.geode.internal.cache;
 
 import org.apache.geode.cache.Region;
+import org.apache.geode.distributed.internal.membership.InternalDistributedMember;
 
 /**
  * CacheServiceProfiles track additions to a {@link Region} made by a {@link CacheService}. They are
@@ -36,6 +37,11 @@ public interface CacheServiceProfile {
    * @return A string message of incompatibility or null if the profiles are compatible
    */
   String checkCompatibility(String regionPath, CacheServiceProfile profile);
+
+  /** Returns a diagnostic if this service cannot run with the given region host. */
+  default String checkMemberCompatibility(String regionPath, InternalDistributedMember member) {
+    return null;
+  }
 
   /**
    * Answers the missing profile message to be returned when a profile exists in one member but not
