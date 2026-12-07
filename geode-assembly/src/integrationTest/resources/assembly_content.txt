@@ -8,6 +8,7 @@ config/cache.xml
 config/gemfire.properties
 config/log4j2.xml
 config/open-all-jdk-packages-linux-openjdk-17
+config/open-all-jdk-packages-linux-openjdk-21
 javadoc/allclasses-index.html
 javadoc/allpackages-index.html
 javadoc/constant-values.html
