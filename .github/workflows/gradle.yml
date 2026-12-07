@@ -142,10 +142,11 @@ jobs:
   integrationTest:
      needs: [apiCheck, unitTest]
      strategy:
+       fail-fast: false
        matrix:
          os: [ubuntu-24.04]
          distribution: ['liberica']
-         java: ['17']
+         java: ['17', '21']
      runs-on: ${{ matrix.os }}
      env:
        DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
@@ -156,11 +157,20 @@ jobs:
        with:
          distribution: ${{ matrix.distribution }}
          java-version: |
+           21
            17
      - name: Setup Gradle
        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
        with:
          gradle-version: wrapper
+     - name: Set JAVA_TEST_PATH to 17
+       run: |
+         echo "JAVA_TEST_PATH=${JAVA_HOME_17_X64}" >> $GITHUB_ENV
+       if: matrix.java == '17'
+     - name: Set JAVA_TEST_PATH to 21
+       run: |
+         echo "JAVA_TEST_PATH=${JAVA_HOME_21_X64}" >> $GITHUB_ENV
+       if: matrix.java == '21'
      - name: Run integration tests
        run: |
          GRADLE_JVM_PATH=${JAVA_HOME_17_X64}
