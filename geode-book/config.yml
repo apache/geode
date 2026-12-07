@@ -32,8 +32,8 @@ template_variables:
   product_version_nodot: '21'
   product_version_old_minor: '2.0'
   product_version_geode: '2.1'
-  min_java_version: '8'
-  min_java_update: '121'
+  min_java_version: '17'
+  min_java_update: '16'
   support_url: http://geode.apache.org/community
   product_url: http://geode.apache.org/
   book_title: Apache Geode Documentation
