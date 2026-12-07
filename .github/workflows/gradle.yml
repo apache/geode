@@ -243,10 +243,11 @@ jobs:
   wanDistributedTestCore:
     needs: [apiCheck, unitTest]
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04]
         distribution: ['liberica']
-        java: ['17']
+        java: ['17', '21']
     runs-on: ${{ matrix.os }}
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
@@ -261,17 +262,27 @@ jobs:
         uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
         with:
           distribution: ${{ matrix.distribution }}
-          java-version: ${{ matrix.java }}
+          java-version: |
+            21
+            17
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
         with:
           gradle-version: wrapper
+      - name: Set JAVA_TEST_PATH to 17
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_17_X64}" >> $GITHUB_ENV
+        if: matrix.java == '17'
+      - name: Set JAVA_TEST_PATH to 21
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_21_X64}" >> $GITHUB_ENV
+        if: matrix.java == '21'
       - name: Run wan distributed tests
         run: |
           GRADLE_JVM_PATH=${JAVA_HOME_17_X64}
           JAVA_BUILD_PATH=${JAVA_HOME_17_X64}
           JAVA_BUILD_VERSION=17
-          JAVA_TEST_VERSION=17
+          JAVA_TEST_VERSION=${{ matrix.java }}
           cp gradlew gradlewStrict
           sed -e 's/JAVA_HOME/GRADLE_JVM/g' -i.back gradlewStrict
           GRADLE_JVM=${GRADLE_JVM_PATH} JAVA_TEST_PATH=${JAVA_TEST_PATH} ./gradlewStrict \
@@ -294,10 +305,11 @@ jobs:
   cqDistributedTestCore:
     needs: [apiCheck, unitTest]
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04]
         distribution: ['liberica']
-        java: ['17']
+        java: ['17', '21']
     runs-on: ${{ matrix.os }}
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
@@ -312,17 +324,27 @@ jobs:
         uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
         with:
           distribution: ${{ matrix.distribution }}
-          java-version: ${{ matrix.java }}
+          java-version: |
+            21
+            17
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
         with:
           gradle-version: wrapper
+      - name: Set JAVA_TEST_PATH to 17
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_17_X64}" >> $GITHUB_ENV
+        if: matrix.java == '17'
+      - name: Set JAVA_TEST_PATH to 21
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_21_X64}" >> $GITHUB_ENV
+        if: matrix.java == '21'
       - name: Run cq distributed tests
         run: |
           GRADLE_JVM_PATH=${JAVA_HOME_17_X64}
           JAVA_BUILD_PATH=${JAVA_HOME_17_X64}
           JAVA_BUILD_VERSION=17
-          JAVA_TEST_VERSION=17
+          JAVA_TEST_VERSION=${{ matrix.java }}
           cp gradlew gradlewStrict
           sed -e 's/JAVA_HOME/GRADLE_JVM/g' -i.back gradlewStrict
           GRADLE_JVM=${GRADLE_JVM_PATH} JAVA_TEST_PATH=${JAVA_TEST_PATH} ./gradlewStrict \
@@ -343,10 +365,11 @@ jobs:
   luceneDistributedTestCore:
     needs: [apiCheck, unitTest]
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04]
         distribution: ['liberica']
-        java: ['17']
+        java: ['17', '21']
     runs-on: ${{ matrix.os }}
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
@@ -361,17 +384,27 @@ jobs:
         uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
         with:
           distribution: ${{ matrix.distribution }}
-          java-version: ${{ matrix.java }}
+          java-version: |
+            21
+            17
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
         with:
           gradle-version: wrapper
+      - name: Set JAVA_TEST_PATH to 17
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_17_X64}" >> $GITHUB_ENV
+        if: matrix.java == '17'
+      - name: Set JAVA_TEST_PATH to 21
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_21_X64}" >> $GITHUB_ENV
+        if: matrix.java == '21'
       - name: Run lucene distributed tests
         run: |
           GRADLE_JVM_PATH=${JAVA_HOME_17_X64}
           JAVA_BUILD_PATH=${JAVA_HOME_17_X64}
           JAVA_BUILD_VERSION=17
-          JAVA_TEST_VERSION=17
+          JAVA_TEST_VERSION=${{ matrix.java }}
           cp gradlew gradlewStrict
           sed -e 's/JAVA_HOME/GRADLE_JVM/g' -i.back gradlewStrict
           GRADLE_JVM=${GRADLE_JVM_PATH} JAVA_TEST_PATH=${JAVA_TEST_PATH} ./gradlewStrict \
@@ -394,10 +427,11 @@ jobs:
   mgmtDistributedTestCore:
     needs: [apiCheck, unitTest]
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04]
         distribution: ['liberica']
-        java: ['17']
+        java: ['17', '21']
     runs-on: ${{ matrix.os }}
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
@@ -412,17 +446,27 @@ jobs:
         uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
         with:
           distribution: ${{ matrix.distribution }}
-          java-version: ${{ matrix.java }}
+          java-version: |
+            21
+            17
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
         with:
           gradle-version: wrapper
+      - name: Set JAVA_TEST_PATH to 17
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_17_X64}" >> $GITHUB_ENV
+        if: matrix.java == '17'
+      - name: Set JAVA_TEST_PATH to 21
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_21_X64}" >> $GITHUB_ENV
+        if: matrix.java == '21'
       - name: Run gfsh, web-mgmt, web distributed tests
         run: |
           GRADLE_JVM_PATH=${JAVA_HOME_17_X64}
           JAVA_BUILD_PATH=${JAVA_HOME_17_X64}
           JAVA_BUILD_VERSION=17
-          JAVA_TEST_VERSION=17
+          JAVA_TEST_VERSION=${{ matrix.java }}
           cp gradlew gradlewStrict
           sed -e 's/JAVA_HOME/GRADLE_JVM/g' -i.back gradlewStrict
           GRADLE_JVM=${GRADLE_JVM_PATH} JAVA_TEST_PATH=${JAVA_TEST_PATH} ./gradlewStrict \
@@ -447,10 +491,11 @@ jobs:
   assemblyDistributedTestCore:
     needs: [ apiCheck, unitTest ]
     strategy:
+      fail-fast: false
       matrix:
         os: [ ubuntu-24.04 ]
         distribution: [ 'liberica' ]
-        java: [ '17' ]
+        java: [ '17', '21' ]
     runs-on: ${{ matrix.os }}
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
@@ -465,17 +510,27 @@ jobs:
         uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
         with:
           distribution: ${{ matrix.distribution }}
-          java-version: ${{ matrix.java }}
+          java-version: |
+            21
+            17
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
         with:
           gradle-version: wrapper
+      - name: Set JAVA_TEST_PATH to 17
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_17_X64}" >> $GITHUB_ENV
+        if: matrix.java == '17'
+      - name: Set JAVA_TEST_PATH to 21
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_21_X64}" >> $GITHUB_ENV
+        if: matrix.java == '21'
       - name: Run assembly, connectors, old-client, extensions distributed tests
         run: |
           GRADLE_JVM_PATH=${JAVA_HOME_17_X64}
           JAVA_BUILD_PATH=${JAVA_HOME_17_X64}
           JAVA_BUILD_VERSION=17
-          JAVA_TEST_VERSION=17
+          JAVA_TEST_VERSION=${{ matrix.java }}
           cp gradlew gradlewStrict
           sed -e 's/JAVA_HOME/GRADLE_JVM/g' -i.back gradlewStrict
           GRADLE_JVM=${GRADLE_JVM_PATH} JAVA_TEST_PATH=${JAVA_TEST_PATH} ./gradlewStrict \
