@@ -287,6 +287,10 @@ public abstract class InternalDataSerializer extends DataSerializer {
       LOAD_CLASS_EACH_TIME ? null : new CopyOnWriteHashMap<>();
   private static final Object cacheAccessLock = new Object();
 
+  private static final ThreadLocal<Predicate<String>> expectedClassNames = new ThreadLocal<>();
+
+  private static final String GEODE_PACKAGE_PREFIX = "org.apache.geode.";
+
   private static final String POST_GEODE_190_SERVER_CQIMPL =
       "org.apache.geode.cache.query.cq.internal.ServerCQImpl";
   private static final String PRE_GEODE_190_SERVER_CQIMPL =
@@ -2146,7 +2150,8 @@ public abstract class InternalDataSerializer extends DataSerializer {
     String className = DataSerializer.readString(in);
     String enumName = DataSerializer.readString(in);
     @SuppressWarnings("rawtypes")
-    Class c = getCachedClass(className);
+    Class c = getCachedClass(className, false);
+    validateClass(c);
     return Enum.valueOf(c, enumName);
   }
 
@@ -2354,6 +2359,11 @@ public abstract class InternalDataSerializer extends DataSerializer {
   private static Object readDataSerializable(final DataInput in)
       throws IOException, ClassNotFoundException {
     final Class<?> c = readClass(in);
+    if (!DataSerializable.class.isAssignableFrom(c)
+        && !BasicSerializable.class.isAssignableFrom(c)) {
+      throw new SerializationException(
+          String.format("Could not create an instance of %s .", c.getName()));
+    }
     try {
       Constructor<?> init = c.getConstructor();
       init.setAccessible(true);
@@ -2384,6 +2394,21 @@ public abstract class InternalDataSerializer extends DataSerializer {
    * object of an unexpected type, is rejected with an {@link IOException}.
    */
   public static Object readRequestObject(final DataInput in,
+      final Predicate<String> classIsExpected) throws IOException, ClassNotFoundException {
+    final Predicate<String> previous = expectedClassNames.get();
+    expectedClassNames.set(classIsExpected);
+    try {
+      return basicReadRequestObject(in, classIsExpected);
+    } finally {
+      if (previous == null) {
+        expectedClassNames.remove();
+      } else {
+        expectedClassNames.set(previous);
+      }
+    }
+  }
+
+  private static Object basicReadRequestObject(final DataInput in,
       final Predicate<String> classIsExpected) throws IOException, ClassNotFoundException {
     checkIn(in);
     byte header = in.readByte();
@@ -3303,16 +3328,24 @@ public abstract class InternalDataSerializer extends DataSerializer {
     return out.size();
   }
 
-  @SuppressWarnings("unchecked")
   public static <T> Class<T> getCachedClass(String p_className) throws ClassNotFoundException {
+    return getCachedClass(p_className, true);
+  }
+
+  @SuppressWarnings("unchecked")
+  public static <T> Class<T> getCachedClass(String p_className, boolean initialize)
+      throws ClassNotFoundException {
     String className = processIncomingClassName(p_className);
+    if (!isExpectedClassName(className)) {
+      throw new ClassNotFoundException(className);
+    }
     if (LOAD_CLASS_EACH_TIME) {
-      return (Class<T>) ClassPathLoader.getLatest().forName(className);
+      return (Class<T>) ClassPathLoader.getLatest().forName(className, initialize);
     } else {
       Class<?> result = getExistingCachedClass(className);
       if (result == null) {
         // Do the forName call outside the sync to fix bug 46172
-        result = ClassPathLoader.getLatest().forName(className);
+        result = ClassPathLoader.getLatest().forName(className, initialize);
         synchronized (cacheAccessLock) {
           Class<?> cachedClass = getExistingCachedClass(className);
           if (cachedClass == null) {
@@ -3324,6 +3357,30 @@ public abstract class InternalDataSerializer extends DataSerializer {
       }
       return (Class<T>) result;
     }
+  }
+
+  /**
+   * Validates the class against the serialization configuration. Classes in Geode packages are
+   * always valid. A class the configuration does not allow causes an
+   * {@link InvalidClassException}. Does nothing when the configuration allows every class.
+   */
+  public static void validateClass(Class<?> clazz) throws InvalidClassException {
+    StreamSerialFilter filter = serializationFilter;
+    if (!filter.isEnabled()) {
+      return;
+    }
+    Class<?> type = clazz;
+    while (type.isArray()) {
+      type = type.getComponentType();
+    }
+    if (!type.getName().startsWith(GEODE_PACKAGE_PREFIX)) {
+      filter.check(clazz);
+    }
+  }
+
+  private static boolean isExpectedClassName(String className) {
+    final Predicate<String> expected = expectedClassNames.get();
+    return expected == null || expected.test(className);
   }
 
   private static Class<?> getExistingCachedClass(String className) {
@@ -3730,6 +3787,9 @@ public abstract class InternalDataSerializer extends DataSerializer {
       OldClientSupportService svc = getOldClientSupportService();
       if (svc != null) {
         className = svc.processIncomingClassName(className);
+      }
+      if (!isExpectedClassName(className)) {
+        throw new InvalidClassException(className);
       }
       try {
         return getCachedClass(className);

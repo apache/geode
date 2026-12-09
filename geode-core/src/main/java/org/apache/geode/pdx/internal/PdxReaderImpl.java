@@ -756,7 +756,8 @@ public class PdxReaderImpl implements InternalPdxReader, java.io.Serializable {
     String pdxClassName = getPdxType().getClassName();
     Class<?> pdxClass;
     try {
-      pdxClass = InternalDataSerializer.getCachedClass(pdxClassName);
+      pdxClass = InternalDataSerializer.getCachedClass(pdxClassName, false);
+      InternalDataSerializer.validateClass(pdxClass);
     } catch (Exception e) {
       PdxSerializationException ex = new PdxSerializationException(
           String.format("Could not create an instance of a class %s",

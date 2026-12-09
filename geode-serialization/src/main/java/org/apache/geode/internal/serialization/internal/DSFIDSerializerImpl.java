@@ -408,6 +408,9 @@ public class DSFIDSerializerImpl implements DSFIDSerializer {
   private Object readDataSerializable(final DataInput in)
       throws IOException, ClassNotFoundException {
     Class<?> c = StaticSerialization.readClass(in);
+    if (!BasicSerializable.class.isAssignableFrom(c)) {
+      throw new IOException(String.format("Could not create an instance of %s .", c.getName()));
+    }
     try {
       Constructor<?> init = c.getConstructor();
       init.setAccessible(true);
