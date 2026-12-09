@@ -83,6 +83,13 @@ interface ObjectInputFilterApi {
   Object createObjectInputFilterProxy(String pattern, Collection<String> sanctionedClasses)
       throws InvocationTargetException, IllegalAccessException;
 
+  /**
+   * Invokes {@code checkInput} on the filter with a {@code FilterInfo} describing the specified
+   * class, and returns {@code false} only when the result is {@code REJECTED}.
+   */
+  boolean accepts(Object objectInputFilter, Class<?> clazz)
+      throws InvocationTargetException, IllegalAccessException;
+
   @TestOnly
   Class<?> getObjectInputFilterClass();
 }

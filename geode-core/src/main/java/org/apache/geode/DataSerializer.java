@@ -270,7 +270,9 @@ public abstract class DataSerializer {
     byte typeCode = in.readByte();
     if (typeCode == DSCODE.CLASS.toByte()) {
       String className = readString(in);
-      return InternalDataSerializer.getCachedClass(className);
+      Class<?> c = InternalDataSerializer.getCachedClass(className, false);
+      InternalDataSerializer.validateClass(c);
+      return c;
     } else {
       return StaticSerialization.decodePrimitiveClass(typeCode);
     }
@@ -1947,7 +1949,8 @@ public abstract class DataSerializer {
       if (typeCode == DSCODE.CLASS.toByte() && cache != null
           && cache.getPdxReadSerializedByAnyGemFireServices()) {
         try {
-          c = InternalDataSerializer.getCachedClass(typeString);
+          c = InternalDataSerializer.getCachedClass(typeString, false);
+          InternalDataSerializer.validateClass(c);
           lookForPdxInstance = true;
         } catch (ClassNotFoundException e) {
           c = Object.class;
@@ -1955,7 +1958,8 @@ public abstract class DataSerializer {
         }
       } else {
         if (typeCode == DSCODE.CLASS.toByte()) {
-          c = InternalDataSerializer.getCachedClass(typeString);
+          c = InternalDataSerializer.getCachedClass(typeString, false);
+          InternalDataSerializer.validateClass(c);
         } else {
           c = StaticSerialization.decodePrimitiveClass(typeCode);
         }
