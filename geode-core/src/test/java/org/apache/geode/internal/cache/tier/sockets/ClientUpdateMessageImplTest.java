@@ -22,11 +22,11 @@ import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
-import static org.mockito.Mockito.withSettings;
 
 import java.io.DataOutput;
 import java.io.IOException;
 import java.io.Serializable;
+import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -40,7 +40,7 @@ import org.mockito.InOrder;
 
 import org.apache.geode.CopyHelper;
 import org.apache.geode.distributed.DistributedMember;
-import org.apache.geode.distributed.DurableClientAttributes;
+import org.apache.geode.distributed.internal.membership.InternalDistributedMember;
 import org.apache.geode.internal.cache.EnumListenerEvent;
 import org.apache.geode.internal.cache.LocalRegion;
 import org.apache.geode.internal.cache.tier.MessageType;
@@ -108,9 +108,7 @@ public class ClientUpdateMessageImplTest implements Serializable {
     ClientUpdateMessageImpl clientUpdateMessageImpl = getTestClientUpdateMessage();
 
     DistributedMember distributedMember =
-        mock(DistributedMember.class, withSettings().serializable());
-    when(distributedMember.getDurableClientAttributes())
-        .thenReturn(mock(DurableClientAttributes.class, withSettings().serializable()));
+        new InternalDistributedMember(InetAddress.getLoopbackAddress(), 12345);
 
     ClientProxyMembershipID interestedClientID = new ClientProxyMembershipID(distributedMember);
 
