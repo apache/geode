@@ -44,6 +44,8 @@ public interface ClasspathService {
 
   Class<?> forName(final String name) throws ClassNotFoundException;
 
+  Class<?> forName(final String name, final boolean initialize) throws ClassNotFoundException;
+
   Class<?> getProxyClass(final Class<?>... classObjs);
 
   URL getResource(final Class<?> contextClass, final String name);

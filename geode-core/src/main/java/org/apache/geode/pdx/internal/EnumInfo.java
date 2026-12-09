@@ -17,6 +17,7 @@ package org.apache.geode.pdx.internal;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.io.InvalidClassException;
 import java.io.PrintStream;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
@@ -139,7 +140,13 @@ public class EnumInfo implements DataSerializableFixedID {
   @SuppressWarnings("unchecked")
   private Enum<?> loadEnum() throws ClassNotFoundException {
     @SuppressWarnings("rawtypes")
-    Class c = InternalDataSerializer.getCachedClass(clazz);
+    Class c = InternalDataSerializer.getCachedClass(clazz, false);
+    try {
+      InternalDataSerializer.validateClass(c);
+    } catch (InvalidClassException ex) {
+      throw new PdxSerializationException(
+          String.format("Could not create an instance of a class %s", clazz), ex);
+    }
     try {
       return Enum.valueOf(c, name);
     } catch (IllegalArgumentException ex) {

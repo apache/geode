@@ -19,9 +19,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertNotNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.mockito.Mockito.withSettings;
 
 import java.io.Serializable;
+import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Future;
@@ -32,7 +32,7 @@ import org.junit.Test;
 
 import org.apache.geode.CopyHelper;
 import org.apache.geode.distributed.DistributedMember;
-import org.apache.geode.distributed.DurableClientAttributes;
+import org.apache.geode.distributed.internal.membership.InternalDistributedMember;
 import org.apache.geode.internal.cache.EnumListenerEvent;
 import org.apache.geode.internal.cache.LocalRegion;
 import org.apache.geode.internal.statistics.StatisticsClock;
@@ -94,9 +94,7 @@ public class ClientUpdateMessageImplTest implements Serializable {
     ClientUpdateMessageImpl clientUpdateMessageImpl = getTestClientUpdateMessage();
 
     DistributedMember distributedMember =
-        mock(DistributedMember.class, withSettings().serializable());
-    when(distributedMember.getDurableClientAttributes())
-        .thenReturn(mock(DurableClientAttributes.class, withSettings().serializable()));
+        new InternalDistributedMember(InetAddress.getLoopbackAddress(), 12345);
 
     ClientProxyMembershipID interestedClientID = new ClientProxyMembershipID(distributedMember);
 

@@ -16,6 +16,9 @@ package org.apache.geode.distributed.internal;
 
 import java.io.DataInput;
 import java.io.IOException;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -34,6 +37,7 @@ import org.apache.geode.distributed.internal.tcpserver.InfoRequest;
 import org.apache.geode.distributed.internal.tcpserver.ShutdownRequest;
 import org.apache.geode.distributed.internal.tcpserver.VersionRequest;
 import org.apache.geode.internal.InternalDataSerializer;
+import org.apache.geode.internal.admin.remote.DistributionLocatorId;
 import org.apache.geode.internal.serialization.ObjectDeserializer;
 import org.apache.geode.management.internal.JmxManagerLocatorRequest;
 import org.apache.geode.management.internal.configuration.messages.ClusterManagementServiceInfoRequest;
@@ -73,7 +77,13 @@ public class LocatorRequestDeserializer implements ObjectDeserializer {
           "org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorRequest",
           "org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorJoinRequest",
           "org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorPingRequest",
-          "org.apache.geode.cache.client.internal.locator.wan.LocatorJoinMessage")));
+          "org.apache.geode.cache.client.internal.locator.wan.LocatorJoinMessage",
+          // Types carried within those requests.
+          DistributionLocatorId.class.getName(),
+          InetAddress.class.getName(),
+          Inet4Address.class.getName(),
+          Inet6Address.class.getName(),
+          byte[].class.getName())));
 
   @Override
   @SuppressWarnings("unchecked")
