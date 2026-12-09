@@ -377,7 +377,8 @@ public class ClientProxyMembershipID
   public DistributedMember getDistributedMember() {
     if (memberId == null) {
       try (ByteArrayDataInput dataInput = new ByteArrayDataInput(identity)) {
-        memberId = DataSerializer.readObject(dataInput);
+        memberId = (DistributedMember) InternalDataSerializer.readRequestObject(dataInput,
+            InternalDistributedMember.class.getName()::equals);
       } catch (Exception e) {
         logger.error("Unable to deserialize membership id", e);
       }
