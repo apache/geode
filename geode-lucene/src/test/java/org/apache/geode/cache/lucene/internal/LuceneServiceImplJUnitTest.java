@@ -159,7 +159,8 @@ public class LuceneServiceImplJUnitTest {
   private class TestLuceneServiceImpl extends LuceneServiceImpl {
 
     @Override
-    public void afterDataRegionCreated(InternalLuceneIndex index) {
+    public void afterDataRegionCreated(InternalLuceneIndex index,
+        LuceneIndexCreationProfile reservation) {
       PartitionedRegion userRegion =
           (PartitionedRegion) index.getCache().getRegion(index.getRegionPath());
       verify(userRegion, never()).addAsyncEventQueueId(anyString(), anyBoolean());
