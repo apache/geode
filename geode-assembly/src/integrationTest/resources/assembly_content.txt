@@ -927,7 +927,7 @@ lib/asm-9.11.1.jar
 lib/asm-commons-9.11.1.jar
 lib/asm-tree-9.11.1.jar
 lib/bcprov-jdk18on-1.86.jar
-lib/classgraph-4.8.147.jar
+lib/classgraph-4.8.201.jar
 lib/classmate-1.5.1.jar
 lib/commons-beanutils-1.11.0.jar
 lib/commons-codec-1.15.jar
