@@ -24,6 +24,11 @@ plugins {
 
 jar.enabled = false
 
+// Add -parameters flag for Spring Security 6 @PreAuthorize parameter expressions
+tasks.withType(JavaCompile) {
+  options.compilerArgs << '-parameters'
+}
+
 configurations {
   war {}
 }
@@ -38,22 +43,35 @@ dependencies {
   compileOnly(project(':geode-membership'))
   compileOnly(project(':geode-serialization'))
 
-  compileOnly('javax.servlet:javax.servlet-api')
+  compileOnly('jakarta.servlet:jakarta.servlet-api')
 
   implementation('org.apache.commons:commons-lang3')
   implementation('commons-fileupload:commons-fileupload') {
     exclude module: 'commons-io'
   }
+
+  // JAXB dependencies needed for Java 11+
+  implementation('jakarta.xml.bind:jakarta.xml.bind-api')
+  runtimeOnly('org.glassfish.jaxb:jaxb-runtime')
+  runtimeOnly('jakarta.activation:jakarta.activation-api')
+
   // jackson-annotations must be accessed from the geode classloader and not the webapp
   compileOnly('com.fasterxml.jackson.core:jackson-annotations')
-  implementation('com.fasterxml.jackson.core:jackson-core')
-  implementation('com.fasterxml.jackson.core:jackson-databind'){
-    exclude module: 'jackson-annotations'
-  }
+  compileOnly('com.fasterxml.jackson.core:jackson-core')
+  compileOnly('com.fasterxml.jackson.core:jackson-databind')
+  compileOnly('com.fasterxml.jackson.datatype:jackson-datatype-jdk8')
+  compileOnly('com.fasterxml.jackson.datatype:jackson-datatype-jsr310')
+  compileOnly('com.fasterxml.jackson.datatype:jackson-datatype-joda')
+  compileOnly('com.fasterxml.jackson.dataformat:jackson-dataformat-yaml')
 
-  implementation('org.springdoc:springdoc-openapi-ui') {
+  // SpringDoc 2.x uses new artifact name (Spring 6.x migration)
+  implementation('org.springdoc:springdoc-openapi-starter-webmvc-ui') {
     exclude module: 'slf4j-api'
     exclude module: 'jackson-annotations'
+    exclude module: 'jackson-core'
+    exclude module: 'jackson-databind'
+    exclude module: 'jackson-dataformat-yaml'
+    exclude module: 'jackson-datatype-jsr310'
   }
 
   implementation('org.springframework:spring-beans')
@@ -86,7 +104,7 @@ dependencies {
     exclude module: 'geode-core'
   }
   testImplementation(project(':geode-core'))
-  testImplementation('javax.servlet:javax.servlet-api')
+  testImplementation('jakarta.servlet:jakarta.servlet-api')
 
   integrationTestImplementation('org.springframework:spring-test')
   integrationTestImplementation('org.springframework.security:spring-security-test')
@@ -110,6 +128,10 @@ sourceSets {
 
 war {
   enabled = true
+  rootSpec.exclude("**/jackson-core-*.jar")
+  rootSpec.exclude("**/jackson-databind-*.jar")
+  rootSpec.exclude("**/jackson-datatype-*.jar")
+  rootSpec.exclude("**/jackson-dataformat-*.jar")
   rootSpec.exclude("**/*commons-logging-*.jar")
   duplicatesStrategy = DuplicatesStrategy.EXCLUDE
   // this shouldn't be necessary but if it's not specified we're missing some of the jars

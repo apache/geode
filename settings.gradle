@@ -24,8 +24,8 @@ pluginManagement {
 }
 
 plugins {
-  id 'com.gradle.develocity' version '3.18.2'
-  id 'com.gradle.common-custom-user-data-gradle-plugin' version '2.0.2'
+  id 'com.gradle.develocity' version '4.5.1'
+  id 'com.gradle.common-custom-user-data-gradle-plugin' version '2.8.0'
 }
 
 includeBuild('build-tools/geode-repeat-test') {
@@ -98,9 +98,7 @@ include 'geode-connectors'
 include 'geode-http-service'
 include 'extensions:geode-modules'
 include 'extensions:geode-modules-test'
-include 'extensions:geode-modules-tomcat7'
-include 'extensions:geode-modules-tomcat8'
-include 'extensions:geode-modules-tomcat9'
+include 'extensions:geode-modules-tomcat10'
 include 'extensions:geode-modules-session-internal'
 include 'extensions:geode-modules-session'
 include 'extensions:geode-modules-assembly'
@@ -134,6 +132,8 @@ include 'geode-server-all'
  '1.13.8',
  '1.14.0', // Include for SSL protocol configuration changes in 1.14.0
  '1.14.4'].each {
+  // These project directories are not tracked in git and are removed by clean, so create them here.
+  file('geode-old-versions/'.concat(it)).mkdirs()
   include 'geode-old-versions:'.concat(it)
 }
 

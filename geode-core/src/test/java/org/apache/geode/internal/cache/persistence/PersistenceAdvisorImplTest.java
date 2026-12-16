@@ -248,7 +248,7 @@ public class PersistenceAdvisorImplTest {
     persistenceAdvisor.logWaitingForMembers();
 
     ArgumentCaptor<String> messageCaptor = ArgumentCaptor.forClass(String.class);
-    verify(startupStatus).startup(messageCaptor.capture(), any());
+    verify(startupStatus).startup(messageCaptor.capture(), any(Object[].class));
 
     assertThat(messageCaptor.getValue())
         .contains("Region " + regionPath
@@ -283,7 +283,7 @@ public class PersistenceAdvisorImplTest {
     persistenceAdvisor.logWaitingForMembers();
 
     ArgumentCaptor<String> messageCaptor = ArgumentCaptor.forClass(String.class);
-    verify(startupStatus).startup(messageCaptor.capture(), any());
+    verify(startupStatus).startup(messageCaptor.capture(), any(Object[].class));
 
     assertThat(messageCaptor.getValue())
         .contains("Region " + regionPath

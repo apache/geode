@@ -16,16 +16,15 @@ package org.apache.geode.gradle.testing.repeat
 
 import org.gradle.StartParameter
 import org.gradle.api.file.FileTree
-import org.gradle.api.internal.DocumentationRegistry
 import org.gradle.api.internal.tasks.testing.JvmTestExecutionSpec
 import org.gradle.api.internal.tasks.testing.TestExecuter
 import org.gradle.api.internal.tasks.testing.filter.DefaultTestFilter
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.Input
 import org.gradle.internal.time.Clock
-import org.gradle.internal.work.WorkerLeaseRegistry
+import org.gradle.internal.work.WorkerLeaseService
 
-public class RepeatTest extends Test {
+public abstract class RepeatTest extends Test {
 
   @Input
   private int times = 5
@@ -53,10 +52,9 @@ public class RepeatTest extends Test {
             super.createTestExecuter().workerFactory,
             getActorFactory(),
             getModuleRegistry(),
-            getServices().get(WorkerLeaseRegistry.class),
+            getServices().get(WorkerLeaseService.class),
             getServices().get(StartParameter.class).getMaxWorkerCount(),
             getServices().get(Clock.class),
-            getServices().get(DocumentationRegistry.class),
             (DefaultTestFilter) getFilter(),
             times)
   }

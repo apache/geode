@@ -16,19 +16,25 @@
 package org.apache.geode.internal.cache.tier.sockets;
 
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.ObjectInput;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutput;
 import java.io.ObjectOutputStream;
+import java.io.Serializable;
 
 import org.junit.Test;
 
+import org.apache.geode.DataSerializer;
 import org.apache.geode.internal.NullDataOutputStream;
 import org.apache.geode.internal.serialization.ByteArrayDataInput;
+import org.apache.geode.internal.serialization.DSCODE;
+import org.apache.geode.internal.serialization.StaticSerialization;
 
 public class ClientProxyMembershipIDTest {
 
@@ -61,4 +67,67 @@ public class ClientProxyMembershipIDTest {
         .hasMessageContaining("identity length is too small");
   }
 
+
+  @Test
+  public void readCanonicalizedRejectsUnexpectedHeader() throws Exception {
+    ProbeObject.deserialized = false;
+
+    final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    bytes.write(DSCODE.SERIALIZABLE.toByte());
+    final ObjectOutputStream objectOut = new ObjectOutputStream(bytes);
+    objectOut.writeObject(new ProbeObject());
+    objectOut.close();
+    final ByteArrayDataInput in = new ByteArrayDataInput(bytes.toByteArray());
+
+    assertThatThrownBy(() -> ClientProxyMembershipID.readCanonicalized(in))
+        .isInstanceOf(IOException.class);
+    assertThat(ProbeObject.deserialized).isFalse();
+  }
+
+  @Test
+  public void readCanonicalizedReadsNull() throws Exception {
+    final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    DataSerializer.writeObject(null, new DataOutputStream(bytes));
+    final ByteArrayDataInput in = new ByteArrayDataInput(bytes.toByteArray());
+
+    assertThat(ClientProxyMembershipID.readCanonicalized(in)).isNull();
+  }
+
+  @Test
+  public void readCanonicalizedReadsFixedIdForm() throws Exception {
+    final ClientProxyMembershipID written = new ClientProxyMembershipID();
+    final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    DataSerializer.writeObject(written, new DataOutputStream(bytes));
+    final ByteArrayDataInput in = new ByteArrayDataInput(bytes.toByteArray());
+
+    assertThat(ClientProxyMembershipID.readCanonicalized(in)).isNotNull();
+  }
+
+  @Test
+  public void fromDataRejectsIdentityLengthThatExceedsMaximum() throws IOException {
+    // A well-formed identity is always small: writeExternal caps it at Short.MAX_VALUE.
+    // fromData applies the same upper bound when reading, so the fixed-id and Externalizable
+    // paths agree on the maximum identity length a client may send.
+    final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    final DataOutputStream out = new DataOutputStream(bytes);
+    out.writeByte(StaticSerialization.INT_ARRAY_LEN);
+    out.writeInt(Short.MAX_VALUE + 1);
+    out.close();
+    final ByteArrayDataInput in = new ByteArrayDataInput(bytes.toByteArray());
+    final ClientProxyMembershipID clientProxyMembershipID = new ClientProxyMembershipID();
+
+    assertThatThrownBy(() -> clientProxyMembershipID.fromData(in, null))
+        .isInstanceOf(IOException.class)
+        .hasMessageContaining("identity length is too big");
+  }
+
+  public static class ProbeObject implements Serializable {
+    static boolean deserialized;
+
+    private void readObject(java.io.ObjectInputStream in)
+        throws IOException, ClassNotFoundException {
+      in.defaultReadObject();
+      deserialized = true;
+    }
+  }
 }

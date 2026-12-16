@@ -17,6 +17,7 @@ package org.apache.geode.management.internal.web.shell;
 import java.io.File;
 import java.io.IOException;
 import java.net.URI;
+import java.util.Base64;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.Executors;
@@ -40,7 +41,6 @@ import org.apache.geode.management.internal.ManagementConstants;
 import org.apache.geode.management.internal.cli.CommandRequest;
 import org.apache.geode.management.internal.cli.shell.Gfsh;
 import org.apache.geode.management.internal.cli.shell.OperationInvoker;
-import org.apache.geode.management.internal.web.domain.QueryParameterSource;
 import org.apache.geode.management.internal.web.http.support.HttpRequester;
 import org.apache.geode.management.internal.web.shell.support.HttpMBeanProxyFactory;
 
@@ -87,6 +87,9 @@ public class HttpOperationInvoker implements OperationInvoker {
 
   private boolean connected = false;
 
+  // Flag to indicate if stop() was called intentionally (normal shutdown vs unexpected disconnect)
+  private volatile boolean stoppingIntentionally = false;
+
   /**
    * Constructs an instance of the HttpOperationInvoker class with a reference to the GemFire shell
    * (Gfsh) instance using this HTTP-based OperationInvoker to send commands to the GemFire Manager
@@ -118,9 +121,13 @@ public class HttpOperationInvoker implements OperationInvoker {
       try {
         httpRequester.get(HttpRequester.createURI(baseUrl, "/ping"), String.class);
       } catch (Exception e) {
-        printDebug("An error occurred while connecting to the Manager's HTTP service: %1$s: ",
-            e.getMessage());
-        getGfsh().notifyDisconnect(toString());
+        // Only notify disconnect if we're not intentionally stopping
+        // (to avoid ERROR-level logging during normal shutdown)
+        if (!stoppingIntentionally) {
+          printDebug("An error occurred while connecting to the Manager's HTTP service: %1$s: ",
+              e.getMessage());
+          getGfsh().notifyDisconnect(toString());
+        }
         stop();
       }
     }, DEFAULT_INITIAL_DELAY, DEFAULT_PERIOD, DEFAULT_TIME_UNIT);
@@ -376,8 +383,14 @@ public class HttpOperationInvoker implements OperationInvoker {
   public Set<ObjectName> queryNames(final ObjectName objectName, final QueryExp queryExpression) {
     final URI link = HttpRequester.createURI(baseUrl, "/mbean/query");
 
-    Object content = new QueryParameterSource(objectName, queryExpression);
     try {
+      final MultiValueMap<String, Object> content = new LinkedMultiValueMap<String, Object>();
+      content.add("objectName", objectName.toString());
+      if (queryExpression != null) {
+        content.add("queryExpression",
+            Base64.getEncoder().encodeToString(IOUtils.serializeObject(queryExpression)));
+      }
+
       return (Set<ObjectName>) IOUtils
           .deserializeObject(httpRequester.post(link, content, byte[].class));
     } catch (Exception e) {
@@ -392,6 +405,7 @@ public class HttpOperationInvoker implements OperationInvoker {
    */
   @Override
   public void stop() {
+    stoppingIntentionally = true;
     if (executorService != null) {
       executorService.shutdown();
     }

@@ -14,8 +14,6 @@
  */
 package org.apache.geode.internal.cache.tier.sockets;
 
-;
-
 import static org.apache.geode.internal.cache.tier.MessageType.LOCAL_CREATE;
 import static org.apache.geode.internal.cache.tier.MessageType.LOCAL_UPDATE;
 import static org.apache.geode.internal.cache.tier.MessageType.REGISTER_DATASERIALIZERS;
@@ -887,7 +885,8 @@ public class CacheClientUpdater extends LoggingThread implements ClientUpdater, 
           logger.debug("Received message has CQ Event. Number of cqs interested in the event : {}",
               numCqsPart.getInt() / 2);
         }
-        processCqs(clientMessage, partCnt, numCqsPart.getInt(), MessageType.valueOf(regionOpType.getInt()),
+        processCqs(clientMessage, partCnt, numCqsPart.getInt(),
+            MessageType.valueOf(regionOpType.getInt()),
             key, null);
         isOpCompleted = true;
       }

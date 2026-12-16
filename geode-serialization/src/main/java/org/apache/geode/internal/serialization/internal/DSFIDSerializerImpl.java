@@ -340,9 +340,11 @@ public class DSFIDSerializerImpl implements DSFIDSerializer {
     try {
       Constructor<?> cons = fixedIdClass.getConstructor((Class<Object>[]) null);
       cons.setAccessible(true);
-      if (!cons.isAccessible()) {
+      // Based on canAccess doc - since this is constructor, the obj must be null
+      if (!cons.canAccess(null)) {
         throw new IllegalArgumentException(
-            "default constructor not accessible " + "for DSFID=" + fixedId + ": " + fixedIdClass);
+            "default constructor failed reflective access check (canAccess) for DSFID="
+                + fixedId + ": " + fixedIdClass);
       }
       if (fixedId >= Byte.MIN_VALUE && fixedId <= Byte.MAX_VALUE) {
         int index = fixedId + Byte.MAX_VALUE + 1;
@@ -362,6 +364,17 @@ public class DSFIDSerializerImpl implements DSFIDSerializer {
       throw new IllegalArgumentException("Unable to find a default constructor for " + fixedIdClass,
           nsme);
     }
+  }
+
+  @Override
+  public Class<?> getClassForDSFID(int dsfid) {
+    final Constructor<?> cons;
+    if (dsfid >= Byte.MIN_VALUE && dsfid <= Byte.MAX_VALUE) {
+      cons = dsfidMap[dsfid + Byte.MAX_VALUE + 1];
+    } else {
+      cons = dsfidMap2.get(dsfid);
+    }
+    return cons == null ? null : cons.getDeclaringClass();
   }
 
   public Object create(int dsfid, DataInput in) throws IOException, ClassNotFoundException {

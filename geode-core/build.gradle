@@ -33,10 +33,10 @@ sourceSets {
 
 idea {
   module {
-    testSourceDirs += project.tasks.generateIntegrationTestGrammarSource.outputs.files
-    testSourceDirs += project.tasks.generateDistributedTestGrammarSource.outputs.files
-    testSourceDirs += project.tasks.generatePerformanceTestGrammarSource.outputs.files
-    testSourceDirs += project.tasks.generateUpgradeTestGrammarSource.outputs.files
+    testSources.from(project.tasks.generateIntegrationTestGrammarSource.outputs.files)
+    testSources.from(project.tasks.generateDistributedTestGrammarSource.outputs.files)
+    testSources.from(project.tasks.generatePerformanceTestGrammarSource.outputs.files)
+    testSources.from(project.tasks.generateUpgradeTestGrammarSource.outputs.files)
   }
 }
 
@@ -134,7 +134,7 @@ tasks.register('jcaJar', Jar) {
   archiveBaseName='geode-jca'
   archiveExtension='rar'
   metaInf { from 'src/jca/ra.xml' }
-  from raJar.archivePath
+  from raJar.archiveFile
 }
 
 configurations {
@@ -196,6 +196,16 @@ dependencies {
   //Spring web is used for SerializableObjectHttpMessageConverter
   compileOnly('org.springframework:spring-web')
 
+  // spring-aop needed at runtime for Spring context component scanning in deployed WARs
+  runtimeOnly('org.springframework:spring-aop')
+
+  /*
+   * jackson-dataformat-yaml needed for SpringDoc OpenAPI YAML generation
+   * Added to parent classloader to prevent classloader conflicts with WAR-deployed apps
+   * See geode-web-management/build.gradle WAR exclusions for context
+   */
+  runtimeOnly('com.fasterxml.jackson.dataformat:jackson-dataformat-yaml')
+
   // find bugs leaks in from spring, needed to remove warnings.
   compileOnly('com.google.code.findbugs:jsr305')
 
@@ -212,16 +222,25 @@ dependencies {
 
   //Jackson databind is used in gfsh, and also in pdx
   implementation('com.fasterxml.jackson.core:jackson-databind')
+  implementation('com.fasterxml.jackson.datatype:jackson-datatype-jdk8')
+  implementation('com.fasterxml.jackson.datatype:jackson-datatype-jsr310')
 
   //Commons validator is used to validate inet addresses in membership
   implementation('commons-validator:commons-validator')
 
 
   //jaxb is used by cluster configuration
-  implementation('javax.xml.bind:jaxb-api')
+  implementation('jakarta.xml.bind:jakarta.xml.bind-api')
+
+  //Jakarta Resource API is used for JCA datasource implementations
+  implementation('jakarta.resource:jakarta.resource-api')
+
+  //Jakarta Transaction API is used for JTA and XA support
+  implementation('jakarta.transaction:jakarta.transaction-api')
 
   //jaxb is used by cluster configuration
-  implementation('com.sun.xml.bind:jaxb-impl')
+  runtimeOnly('org.glassfish.jaxb:jaxb-runtime')
+  runtimeOnly('jakarta.activation:jakarta.activation-api')
 
   //istack appears to be used only by jaxb, not in our code. jaxb doesn't
   //declare this as required dependency though. It's unclear if this is needed
@@ -245,18 +264,24 @@ dependencies {
 
   //micrometer is used for micrometer based metrics from geode geode
   api('io.micrometer:micrometer-core')
+  api('io.micrometer:micrometer-observation')
 
 
   //FastUtil contains optimized collections that are used in multiple places in core
   implementation('it.unimi.dsi:fastutil')
 
   //Mail API is used by the deprecated admin API
-  compileOnly('javax.mail:javax.mail-api') {
+  compileOnly('jakarta.mail:jakarta.mail-api') {
     ext.optional = true
   }
 
   //The resource-API is used by the JCA support.
-  api('javax.resource:javax.resource-api')
+  api('jakarta.resource:jakarta.resource-api')
+  // Explicitly declare jakarta.annotation-api to override the 2.1.0 version
+  // transitively brought by jakarta.resource-api:2.1.0, ensuring consistency
+  // with Spring Boot 3.3.4 which requires 2.1.1
+  api('jakarta.annotation:jakarta.annotation-api')
+  api('jakarta.transaction:jakarta.transaction-api')
 
 
   //MX4J is used by the old admin API
@@ -292,6 +317,10 @@ dependencies {
   runtimeOnly(project(':geode-http-service')) {
     ext.optional = true
   }
+
+  // geode-gfsh provides OnlineCommandProcessor (loaded via ServiceLoader) which enables
+  // server-side command processing via JMX and HTTP
+  runtimeOnly(project(':geode-gfsh'))
 
   //Snappy is used for compressing values, if enabled
   implementation('org.iq80.snappy:snappy') {
@@ -338,7 +367,6 @@ dependencies {
   testImplementation('com.tngtech.archunit:archunit-junit4')
   testImplementation(project(path: ':geode-core', configuration: 'raOutput'))
   testImplementation('org.springframework:spring-web')
-  testImplementation(files("${System.getProperty('java.home')}/../lib/tools.jar"))
   testImplementation('org.junit-pioneer:junit-pioneer')
 
   testCompileOnly('org.jetbrains:annotations')
@@ -362,15 +390,17 @@ dependencies {
   integrationTestImplementation('pl.pragmatists:JUnitParams')
   integrationTestImplementation('com.tngtech.archunit:archunit-junit4')
   integrationTestImplementation('org.junit-pioneer:junit-pioneer')
+  integrationTestImplementation('jakarta.transaction:jakarta.transaction-api')  // XA classes (Jakarta EE 10)
 
   integrationTestRuntimeOnly('org.apache.derby:derby')
   integrationTestRuntimeOnly('xerces:xercesImpl')
   integrationTestRuntimeOnly('com.fasterxml.jackson.datatype:jackson-datatype-jsr310')
+  integrationTestRuntimeOnly('com.fasterxml.jackson.datatype:jackson-datatype-jdk8')
 
   // The block below is only for the deprecated admin mbeans API
   integrationTestRuntimeOnly('commons-modeler:commons-modeler')
   integrationTestRuntimeOnly('org.springframework:spring-web')
-  integrationTestRuntimeOnly('javax.mail:javax.mail-api')
+  integrationTestRuntimeOnly('jakarta.mail:jakarta.mail-api')
   integrationTestRuntimeOnly('mx4j:mx4j')
   integrationTestRuntimeOnly('mx4j:mx4j-remote')
   integrationTestRuntimeOnly('mx4j:mx4j-tools')
@@ -411,6 +441,7 @@ dependencies {
 }
 
 tasks.eclipse.dependsOn(generateGrammarSource)
+sourcesJar.dependsOn(generateGrammarSource)
 
 distributedTest {
   // Some tests have inner tests that should be ignored

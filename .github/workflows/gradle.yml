@@ -28,51 +28,51 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
     steps:
-    - uses: actions/checkout@v3
-    - name: Set up JDK 8
-      uses: actions/setup-java@v3
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - name: Set up JDK 17
+      uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
       with:
-        java-version: '8'
+        java-version: '17'
         distribution: 'liberica'
-    - name: Run 'build install javadoc spotlessCheck rat checkPom resolveDependencies pmdMain' with Gradle
-      uses: gradle/gradle-build-action@v2
+    - name: Setup Gradle
+      uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
       with:
-        arguments: --console=plain --no-daemon build install javadoc spotlessCheck rat checkPom resolveDependencies pmdMain -x test
+        gradle-version: wrapper
+    - name: Run 'build install javadoc spotlessCheck rat checkPom resolveDependencies pmdMain' with Gradle
+      run: ./gradlew --console=plain --no-daemon build install javadoc spotlessCheck rat checkPom resolveDependencies pmdMain -x test
 
   apiCheck:
      needs: build
      strategy:
        fail-fast: false
        matrix:
-         os: [ubuntu-latest]
+         os: [ubuntu-24.04]
          distribution: [ 'liberica' ]
-         java: ['11']
+         java: ['17']
      runs-on: ${{ matrix.os }}
      env:
        DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
      steps:
-     - uses: actions/checkout@v3
-     - name: Set up JDK (include all 3 JDKs in the env)
-       uses: actions/setup-java@v3
+     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+     - name: Set up JDK
+       uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
        with:
          distribution: ${{ matrix.distribution }}
          java-version: |
-           8
-           11
            17
-     - name: Set JAVA_TEST_PATH to 11
+     - name: Set JAVA_TEST_PATH to 17
        run: |
-         echo "JAVA_TEST_PATH=${JAVA_HOME_11_X64}" >> $GITHUB_ENV
-       if: matrix.java == '11'
+         echo "JAVA_TEST_PATH=${JAVA_HOME_17_X64}" >> $GITHUB_ENV
+       if: matrix.java == '17'
      - name: Java API Check
        run: |
-         GRADLE_JVM_PATH=${JAVA_HOME_8_X64}
-         JAVA_BUILD_PATH=${JAVA_HOME_8_X64}
-         JAVA_BUILD_VERSION=8 # Use jdk 8 for build
+         GRADLE_JVM_PATH=${JAVA_HOME_17_X64}
+         JAVA_BUILD_PATH=${JAVA_HOME_17_X64}
+         JAVA_BUILD_VERSION=17 # Use jdk 17 for build
          JAVA_TEST_VERSION=${{ matrix.java }}
          cp gradlew gradlewStrict
          sed -e 's/JAVA_HOME/GRADLE_JVM/g' -i.back gradlewStrict
@@ -81,8 +81,6 @@ jobs:
            -PcompileJVMVer=${JAVA_BUILD_VERSION} \
            -PtestJVM=${JAVA_TEST_PATH} \
            -PtestJVMVer=${JAVA_TEST_VERSION} \
-           -PtestJava8Home=${JAVA_HOME_8_X64} \
-           -PtestJava11Home=${JAVA_HOME_11_X64} \
            -PtestJava17Home=${JAVA_HOME_17_X64} \
            japicmp --console=plain --no-daemon
 
@@ -91,41 +89,38 @@ jobs:
    strategy:
      fail-fast: false
      matrix:
-       os: [ubuntu-latest]
+       os: [ubuntu-24.04]
        distribution: ['liberica']
-       java: ['8', '11', '17']
+       java: ['17', '21']
    runs-on: ${{ matrix.os }}
    env:
      DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
    steps:
-   - uses: actions/checkout@v3
+   - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
    - name: Set up JDK (include all 3 JDKs in env)
-     uses: actions/setup-java@v3
+     uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
      with:
        distribution: ${{ matrix.distribution }}
        java-version: |
-         8
-         11
+         21
          17
    - name: Setup Gradle
-     uses: gradle/gradle-build-action@v2
-   - name: Set JAVA_TEST_PATH to 8
-     run: |
-       echo "JAVA_TEST_PATH=${JAVA_HOME_8_X64}" >> $GITHUB_ENV
-     if: matrix.java == '8'
-   - name: Set JAVA_TEST_PATH to 11
-     run: |
-       echo "JAVA_TEST_PATH=${JAVA_HOME_11_X64}" >> $GITHUB_ENV
-     if: matrix.java == '11'
+     uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+     with:
+       gradle-version: wrapper
    - name: Set JAVA_TEST_PATH to 17
      run: |
        echo "JAVA_TEST_PATH=${JAVA_HOME_17_X64}" >> $GITHUB_ENV
      if: matrix.java == '17'
+   - name: Set JAVA_TEST_PATH to 21
+     run: |
+       echo "JAVA_TEST_PATH=${JAVA_HOME_21_X64}" >> $GITHUB_ENV
+     if: matrix.java == '21'
    - name: Run unit tests
      run: |
-       GRADLE_JVM_PATH=${JAVA_HOME_8_X64}
-       JAVA_BUILD_PATH=${JAVA_HOME_8_X64}
-       JAVA_BUILD_VERSION=8 # Use jdk 8 for build
+       GRADLE_JVM_PATH=${JAVA_HOME_17_X64}
+       JAVA_BUILD_PATH=${JAVA_HOME_17_X64}
+       JAVA_BUILD_VERSION=17 # Use jdk 17 for build
        JAVA_TEST_VERSION=${{ matrix.java }}
        cp gradlew gradlewStrict
        sed -e 's/JAVA_HOME/GRADLE_JVM/g' -i.back gradlewStrict
@@ -135,11 +130,9 @@ jobs:
          -PcompileJVMVer=${JAVA_BUILD_VERSION} \
          -PtestJVM=${JAVA_TEST_PATH} \
          -PtestJVMVer=${JAVA_TEST_VERSION} \
-         -PtestJava8Home=${JAVA_HOME_8_X64} \
-         -PtestJava11Home=${JAVA_HOME_11_X64} \
          -PtestJava17Home=${JAVA_HOME_17_X64} \
          test --console=plain --no-daemon
-   - uses: actions/upload-artifact@v4
+   - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
      if: failure()
      with:
        name: unit-test-reports-${{ matrix.os }}-${{ matrix.java }}
@@ -149,30 +142,40 @@ jobs:
   integrationTest:
      needs: [apiCheck, unitTest]
      strategy:
+       fail-fast: false
        matrix:
-         os: [ubuntu-latest]
+         os: [ubuntu-24.04]
          distribution: ['liberica']
-         java: ['8']
+         java: ['17', '21']
      runs-on: ${{ matrix.os }}
      env:
        DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
      steps:
-     - uses: actions/checkout@v3
+     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
      - name: Set up JDK
-       uses: actions/setup-java@v3
+       uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
        with:
          distribution: ${{ matrix.distribution }}
          java-version: |
-           8
-           11
+           21
            17
      - name: Setup Gradle
-       uses: gradle/gradle-build-action@v2
+       uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+       with:
+         gradle-version: wrapper
+     - name: Set JAVA_TEST_PATH to 17
+       run: |
+         echo "JAVA_TEST_PATH=${JAVA_HOME_17_X64}" >> $GITHUB_ENV
+       if: matrix.java == '17'
+     - name: Set JAVA_TEST_PATH to 21
+       run: |
+         echo "JAVA_TEST_PATH=${JAVA_HOME_21_X64}" >> $GITHUB_ENV
+       if: matrix.java == '21'
      - name: Run integration tests
        run: |
-         GRADLE_JVM_PATH=${JAVA_HOME_8_X64}
-         JAVA_BUILD_PATH=${JAVA_HOME_8_X64}
-         JAVA_BUILD_VERSION=8
+         GRADLE_JVM_PATH=${JAVA_HOME_17_X64}
+         JAVA_BUILD_PATH=${JAVA_HOME_17_X64}
+         JAVA_BUILD_VERSION=17
          JAVA_TEST_VERSION=${{ matrix.java }}
          cp gradlew gradlewStrict
          sed -e 's/JAVA_HOME/GRADLE_JVM/g' -i.back gradlewStrict
@@ -184,11 +187,9 @@ jobs:
            -PcompileJVMVer=${JAVA_BUILD_VERSION} \
            -PtestJVM=${JAVA_TEST_PATH} \
            -PtestJVMVer=${JAVA_TEST_VERSION} \
-           -PtestJava8Home=${JAVA_HOME_8_X64} \
-           -PtestJava11Home=${JAVA_HOME_11_X64} \
            -PtestJava17Home=${JAVA_HOME_17_X64} \
            integrationTest --console=plain --no-daemon
-     - uses: actions/upload-artifact@v4
+     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
        if: failure()
        with:
          name: integration-test-reports-${{ matrix.os }}-${{ matrix.java }}
@@ -198,28 +199,41 @@ jobs:
   acceptanceTest:
     needs: [apiCheck, unitTest]
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        os: [ubuntu-24.04]
         distribution: ['liberica']
-        java: ['8']
+        java: ['17', '21']
     runs-on: ${{ matrix.os }}
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up JDK
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
         with:
           distribution: ${{ matrix.distribution }}
-          java-version: ${{ matrix.java }}
+          java-version: |
+            21
+            17
       - name: Setup Gradle
-        uses: gradle/gradle-build-action@v2
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: wrapper
+      - name: Set JAVA_TEST_PATH to 17
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_17_X64}" >> $GITHUB_ENV
+        if: matrix.java == '17'
+      - name: Set JAVA_TEST_PATH to 21
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_21_X64}" >> $GITHUB_ENV
+        if: matrix.java == '21'
       - name: Run acceptance tests
         run: |
-          GRADLE_JVM_PATH=${JAVA_HOME_8_X64}
-          JAVA_BUILD_PATH=${JAVA_HOME_8_X64}
-          JAVA_BUILD_VERSION=8
-          JAVA_TEST_VERSION=8
+          GRADLE_JVM_PATH=${JAVA_HOME_17_X64}
+          JAVA_BUILD_PATH=${JAVA_HOME_17_X64}
+          JAVA_BUILD_VERSION=17
+          JAVA_TEST_VERSION=${{ matrix.java }}
           cp gradlew gradlewStrict
           sed -e 's/JAVA_HOME/GRADLE_JVM/g' -i.back gradlewStrict
           GRADLE_JVM=${GRADLE_JVM_PATH} JAVA_TEST_PATH=${JAVA_TEST_PATH} ./gradlewStrict \
@@ -228,9 +242,9 @@ jobs:
             -PcompileJVMVer=${JAVA_BUILD_VERSION} \
             -PtestJVM=${JAVA_TEST_PATH} \
             -PtestJVMVer=${JAVA_TEST_VERSION} \
-            -PtestJava8Home=${JAVA_HOME_8_X64} \
+            -PtestJava17Home=${JAVA_HOME_17_X64} \
             acceptanceTest --console=plain --no-daemon
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: failure()
         with:
           name: acceptance-test-reports-${{ matrix.os }}-${{ matrix.java }}
@@ -240,28 +254,46 @@ jobs:
   wanDistributedTestCore:
     needs: [apiCheck, unitTest]
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        os: [ubuntu-24.04]
         distribution: ['liberica']
-        java: ['8']
+        java: ['17', '21']
     runs-on: ${{ matrix.os }}
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android "$AGENT_TOOLSDIRECTORY" /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h /
       - name: Set up JDK
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
         with:
           distribution: ${{ matrix.distribution }}
-          java-version: ${{ matrix.java }}
+          java-version: |
+            21
+            17
       - name: Setup Gradle
-        uses: gradle/gradle-build-action@v2
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: wrapper
+      - name: Set JAVA_TEST_PATH to 17
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_17_X64}" >> $GITHUB_ENV
+        if: matrix.java == '17'
+      - name: Set JAVA_TEST_PATH to 21
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_21_X64}" >> $GITHUB_ENV
+        if: matrix.java == '21'
       - name: Run wan distributed tests
         run: |
-          GRADLE_JVM_PATH=${JAVA_HOME_8_X64}
-          JAVA_BUILD_PATH=${JAVA_HOME_8_X64}
-          JAVA_BUILD_VERSION=8
-          JAVA_TEST_VERSION=8
+          GRADLE_JVM_PATH=${JAVA_HOME_17_X64}
+          JAVA_BUILD_PATH=${JAVA_HOME_17_X64}
+          JAVA_BUILD_VERSION=17
+          JAVA_TEST_VERSION=${{ matrix.java }}
           cp gradlew gradlewStrict
           sed -e 's/JAVA_HOME/GRADLE_JVM/g' -i.back gradlewStrict
           GRADLE_JVM=${GRADLE_JVM_PATH} JAVA_TEST_PATH=${JAVA_TEST_PATH} ./gradlewStrict \
@@ -272,9 +304,9 @@ jobs:
             -PcompileJVMVer=${JAVA_BUILD_VERSION} \
             -PtestJVM=${JAVA_TEST_PATH} \
             -PtestJVMVer=${JAVA_TEST_VERSION} \
-            -PtestJava8Home=${JAVA_HOME_8_X64} \
+            -PtestJava17Home=${JAVA_HOME_17_X64} \
             geode-wan:distributedTest --console=plain --no-daemon
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: failure()
         with:
           name: wan-distributed-test-reports-${{ matrix.os }}-${{ matrix.java }}
@@ -284,41 +316,57 @@ jobs:
   cqDistributedTestCore:
     needs: [apiCheck, unitTest]
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        os: [ubuntu-24.04]
         distribution: ['liberica']
-        java: ['8']
+        java: ['17', '21']
     runs-on: ${{ matrix.os }}
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android "$AGENT_TOOLSDIRECTORY" /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h /
       - name: Set up JDK
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
         with:
           distribution: ${{ matrix.distribution }}
-          java-version: ${{ matrix.java }}
+          java-version: |
+            21
+            17
       - name: Setup Gradle
-        uses: gradle/gradle-build-action@v2
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: wrapper
+      - name: Set JAVA_TEST_PATH to 17
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_17_X64}" >> $GITHUB_ENV
+        if: matrix.java == '17'
+      - name: Set JAVA_TEST_PATH to 21
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_21_X64}" >> $GITHUB_ENV
+        if: matrix.java == '21'
       - name: Run cq distributed tests
         run: |
-          GRADLE_JVM_PATH=${JAVA_HOME_8_X64}
-          JAVA_BUILD_PATH=${JAVA_HOME_8_X64}
-          JAVA_BUILD_VERSION=8
-          JAVA_TEST_VERSION=8
+          GRADLE_JVM_PATH=${JAVA_HOME_17_X64}
+          JAVA_BUILD_PATH=${JAVA_HOME_17_X64}
+          JAVA_BUILD_VERSION=17
+          JAVA_TEST_VERSION=${{ matrix.java }}
           cp gradlew gradlewStrict
           sed -e 's/JAVA_HOME/GRADLE_JVM/g' -i.back gradlewStrict
           GRADLE_JVM=${GRADLE_JVM_PATH} JAVA_TEST_PATH=${JAVA_TEST_PATH} ./gradlewStrict \
-            --parallel \
-            -PparallelDunit \
-            --max-workers=6 \
+            --parallel -PparallelDunit --max-workers=6 \
             -PcompileJVM=${JAVA_BUILD_PATH} \
             -PcompileJVMVer=${JAVA_BUILD_VERSION} \
             -PtestJVM=${JAVA_TEST_PATH} \
             -PtestJVMVer=${JAVA_TEST_VERSION} \
-            -PtestJava8Home=${JAVA_HOME_8_X64} \
+            -PtestJava17Home=${JAVA_HOME_17_X64} \
             geode-cq:distributedTest --console=plain --no-daemon
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: failure()
         with:
           name: cq-distributed-test-reports-${{ matrix.os }}-${{ matrix.java }}
@@ -328,28 +376,46 @@ jobs:
   luceneDistributedTestCore:
     needs: [apiCheck, unitTest]
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        os: [ubuntu-24.04]
         distribution: ['liberica']
-        java: ['8']
+        java: ['17', '21']
     runs-on: ${{ matrix.os }}
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android "$AGENT_TOOLSDIRECTORY" /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h /
       - name: Set up JDK
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
         with:
           distribution: ${{ matrix.distribution }}
-          java-version: ${{ matrix.java }}
+          java-version: |
+            21
+            17
       - name: Setup Gradle
-        uses: gradle/gradle-build-action@v2
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: wrapper
+      - name: Set JAVA_TEST_PATH to 17
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_17_X64}" >> $GITHUB_ENV
+        if: matrix.java == '17'
+      - name: Set JAVA_TEST_PATH to 21
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_21_X64}" >> $GITHUB_ENV
+        if: matrix.java == '21'
       - name: Run lucene distributed tests
         run: |
-          GRADLE_JVM_PATH=${JAVA_HOME_8_X64}
-          JAVA_BUILD_PATH=${JAVA_HOME_8_X64}
-          JAVA_BUILD_VERSION=8
-          JAVA_TEST_VERSION=8
+          GRADLE_JVM_PATH=${JAVA_HOME_17_X64}
+          JAVA_BUILD_PATH=${JAVA_HOME_17_X64}
+          JAVA_BUILD_VERSION=17
+          JAVA_TEST_VERSION=${{ matrix.java }}
           cp gradlew gradlewStrict
           sed -e 's/JAVA_HOME/GRADLE_JVM/g' -i.back gradlewStrict
           GRADLE_JVM=${GRADLE_JVM_PATH} JAVA_TEST_PATH=${JAVA_TEST_PATH} ./gradlewStrict \
@@ -360,9 +426,9 @@ jobs:
             -PcompileJVMVer=${JAVA_BUILD_VERSION} \
             -PtestJVM=${JAVA_TEST_PATH} \
             -PtestJVMVer=${JAVA_TEST_VERSION} \
-            -PtestJava8Home=${JAVA_HOME_8_X64} \
+            -PtestJava17Home=${JAVA_HOME_17_X64} \
             geode-lucene:distributedTest --console=plain --no-daemon
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: failure()
         with:
           name: lucene-distributed-test-reports-${{ matrix.os }}-${{ matrix.java }}
@@ -372,28 +438,46 @@ jobs:
   mgmtDistributedTestCore:
     needs: [apiCheck, unitTest]
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        os: [ubuntu-24.04]
         distribution: ['liberica']
-        java: ['8']
+        java: ['17', '21']
     runs-on: ${{ matrix.os }}
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android "$AGENT_TOOLSDIRECTORY" /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h /
       - name: Set up JDK
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
         with:
           distribution: ${{ matrix.distribution }}
-          java-version: ${{ matrix.java }}
+          java-version: |
+            21
+            17
       - name: Setup Gradle
-        uses: gradle/gradle-build-action@v2
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: wrapper
+      - name: Set JAVA_TEST_PATH to 17
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_17_X64}" >> $GITHUB_ENV
+        if: matrix.java == '17'
+      - name: Set JAVA_TEST_PATH to 21
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_21_X64}" >> $GITHUB_ENV
+        if: matrix.java == '21'
       - name: Run gfsh, web-mgmt, web distributed tests
         run: |
-          GRADLE_JVM_PATH=${JAVA_HOME_8_X64}
-          JAVA_BUILD_PATH=${JAVA_HOME_8_X64}
-          JAVA_BUILD_VERSION=8
-          JAVA_TEST_VERSION=8
+          GRADLE_JVM_PATH=${JAVA_HOME_17_X64}
+          JAVA_BUILD_PATH=${JAVA_HOME_17_X64}
+          JAVA_BUILD_VERSION=17
+          JAVA_TEST_VERSION=${{ matrix.java }}
           cp gradlew gradlewStrict
           sed -e 's/JAVA_HOME/GRADLE_JVM/g' -i.back gradlewStrict
           GRADLE_JVM=${GRADLE_JVM_PATH} JAVA_TEST_PATH=${JAVA_TEST_PATH} ./gradlewStrict \
@@ -403,11 +487,11 @@ jobs:
             -PcompileJVMVer=${JAVA_BUILD_VERSION} \
             -PtestJVM=${JAVA_TEST_PATH} \
             -PtestJVMVer=${JAVA_TEST_VERSION} \
-            -PtestJava8Home=${JAVA_HOME_8_X64} \
+            -PtestJava17Home=${JAVA_HOME_17_X64} \
             geode-gfsh:distributedTest \
             geode-web:distributedTest \
             geode-web-management:distributedTest --console=plain --no-daemon
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: failure()
         with:
           name: mgmt-distributed-test-reports-${{ matrix.os }}-${{ matrix.java }}
@@ -418,28 +502,46 @@ jobs:
   assemblyDistributedTestCore:
     needs: [ apiCheck, unitTest ]
     strategy:
+      fail-fast: false
       matrix:
-        os: [ ubuntu-latest ]
+        os: [ ubuntu-24.04 ]
         distribution: [ 'liberica' ]
-        java: [ '8' ]
+        java: [ '17', '21' ]
     runs-on: ${{ matrix.os }}
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android "$AGENT_TOOLSDIRECTORY" /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h /
       - name: Set up JDK
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
         with:
           distribution: ${{ matrix.distribution }}
-          java-version: ${{ matrix.java }}
+          java-version: |
+            21
+            17
       - name: Setup Gradle
-        uses: gradle/gradle-build-action@v2
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          gradle-version: wrapper
+      - name: Set JAVA_TEST_PATH to 17
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_17_X64}" >> $GITHUB_ENV
+        if: matrix.java == '17'
+      - name: Set JAVA_TEST_PATH to 21
+        run: |
+          echo "JAVA_TEST_PATH=${JAVA_HOME_21_X64}" >> $GITHUB_ENV
+        if: matrix.java == '21'
       - name: Run assembly, connectors, old-client, extensions distributed tests
         run: |
-          GRADLE_JVM_PATH=${JAVA_HOME_8_X64}
-          JAVA_BUILD_PATH=${JAVA_HOME_8_X64}
-          JAVA_BUILD_VERSION=8
-          JAVA_TEST_VERSION=8
+          GRADLE_JVM_PATH=${JAVA_HOME_17_X64}
+          JAVA_BUILD_PATH=${JAVA_HOME_17_X64}
+          JAVA_BUILD_VERSION=17
+          JAVA_TEST_VERSION=${{ matrix.java }}
           cp gradlew gradlewStrict
           sed -e 's/JAVA_HOME/GRADLE_JVM/g' -i.back gradlewStrict
           GRADLE_JVM=${GRADLE_JVM_PATH} JAVA_TEST_PATH=${JAVA_TEST_PATH} ./gradlewStrict \
@@ -449,14 +551,14 @@ jobs:
             -PcompileJVMVer=${JAVA_BUILD_VERSION} \
             -PtestJVM=${JAVA_TEST_PATH} \
             -PtestJVMVer=${JAVA_TEST_VERSION} \
-            -PtestJava8Home=${JAVA_HOME_8_X64} \
+            -PtestJava17Home=${JAVA_HOME_17_X64} \
             geode-assembly:distributedTest \
             geode-dunit:distributedTest \
             geode-connectors:distributedTest \
             geode-old-client:distributedTest \
             extensions:geode-modules:distributedTest \
-            extensions:geode-modules-tomcat8:distributedTest --console=plain --no-daemon
-      - uses: actions/upload-artifact@v4
+            extensions:geode-modules-tomcat10:distributedTest --console=plain --no-daemon
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: failure()
         with:
           name: assembly-distributed-test-reports-${{ matrix.os }}-${{ matrix.java }}

@@ -20,16 +20,15 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.io.ObjectInputFilter;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import javax.servlet.ServletContext;
-import javax.servlet.http.HttpSession;
-import javax.servlet.http.HttpSessionContext;
-
+import jakarta.servlet.ServletContext;
+import jakarta.servlet.http.HttpSession;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -44,8 +43,18 @@ import org.apache.geode.modules.util.ClassLoaderObjectInputStream;
 
 /**
  * Class which implements a Gemfire persisted {@code HttpSession}
+ *
+ * <p>
+ * <b>Jakarta EE 10 Migration Changes:</b>
+ * <ul>
+ * <li>Removed deprecated {@code HttpSessionContext} methods (removed from Jakarta Servlet API)</li>
+ * <li>Removed deprecated session value methods: getValue(), getValueNames(), putValue(),
+ * removeValue()</li>
+ * <li>Added generics to getAttributeNames() return type: Enumeration →
+ * Enumeration&lt;String&gt;</li>
+ * <li>Removed @SuppressWarnings("deprecation") - no longer needed after deprecated API removal</li>
+ * </ul>
  */
-@SuppressWarnings("deprecation")
 public class GemfireHttpSession implements HttpSession, DataSerializable, Delta {
 
   private static final transient Logger LOG =
@@ -69,6 +78,13 @@ public class GemfireHttpSession implements HttpSession, DataSerializable, Delta 
   private transient SessionManager manager;
 
   private ServletContext context;
+
+  /**
+   * Cached ObjectInputFilter to avoid recreating on every deserialization.
+   * Initialized lazily on first use with double-checked locking.
+   */
+  private volatile ObjectInputFilter cachedFilter;
+  private volatile boolean filterLogged = false;
 
   /**
    * A session becomes invalid if it is explicitly invalidated or if it expires.
@@ -97,6 +113,34 @@ public class GemfireHttpSession implements HttpSession, DataSerializable, Delta 
         return new GemfireHttpSession();
       }
     });
+  }
+
+  /**
+   * Gets or creates the cached ObjectInputFilter. Uses double-checked locking to avoid
+   * unnecessary synchronization after initialization.
+   *
+   * @return the cached ObjectInputFilter, or null if no filter is configured
+   */
+  private ObjectInputFilter getOrCreateFilter() {
+    if (cachedFilter == null && !filterLogged) {
+      synchronized (this) {
+        if (cachedFilter == null && !filterLogged) {
+          String filterPattern = getServletContext()
+              .getInitParameter("serializable-object-filter");
+
+          if (filterPattern != null) {
+            cachedFilter = ObjectInputFilter.Config.createFilter(filterPattern);
+            LOG.info("ObjectInputFilter configured with pattern: {}", filterPattern);
+          } else {
+            LOG.warn("No ObjectInputFilter configured. Session deserialization is not protected " +
+                "against malicious payloads. Configure 'serializable-object-filter' in web.xml " +
+                "to enable deserialization security.");
+          }
+          filterLogged = true;
+        }
+      }
+    }
+    return cachedFilter;
   }
 
   /**
@@ -136,8 +180,11 @@ public class GemfireHttpSession implements HttpSession, DataSerializable, Delta 
           oos.writeObject(obj);
           oos.close();
 
+          // Get or create cached filter for secure deserialization
+          ObjectInputFilter filter = getOrCreateFilter();
+
           ObjectInputStream ois = new ClassLoaderObjectInputStream(
-              new ByteArrayInputStream(baos.toByteArray()), loader);
+              new ByteArrayInputStream(baos.toByteArray()), loader, filter);
           tmpObj = ois.readObject();
         } catch (IOException | ClassNotFoundException e) {
           LOG.error("Exception while recreating attribute '" + name + "'", e);
@@ -154,10 +201,14 @@ public class GemfireHttpSession implements HttpSession, DataSerializable, Delta 
 
   /**
    * {@inheritDoc}
+   *
+   * <p>
+   * <b>Jakarta Servlet API change:</b> Return type now includes generics
+   * (Enumeration&lt;String&gt;)
+   * instead of raw Enumeration type. This matches Jakarta Servlet 6.0 specification.
    */
   @Override
-  @SuppressWarnings("unchecked")
-  public Enumeration getAttributeNames() {
+  public Enumeration<String> getAttributeNames() {
     checkValid();
     return Collections.enumeration(attributes.getAttributeNames());
   }
@@ -202,29 +253,12 @@ public class GemfireHttpSession implements HttpSession, DataSerializable, Delta 
     return context;
   }
 
-  /**
-   * {@inheritDoc}
-   */
-  @Override
-  public HttpSessionContext getSessionContext() {
-    return null;
-  }
-
-  /**
-   * {@inheritDoc}
-   */
-  @Override
-  public Object getValue(String name) {
-    return getAttribute(name);
-  }
-
-  /**
-   * {@inheritDoc}
-   */
-  @Override
-  public String[] getValueNames() {
-    return attributes.getAttributeNames().toArray(new String[0]);
-  }
+  // Jakarta Servlet API removed deprecated methods (removed from interface):
+  // - getSessionContext() - deprecated since Servlet 2.1
+  // - getValue(String) - replaced by getAttribute(String)
+  // - getValueNames() - replaced by getAttributeNames()
+  // - putValue(String, Object) - replaced by setAttribute(String, Object)
+  // - removeValue(String) - replaced by removeAttribute(String)
 
   /**
    * {@inheritDoc}
@@ -271,26 +305,10 @@ public class GemfireHttpSession implements HttpSession, DataSerializable, Delta 
    * {@inheritDoc}
    */
   @Override
-  public void putValue(String name, Object value) {
-    setAttribute(name, value);
-  }
-
-  /**
-   * {@inheritDoc}
-   */
-  @Override
   public void removeAttribute(final String name) {
     checkValid();
     LOG.debug("Session {} removing attribute {}", getId(), name);
     attributes.removeAttribute(name);
-  }
-
-  /**
-   * {@inheritDoc}
-   */
-  @Override
-  public void removeValue(String name) {
-    removeAttribute(name);
   }
 
   /**

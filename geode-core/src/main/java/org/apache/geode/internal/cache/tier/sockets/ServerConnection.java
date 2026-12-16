@@ -48,7 +48,6 @@ import org.apache.shiro.util.ThreadState;
 import org.jetbrains.annotations.TestOnly;
 
 import org.apache.geode.CancelException;
-import org.apache.geode.DataSerializer;
 import org.apache.geode.SystemFailure;
 import org.apache.geode.annotations.VisibleForTesting;
 import org.apache.geode.annotations.internal.MakeNotStatic;
@@ -59,6 +58,7 @@ import org.apache.geode.cache.client.internal.Connection;
 import org.apache.geode.distributed.DistributedSystem;
 import org.apache.geode.internal.Assert;
 import org.apache.geode.internal.HeapDataOutputStream;
+import org.apache.geode.internal.InternalDataSerializer;
 import org.apache.geode.internal.cache.EventID;
 import org.apache.geode.internal.cache.InternalCache;
 import org.apache.geode.internal.cache.tier.Acceptor;
@@ -80,6 +80,7 @@ import org.apache.geode.internal.serialization.ByteArrayDataInput;
 import org.apache.geode.internal.serialization.KnownVersion;
 import org.apache.geode.internal.util.Breadcrumbs;
 import org.apache.geode.logging.internal.log4j.api.LogService;
+import org.apache.geode.metrics.internal.GeodeObservationSupport;
 import org.apache.geode.security.AuthenticationExpiredException;
 import org.apache.geode.security.AuthenticationFailedException;
 import org.apache.geode.security.AuthenticationRequiredException;
@@ -877,7 +878,11 @@ public class ServerConnection implements Runnable {
         // if a subject exists for this uniqueId, binds the subject to this thread so that we can do
         // authorization later
         threadState = bindSubject(command);
-        command.execute(message, this, securityService);
+        Command commandToExecute = command;
+        GeodeObservationSupport.observe(getCache().getObservationRegistry(), "geode.server.command",
+            observation -> observation.lowCardinalityKeyValue("message.type",
+                message.getMessageType().name()),
+            () -> commandToExecute.execute(message, this, securityService));
       }
     } finally {
       suspendThreadMonitoring();
@@ -1197,7 +1202,7 @@ public class ServerConnection implements Runnable {
 
     Properties credentials;
     try (ByteArrayDataInput dinp = new ByteArrayDataInput(credBytes)) {
-      credentials = DataSerializer.readProperties(dinp);
+      credentials = InternalDataSerializer.readStringProperties(dinp);
     }
 
     // When here, security is enforced on server, if login returns a subject, then it's the newly

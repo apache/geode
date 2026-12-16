@@ -20,11 +20,6 @@ plugins {
   id 'geode-publish-java'
 }
 
-compileJava {
-  options.compilerArgs << '-Xlint:-sunapi'
-  options.compilerArgs << '-XDenableSunApiLintControl'
-}
-
 dependencies {
   api(platform(project(':boms:geode-all-bom')))
 
@@ -68,6 +63,7 @@ dependencies {
   implementation('org.junit.vintage:junit-vintage-engine')
 
   implementation('pl.pragmatists:JUnitParams')
+  implementation('org.bouncycastle:bcpkix-jdk18on')
 
   integrationTestImplementation(project(':geode-core'))
   integrationTestImplementation(project(':geode-serialization'))

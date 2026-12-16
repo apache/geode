@@ -89,13 +89,21 @@ echo ""
 echo "============================================================"
 echo "Checking java..."
 echo "============================================================"
+# Geode 1.x releases are built with JDK 8; 2.x and later are built with JDK 17.
+if [[ ${VERSION%%.*} -lt 2 ]]; then
+  JAVA_SPEC_VERSION=1.8
+  JDK_NAME="JDK 8"
+else
+  JAVA_SPEC_VERSION=17
+  JDK_NAME="JDK 17"
+fi
 [ -z "$JAVA_HOME" ] && JAVA=java || JAVA=$JAVA_HOME/bin/java
-if ! $JAVA -XshowSettings:properties -version 2>&1 | grep 'java.specification.version = 1.8' ; then
-  echo "Please set JAVA_HOME to use JDK 8 to compile Geode for release"
+if ! $JAVA -XshowSettings:properties -version 2>&1 | grep "java.specification.version = ${JAVA_SPEC_VERSION}" ; then
+  echo "Please set JAVA_HOME to use ${JDK_NAME} to compile Geode ${VERSION} for release"
   exit 1
 fi
 if $JAVA -XshowSettings:properties -version 2>&1 | grep 'java.vm.vendor = Oracle' ; then
-  echo "Please set JAVA_HOME to use an Open JDK 8 such as from https://adoptopenjdk.net/?variant=openjdk8&jvmVariant=hotspot to compile Geode for release"
+  echo "Please set JAVA_HOME to use an Open ${JDK_NAME} such as from https://adoptium.net to compile Geode ${VERSION} for release"
   exit 1
 else
   $JAVA -XshowSettings:properties -version 2>&1 | grep 'java.vm.vendor = '
@@ -171,7 +179,7 @@ git clone --single-branch --branch support/${VERSION_MM} git@github.com:apache/g
 git clone --single-branch --branch develop git@github.com:apache/geode-native.git geode-native-develop
 git clone --single-branch --branch support/${VERSION_MM} git@github.com:apache/geode-benchmarks.git
 git clone --single-branch --branch develop git@github.com:apache/geode-benchmarks.git geode-benchmarks-develop
-git clone --single-branch --branch master git@github.com:Homebrew/homebrew-core.git
+git clone --single-branch --branch main git@github.com:Homebrew/homebrew-core.git
 
 svn checkout https://dist.apache.org/repos/dist --depth empty
 svn update --set-depth immediates --parents dist/release/geode
@@ -277,7 +285,7 @@ BMDIR=apache-geode-benchmarks-${VERSION}-src
 BMTAR=${BMDIR}.tgz
 git clean -dxf
 mkdir ../${BMDIR}
-cp -r .travis.yml * ../${BMDIR}
+cp -r * ../${BMDIR}
 tar czf ${BMTAR} -C .. ${BMDIR}
 rm -Rf ../${BMDIR}
 gpg --armor -u ${SIGNING_KEY} -b ${BMTAR}

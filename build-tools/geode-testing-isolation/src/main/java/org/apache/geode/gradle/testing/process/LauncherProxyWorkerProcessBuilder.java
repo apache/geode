@@ -29,6 +29,7 @@ import java.util.Set;
 
 import org.gradle.api.Action;
 import org.gradle.api.logging.LogLevel;
+import org.gradle.internal.nativeintegration.services.NativeServices.NativeServicesMode;
 import org.gradle.process.internal.JavaExecHandleBuilder;
 import org.gradle.process.internal.worker.WorkerProcess;
 import org.gradle.process.internal.worker.WorkerProcessBuilder;
@@ -50,7 +51,8 @@ public class LauncherProxyWorkerProcessBuilder implements WorkerProcessBuilder {
 
   @Override
   public WorkerProcessBuilder applicationClasspath(Iterable<File> files) {
-    return delegate.applicationClasspath(files);
+    delegate.applicationClasspath(files);
+    return this;
   }
 
   @Override
@@ -60,7 +62,8 @@ public class LauncherProxyWorkerProcessBuilder implements WorkerProcessBuilder {
 
   @Override
   public WorkerProcessBuilder applicationModulePath(Iterable<File> files) {
-    return delegate.applicationModulePath(files);
+    delegate.applicationModulePath(files);
+    return this;
   }
 
   @Override
@@ -70,7 +73,8 @@ public class LauncherProxyWorkerProcessBuilder implements WorkerProcessBuilder {
 
   @Override
   public WorkerProcessBuilder setBaseName(String baseName) {
-    return delegate.setBaseName(baseName);
+    delegate.setBaseName(baseName);
+    return this;
   }
 
   @Override
@@ -80,12 +84,14 @@ public class LauncherProxyWorkerProcessBuilder implements WorkerProcessBuilder {
 
   @Override
   public WorkerProcessBuilder setLogLevel(LogLevel logLevel) {
-    return delegate.setLogLevel(logLevel);
+    delegate.setLogLevel(logLevel);
+    return this;
   }
 
   @Override
   public WorkerProcessBuilder sharedPackages(Iterable<String> packages) {
-    return delegate.sharedPackages(packages);
+    delegate.sharedPackages(packages);
+    return this;
   }
 
   @Override
@@ -105,7 +111,8 @@ public class LauncherProxyWorkerProcessBuilder implements WorkerProcessBuilder {
 
   @Override
   public WorkerProcessBuilder sharedPackages(String... packages) {
-    return delegate.sharedPackages(packages);
+    delegate.sharedPackages(packages);
+    return this;
   }
 
   @Override
@@ -126,6 +133,26 @@ public class LauncherProxyWorkerProcessBuilder implements WorkerProcessBuilder {
   @Override
   public void enableJvmMemoryInfoPublishing(boolean shouldPublish) {
     delegate.enableJvmMemoryInfoPublishing(shouldPublish);
+  }
+
+  @Override
+  public void setNativeServicesMode(NativeServicesMode mode) {
+    delegate.setNativeServicesMode(mode);
+  }
+
+  @Override
+  public NativeServicesMode getNativeServicesMode() {
+    return delegate.getNativeServicesMode();
+  }
+
+  /**
+   * Returns this builder rather than the delegate's return value, because callers chain from this
+   * method and must continue to hold the wrapper that installs the process launcher.
+   */
+  @Override
+  public WorkerProcessBuilder setAddJpmsCompatibilityFlags(boolean addJpmsCompatibilityFlags) {
+    delegate.setAddJpmsCompatibilityFlags(addJpmsCompatibilityFlags);
+    return this;
   }
 
   /**

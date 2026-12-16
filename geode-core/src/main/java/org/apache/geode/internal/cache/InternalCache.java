@@ -25,9 +25,9 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.Executor;
 
-import javax.transaction.TransactionManager;
-
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.observation.ObservationRegistry;
+import jakarta.transaction.TransactionManager;
 
 import org.apache.geode.cache.Cache;
 import org.apache.geode.cache.CacheClosedException;
@@ -565,6 +565,8 @@ public interface InternalCache extends Cache, Extensible<Cache>, CacheTime, Inte
   void throwCacheExistsException();
 
   MeterRegistry getMeterRegistry();
+
+  ObservationRegistry getObservationRegistry();
 
   /**
    * Generate XML for the cache before shutting down due to forced disconnect.

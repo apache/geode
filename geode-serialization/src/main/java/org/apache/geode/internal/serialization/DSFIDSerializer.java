@@ -53,6 +53,12 @@ public interface DSFIDSerializer extends DataSerializableFixedIdRegistrar {
    */
   Object create(int dsfid, DataInput in) throws IOException, ClassNotFoundException;
 
+  /**
+   * Returns the type registered for the given fixed id, or {@code null} if no type is registered
+   * for it.
+   */
+  Class<?> getClassForDSFID(int dsfid);
+
 
 
   /** create a context for serializaing an object */

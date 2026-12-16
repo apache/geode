@@ -53,10 +53,7 @@ configurations {
   geodeLibdirJarsDeprecated
 
   // Configurations used to download and cache web application servers for session module testing
-  webServerTomcat6
-  webServerTomcat7
-  webServerTomcat8
-  webServerTomcat9
+  webServerTomcat10
   webServerJetty
 
   geodeDependenciesJar {
@@ -85,7 +82,7 @@ gradle.taskGraph.whenReady( { graph ->
     it.name.toLowerCase().contains("dist")
   }.each { archive ->
     archive.doLast {
-      ant.checksum file:"${archive.archivePath}", algorithm:"sha-256", format: 'MD5SUM', fileext: '.sha256'
+      ant.checksum file:"${archive.archiveFile.get().asFile}", algorithm:"sha-256", format: 'MD5SUM', fileext: '.sha256'
     }
   }
 })
@@ -95,16 +92,6 @@ artifacts {
 }
 
 repositories {
-  //This "repository" only exists to download tomcat-6, because the zip for tomcat 6 is
-  //not in a maven repo. Later versions of tomcat are.
-  ivy {
-    url 'https://archive.apache.org/'
-    patternLayout {
-      artifact '/dist/tomcat/tomcat-6/v6.0.37/bin/[organisation]-[module]-[revision].[ext]'
-    }
-    // Infer the metadata from the presence of the artifact
-    metadataSources { artifact() }
-  }
   // For gradle tooling dependencies
   maven {
     url 'https://repo.gradle.org/gradle/libs-releases'
@@ -120,6 +107,19 @@ sourceSets {
     }
     output.dir(webServersDir, builtBy: 'downloadWebServers')
   }
+  // Javadoc-only stubs (Tomcat legacy classes) compiled separately so we can exclude their
+  // packages from published Javadoc output while still resolving symbols.
+  javadocStubs {
+    java.srcDir 'src/javadocStubs/java'
+  }
+}
+
+// Add JVM module access for Jetty 12 session tests
+// Required for Geode serialization to access JDK internal classes
+tasks.named('distributedTest') {
+  jvmArgs '--add-opens=jdk.zipfs/jdk.nio.zipfs=ALL-UNNAMED'
+  jvmArgs '--add-opens=java.base/java.lang.invoke=ALL-UNNAMED'
+  jvmArgs '--add-opens=java.base/sun.invoke.util=ALL-UNNAMED'
 }
 
 task downloadWebServers(type:Copy) {
@@ -136,6 +136,16 @@ tasks.matching { it.name == 'processDistributedTestResources' }.configureEach {
 dependencies {
   api(platform(project(':boms:geode-all-bom')))
 
+  // Force micrometer to version 1.14.0 to avoid pulling in old versions
+  constraints {
+    geodeLibdirJars('io.micrometer:micrometer-commons:' + DependencyConstraints.get('micrometer.version'))
+    geodeLibdirJars('io.micrometer:micrometer-observation:' + DependencyConstraints.get('micrometer.version'))
+    geodeLibdirJars('io.micrometer:micrometer-core:' + DependencyConstraints.get('micrometer.version'))
+    geodeLibdirJarsDeprecated('io.micrometer:micrometer-commons:' + DependencyConstraints.get('micrometer.version'))
+    geodeLibdirJarsDeprecated('io.micrometer:micrometer-observation:' + DependencyConstraints.get('micrometer.version'))
+    geodeLibdirJarsDeprecated('io.micrometer:micrometer-core:' + DependencyConstraints.get('micrometer.version'))
+  }
+
   geodeLibdirJars(project(':geode-server-all'))
 
 
@@ -147,7 +157,7 @@ dependencies {
     transitive false
   }
   // Deprecated admin API
-  geodeLibdirJarsDeprecated(group: 'javax.mail', name: 'javax.mail-api')
+  geodeLibdirJarsDeprecated(group: 'jakarta.mail', name: 'jakarta.mail-api')
   // exclude mx4j, once the deprecated code is deleted we can remove these entirely
   geodeLibdirJarsDeprecated('mx4j:mx4j')
   geodeLibdirJarsDeprecated('mx4j:mx4j-remote')
@@ -164,9 +174,17 @@ dependencies {
   javadocOnly(project(':geode-server-all'))
   javadocOnly(project(':extensions:geode-modules'))
   javadocOnly(project(':extensions:geode-modules-session'))
-  javadocOnly(project(':extensions:geode-modules-tomcat7'))
-  javadocOnly(project(':extensions:geode-modules-tomcat9'))
-  javadocOnly(project(':extensions:geode-modules-tomcat8'))
+  javadocOnly(project(':extensions:geode-modules-tomcat10'))
+
+  // Add common external dependencies needed for Javadoc generation
+  javadocOnly(platform(project(':boms:geode-all-bom')))
+
+  // Add FindBugs annotations for javadoc compilation
+  javadocOnly('com.github.stephenc.findbugs:findbugs-annotations')
+
+  // Add Tomcat dependencies for modules javadoc compilation - use newer version for compatibility
+  javadocOnly('org.apache.tomcat:tomcat-catalina:' + DependencyConstraints.get('tomcat9.version'))
+  javadocOnly('org.apache.tomcat:tomcat-servlet-api:' + DependencyConstraints.get('tomcat9.version'))
 
   testImplementation(project(':geode-core'))
   testImplementation(project(':geode-gfsh'))
@@ -193,15 +211,16 @@ dependencies {
   integrationTestImplementation(project(':geode-pulse'))
   integrationTestImplementation(project(':geode-assembly:geode-assembly-test'))
   integrationTestImplementation(project(':geode-logging'))
-  integrationTestImplementation('org.apache.httpcomponents:httpclient')
+  integrationTestImplementation('org.apache.httpcomponents.client5:httpclient5')
+  integrationTestImplementation('org.apache.httpcomponents.core5:httpcore5')
   integrationTestImplementation('org.springframework:spring-beans')
   integrationTestImplementation('org.springframework:spring-context')
   integrationTestImplementation('org.springframework:spring-web')
   integrationTestImplementation('org.springframework.security:spring-security-oauth2-core')
   integrationTestImplementation('org.springframework.security:spring-security-oauth2-client')
   integrationTestImplementation('org.springframework.security:spring-security-oauth2-jose')
-  integrationTestImplementation('javax.annotation:javax.annotation-api')
-  integrationTestImplementation('javax.servlet:javax.servlet-api')
+  integrationTestImplementation('jakarta.annotation:jakarta.annotation-api')
+  integrationTestImplementation('jakarta.servlet:jakarta.servlet-api')
 
 
   integrationTestRuntimeOnly('io.swagger.core.v3:swagger-annotations')
@@ -225,12 +244,13 @@ dependencies {
   }
   distributedTestImplementation(project(':extensions:session-testing-war'))
   distributedTestImplementation(project(':geode-assembly:geode-assembly-test'))
-  distributedTestImplementation('org.apache.httpcomponents:httpclient')
+  distributedTestImplementation('org.apache.httpcomponents.client5:httpclient5')
+  distributedTestImplementation('org.apache.httpcomponents.core5:httpcore5')
   distributedTestImplementation('org.springframework:spring-web')
   distributedTestImplementation(project(':geode-management'))
   distributedTestImplementation(project(':geode-web-management'))
   distributedTestImplementation('com.arakelian:java-jq')
-  distributedTestImplementation('javax.servlet:javax.servlet-api')
+  distributedTestImplementation('jakarta.servlet:jakarta.servlet-api')
 
   distributedTestRuntimeOnly(project(':extensions:geode-modules-session-internal')) {
     exclude group: 'org.apache.tomcat'
@@ -239,6 +259,11 @@ dependencies {
 
   distributedTestRuntimeOnly('io.swagger.core.v3:swagger-annotations')
   distributedTestRuntimeOnly(project(':geode-wan'))
+
+  // JAXB dependencies for Java 11+ compatibility (removed from JDK)
+  distributedTestCompileOnly('jakarta.xml.bind:jakarta.xml.bind-api')
+  distributedTestImplementation('jakarta.xml.bind:jakarta.xml.bind-api')
+  distributedTestRuntimeOnly('org.glassfish.jaxb:jaxb-runtime')
 
   acceptanceTestImplementation(project(':geode-server-all'))
   acceptanceTestImplementation(project(':geode-dunit')) {
@@ -275,7 +300,8 @@ dependencies {
   }
   upgradeTestImplementation(project(':geode-assembly:geode-assembly-test'))
 
-  upgradeTestImplementation('org.apache.httpcomponents:httpclient')
+  upgradeTestImplementation('org.apache.httpcomponents.client5:httpclient5')
+  upgradeTestImplementation('org.apache.httpcomponents.core5:httpcore5')
 
   upgradeTestCompileOnly(platform(project(':boms:geode-all-bom')))
   upgradeTestCompileOnly('io.swagger.core.v3:swagger-annotations')
@@ -285,11 +311,9 @@ dependencies {
   upgradeTestRuntimeOnly files({ downloadWebServers } )
 
   //Web servers used for session module testing
-  webServerTomcat6('apache:tomcat:' + DependencyConstraints.get('tomcat6.version') + '@zip')
-  webServerTomcat7('org.apache.tomcat:tomcat:' + DependencyConstraints.get('tomcat7.version') + '@zip')
-  webServerTomcat8('org.apache.tomcat:tomcat:' + DependencyConstraints.get('tomcat8.version') + '@zip')
-  webServerTomcat9('org.apache.tomcat:tomcat:' + DependencyConstraints.get('tomcat9.version') + '@zip')
-  webServerJetty('org.eclipse.jetty:jetty-distribution:' + DependencyConstraints.get('jetty.version') + '@zip')
+  webServerTomcat10('org.apache.tomcat:tomcat:' + DependencyConstraints.get('tomcat10.version') + '@zip')
+  // Jetty 11: jetty-distribution renamed to jetty-home
+  webServerJetty('org.eclipse.jetty:jetty-home:' + DependencyConstraints.get('jetty.version') + '@zip')
 
   gfshDependencies(project(':geode-gfsh'))
   gfshDependencies(project(':geode-lucene'))
@@ -314,11 +338,8 @@ acceptanceTest {
 }
 
 tasks.register('defaultDistributionConfig', JavaExec) {
-  inputs.files {
-    project(':geode-core').sourceSets.main.runtimeClasspath
-  }
   outputs.file file("$buildDir/gemfire.properties")
-  main 'org.apache.geode.distributed.internal.DefaultPropertiesGenerator'
+  mainClass = 'org.apache.geode.distributed.internal.DefaultPropertiesGenerator'
   classpath configurations.defaultDistributionConfigClasspath
   workingDir buildDir
 
@@ -328,11 +349,8 @@ tasks.register('defaultDistributionConfig', JavaExec) {
 }
 
 tasks.register('defaultCacheConfig', JavaExec) {
-  inputs.files {
-    project(':geode-core').sourceSets.main.runtimeClasspath
-  }
   outputs.file file("$buildDir/cache.xml")
-  main 'org.apache.geode.internal.cache.xmlcache.CacheXmlGenerator'
+  mainClass = 'org.apache.geode.internal.cache.xmlcache.CacheXmlGenerator'
   classpath configurations.defaultCacheConfigClasspath
   workingDir buildDir
 
@@ -342,16 +360,22 @@ tasks.register('defaultCacheConfig', JavaExec) {
 }
 
 def getDependencyProjectsFor(String configurationName) {
-  List<Project> rval = configurations[configurationName].allDependencies.collect {
-    it.dependencyProject
+  List<Project> rval = configurations[configurationName].allDependencies.findAll {
+    it instanceof ProjectDependency
+  }.collect {
+    project(it.path)
   }.collect {
     def projs = [it]
     if ((it as Project).pluginManager.hasPlugin('java-library')) {
-      (it as Project).configurations.api.dependencies.collect {
-        projs += it.dependencyProject
+      (it as Project).configurations.api.dependencies.findAll {
+        it instanceof ProjectDependency
+      }.collect {
+        projs += project(it.path)
       }
-      (it as Project).configurations.runtimeOnly.dependencies.collect {
-        projs += it.dependencyProject
+      (it as Project).configurations.runtimeOnly.dependencies.findAll {
+        it instanceof ProjectDependency
+      }.collect {
+        projs += project(it.path)
       }
     }
     projs
@@ -389,28 +413,64 @@ tasks.register('gfshDepsJar', Jar) {
 
 tasks.register('docs', Javadoc) {
   def docsDir = file("$buildDir/javadocs")
-  options.addStringOption('Xwerror', '-quiet')
-  options.links("https://docs.oracle.com/javase/8/docs/api/")
+  // Removed -Xwerror to avoid treating HTML5 compatibility warnings as errors
+  options.addStringOption('Xdoclint:none', '-quiet')
+  options.links("https://docs.oracle.com/en/java/javase/17/docs/api/")
   options.encoding = 'UTF-8'
   title = "${productName} ${project.version}"
   destinationDir = docsDir
 
-  getDependencyProjectsFor('javadocOnly').forEach() { Project proj ->
+  // Do NOT add the javadocStubs sources directly; we only want them on the classpath, not in output.
+
+  // Only aggregate projects that actually compile Java sources.  Platform (BOM) projects appear
+  // on the javadocOnly configuration but have no source sets or 'classes' task to depend on.
+  def docProjects = getDependencyProjectsFor('javadocOnly').findAll { proj ->
+    proj.pluginManager.hasPlugin('java')
+  }
+
+  // Ensure compilation is done before aggregating docs
+  dependsOn(docProjects.collect { it.tasks.named('classes') })
+  dependsOn(tasks.named('javadocStubsClasses'))
+
+  // Collect source, includes, and excludes from project javadoc tasks
+  docProjects.forEach { proj ->
+    source proj.sourceSets.main.allJava
+
+    // Collect includes and excludes from individual project javadoc tasks when available
     proj.tasks.withType(Javadoc).findAll { it.enabled }.each { javadocTask ->
-      source += javadocTask.source
-      classpath += javadocTask.classpath
-      excludes += javadocTask.excludes
       includes += javadocTask.includes
+      excludes += javadocTask.excludes
     }
   }
 
+  // Common exclude patterns retained (may overlap with per-project excludes)
+  exclude '**/internal/**'
+  exclude '**/test/**'
+
+
+  // Use javadocOnly configuration with transitive dependencies to get external libraries
+  // This avoids cross-project configuration resolution while including necessary dependencies
+  // The javadocStubs output supplies the older session manager symbols
+  // (org.apache.catalina.util.LifecycleSupport, org.apache.catalina.ha.session.SerializablePrincipal)
+  // that are absent from the Tomcat version on the javadocOnly configuration.
+  classpath = configurations.javadocOnly +
+      files(docProjects.collect { proj -> proj.sourceSets.main.output }) +
+      sourceSets.javadocStubs.output
+
+  options.addStringOption('Xwerror','-quiet')
+
   include 'org/apache/geode/**/'
+  // Exclude all catalina packages (real or stub) from published Javadoc output
+  exclude 'org/apache/catalina/**'
 
   doLast {
     rootProject.subprojects.each { project ->
       copy {
         if (project.hasProperty('sourceSets')) {
-          from project.sourceSets.main.resources.srcDirs
+          def mainSourceSet = project.sourceSets.findByName('main')
+          if (mainSourceSet != null) {
+            from mainSourceSet.resources.srcDirs
+          }
         }
         include 'javadoc-images/*'
         into docsDir
@@ -419,12 +479,20 @@ tasks.register('docs', Javadoc) {
   }
 }
 
+// Archives keep the file system permissions, such as those of the executable scripts
+tasks.withType(AbstractArchiveTask).configureEach {
+  useFileSystemPermissions()
+}
+
 distributions {
   src {
     distributionBaseName = 'apache-geode'
     contents {
       from rootProject.tasks.writeBuildInfo
       from (rootDir) {
+        // Provided by the writeBuildInfo task above; the root copy is present only when
+        // building from an unpacked source distribution.
+        exclude '.buildinfo'
         exclude 'KEYS'
         exclude '**/gradlew'
         exclude '**/gradlew.bat'
@@ -451,6 +519,12 @@ distributions {
         exclude { FileTreeElement details ->
           details.directory && (details.name == "build" || details.name == "out")
         }
+
+        // The old version project directories are created when the build is configured
+        exclude { FileTreeElement details ->
+          details.directory && details.relativePath.parent?.pathString == 'geode-old-versions' &&
+              details.name ==~ /\d+\.\d+\.\d+.*/
+        }
       }
     }
   }
@@ -473,7 +547,7 @@ distributions {
         from {defaultCacheConfig}
         from {defaultDistributionConfig}
         from {
-          (project(':geode-log4j').sourceSets.main.resources.files.find {
+          (project(':geode-log4j').sourceSets.getByName('main').resources.files.find {
             it.name == 'log4j2.xml'
           })
         }
@@ -512,7 +586,7 @@ distributions {
 
       with copySpec {
         into('tools/Pulse')
-        from {project(':geode-pulse').configurations.archives.allArtifacts.files}
+        from(project(':geode-pulse').tasks.named('war'))
       }
 
       with copySpec {
@@ -541,7 +615,7 @@ distributions {
 build.dependsOn(installDist)
 
 tasks.named('srcDistTar').configure {
-  classifier 'src'
+  archiveClassifier = 'src'
 }
 
 [
@@ -555,6 +629,15 @@ tasks.named('srcDistTar').configure {
 tasks.withType(Test) {
   dependsOn installDist
   environment 'GEODE_HOME', "$buildDir/install/${distributions.main.distributionBaseName.get()}"
+}
+
+// Add JVM arguments for distributedTest to fix Java 17 + Jetty 9 compatibility issues
+tasks.named('distributedTest') {
+  jvmArgs += [
+    '--add-opens=java.base/jdk.internal.platform=ALL-UNNAMED',
+    '--add-opens=java.base/jdk.internal.platform.cgroupv1=ALL-UNNAMED',
+    '--add-opens=java.base/jdk.internal.platform.cgroupv2=ALL-UNNAMED'
+  ]
 }
 
 

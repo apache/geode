@@ -64,15 +64,16 @@ public class ConnectCommandTest {
     gfsh = mock(Gfsh.class);
     operationInvoker = mock(OperationInvoker.class);
     when(gfsh.getOperationInvoker()).thenReturn(operationInvoker);
+    when(gfsh.isHeadlessMode()).thenReturn(false);
     // using spy instead of mock because we want to call the real method when we do connect
     connectCommand = spy(ConnectCommand.class);
     when(connectCommand.getGfsh()).thenReturn(gfsh);
-    doReturn(properties).when(connectCommand).loadProperties(any());
+    doReturn(properties).when(connectCommand).loadProperties(any(File[].class));
     result = mock(CommandResult.class);
     resultModel = mock(ResultModel.class);
-    when(connectCommand.httpConnect(any(), any(), anyBoolean())).thenReturn(resultModel);
-    when(connectCommand.jmxConnect(any(), anyBoolean(), any(), any(), anyBoolean()))
-        .thenReturn(resultModel);
+    doReturn(resultModel).when(connectCommand).httpConnect(any(), any(), anyBoolean());
+    doReturn(resultModel).when(connectCommand).jmxConnect(any(), anyBoolean(), any(), any(),
+        anyBoolean());
     fileCaptor = ArgumentCaptor.forClass(File.class);
   }
 
@@ -185,7 +186,7 @@ public class ConnectCommandTest {
   public void notPromptForPasswordIfUsernameIsGivenInFile() {
     // username specified in property file won't prompt for password
     properties.setProperty("security-username", "user");
-    doReturn(properties).when(connectCommand).loadProperties(any(File.class));
+    doReturn(properties).when(connectCommand).loadProperties(any(File[].class));
 
     result = gfshParserRule.executeCommandWithInstance(connectCommand, "connect");
     verify(gfsh, times(0)).readPassword(CliStrings.CONNECT__PASSWORD + ": ");
@@ -272,7 +273,7 @@ public class ConnectCommandTest {
         "connect --security-properties-file=test --key-store=keystore --key-store-password=password");
 
     // wil try to load from this file
-    verify(connectCommand).loadProperties(fileCaptor.capture());
+    verify(connectCommand).loadProperties(any(), fileCaptor.capture());
     assertThat(fileCaptor.getValue()).hasName("test");
 
     // it will not prompt for missing properties
