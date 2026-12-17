@@ -229,8 +229,9 @@ public class PdxInstanceImpl extends PdxReaderImpl implements InternalPdxInstanc
           try {
             String JSON = JSONFormatter.toJSON(this);
             ObjectMapper objMapper = USE_STATIC_MAPPER ? mapper : createObjectMapper();
-            Object classInstance =
-                objMapper.readValue(JSON, ClassPathLoader.getLatest().forName(className));
+            Class<?> type = ClassPathLoader.getLatest().forName(className, false);
+            InternalDataSerializer.validateClass(type);
+            Object classInstance = objMapper.readValue(JSON, type);
             return classInstance;
           } catch (Exception e) {
             throw new PdxSerializationException(

@@ -18,6 +18,7 @@ import static java.util.Collections.unmodifiableCollection;
 import static java.util.Objects.requireNonNull;
 import static org.apache.commons.lang3.exception.ExceptionUtils.getRootCause;
 
+import java.io.InvalidClassException;
 import java.io.ObjectInputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.util.Collection;
@@ -33,6 +34,18 @@ class ReflectiveFacadeStreamSerialFilter implements StreamSerialFilter {
   private final ObjectInputFilterApi api;
   private final String pattern;
   private final Collection<String> sanctionedClasses;
+  private volatile Object objectInputFilterProxy;
+
+  private final ClassValue<Boolean> accepted = new ClassValue<Boolean>() {
+    @Override
+    protected Boolean computeValue(Class<?> clazz) {
+      try {
+        return api.accepts(objectInputFilterProxy(), clazz);
+      } catch (IllegalAccessException | InvocationTargetException e) {
+        return false;
+      }
+    }
+  };
 
   /**
    * Constructs instance with the specified collaborators.
@@ -61,6 +74,33 @@ class ReflectiveFacadeStreamSerialFilter implements StreamSerialFilter {
     } catch (IllegalAccessException | InvocationTargetException e) {
       handleExceptionThrownByApi(e);
     }
+  }
+
+  @Override
+  public boolean isEnabled() {
+    return true;
+  }
+
+  @Override
+  public void check(Class<?> clazz) throws InvalidClassException {
+    if (!accepted.get(clazz)) {
+      throw new InvalidClassException(clazz.getName());
+    }
+  }
+
+  private Object objectInputFilterProxy()
+      throws InvocationTargetException, IllegalAccessException {
+    Object proxy = objectInputFilterProxy;
+    if (proxy == null) {
+      synchronized (this) {
+        proxy = objectInputFilterProxy;
+        if (proxy == null) {
+          proxy = api.createObjectInputFilterProxy(pattern, sanctionedClasses);
+          objectInputFilterProxy = proxy;
+        }
+      }
+    }
+    return proxy;
   }
 
   @Override

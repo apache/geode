@@ -14,12 +14,12 @@
  */
 package org.apache.geode.internal.serialization.filter;
 
+import java.io.InvalidClassException;
 import java.io.ObjectInputStream;
 
 /**
  * Defines operation to set this serialization filter on an {@code ObjectInputStream}.
  */
-@FunctionalInterface
 public interface StreamSerialFilter {
 
   /**
@@ -29,4 +29,21 @@ public interface StreamSerialFilter {
    * @throws UnableToSetSerialFilterException if there's any failure setting a serialization filter
    */
   void setFilterOn(ObjectInputStream objectInputStream) throws UnableToSetSerialFilterException;
+
+  /**
+   * Returns {@code true} when this filter evaluates individual classes. A filter that returns
+   * {@code false} accepts every class from {@link #check(Class)}.
+   */
+  default boolean isEnabled() {
+    return false;
+  }
+
+  /**
+   * Evaluates the specified class against this filter.
+   *
+   * @throws InvalidClassException if this filter does not accept the class
+   */
+  default void check(Class<?> clazz) throws InvalidClassException {
+    // accepts every class
+  }
 }
