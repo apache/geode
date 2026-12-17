@@ -187,12 +187,18 @@ public class LegacyClasspathServiceImpl implements ClasspathService {
   }
 
   public Class<?> forName(final String name) throws ClassNotFoundException {
+    return forName(name, true);
+  }
+
+  @Override
+  public Class<?> forName(final String name, final boolean initialize)
+      throws ClassNotFoundException {
     final boolean isTraceEnabled = logger.isTraceEnabled();
     if (isTraceEnabled) {
       logger.trace("forName({})", name);
     }
 
-    Class<?> clazz = forName(name, isTraceEnabled);
+    Class<?> clazz = forName(name, initialize, isTraceEnabled);
     if (clazz != null) {
       return clazz;
     }
@@ -200,7 +206,7 @@ public class LegacyClasspathServiceImpl implements ClasspathService {
     throw new ClassNotFoundException(name);
   }
 
-  private Class<?> forName(String name, boolean isTraceEnabled) {
+  private Class<?> forName(String name, boolean initialize, boolean isTraceEnabled) {
     for (ClassLoader classLoader : getClassLoaders()) {
       if (isTraceEnabled) {
         logger.trace("forName trying: {}", classLoader);
@@ -212,7 +218,7 @@ public class LegacyClasspathServiceImpl implements ClasspathService {
             return null;
           }
         }
-        Class<?> clazz = Class.forName(name, true, classLoader);
+        Class<?> clazz = Class.forName(name, initialize, classLoader);
         if (isTraceEnabled) {
           logger.trace("forName found by: {}", classLoader);
         }

@@ -154,6 +154,52 @@ public class ReflectiveObjectInputFilterApi implements ObjectInputFilterApi {
   }
 
   @Override
+  public boolean accepts(Object objectInputFilter, Class<?> clazz)
+      throws InvocationTargetException, IllegalAccessException {
+    Object filterInfo = Proxy.newProxyInstance(
+        ObjectInputFilter_FilterInfo.getClassLoader(),
+        new Class<?>[] {ObjectInputFilter_FilterInfo},
+        new SingleClassFilterInfoHandler(clazz));
+    Object status = ObjectInputFilter_checkInput.invoke(objectInputFilter, filterInfo);
+    return status != ObjectInputFilter_Status_REJECTED;
+  }
+
+  /**
+   * Supplies the values of a {@code FilterInfo} that describes a single class.
+   */
+  private static class SingleClassFilterInfoHandler implements InvocationHandler {
+
+    private final Class<?> serialClass;
+
+    private SingleClassFilterInfoHandler(Class<?> serialClass) {
+      this.serialClass = serialClass;
+    }
+
+    @Override
+    public Object invoke(Object proxy, Method method, Object[] args) {
+      switch (method.getName()) {
+        case "serialClass":
+          return serialClass;
+        case "arrayLength":
+          return -1L;
+        case "depth":
+        case "references":
+          return 1L;
+        case "streamBytes":
+          return 0L;
+        case "hashCode":
+          return System.identityHashCode(proxy);
+        case "equals":
+          return proxy == (args == null ? null : args[0]);
+        case "toString":
+          return "FilterInfo(" + serialClass.getName() + ")";
+        default:
+          return null;
+      }
+    }
+  }
+
+  @Override
   public String toString() {
     final StringBuilder sb = new StringBuilder("ReflectiveObjectInputFilterApi{");
     sb.append("apiPackage='").append(apiPackage).append('\'');
