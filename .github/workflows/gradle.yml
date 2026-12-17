@@ -26,6 +26,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -260,6 +264,7 @@ jobs:
         distribution: ['liberica']
         java: ['17', '21']
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 330
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
     steps:
@@ -322,6 +327,7 @@ jobs:
         distribution: ['liberica']
         java: ['17', '21']
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 270
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
     steps:
