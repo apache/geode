@@ -169,6 +169,10 @@ public class ClassPathLoader {
     return classPathService.forName(name);
   }
 
+  public Class<?> forName(String name, boolean initialize) throws ClassNotFoundException {
+    return classPathService.forName(name, initialize);
+  }
+
   public Class<?> getProxyClass(Class<?>... classObjs) {
     return classPathService.getProxyClass(classObjs);
   }

@@ -480,7 +480,7 @@ public class StaticSerialization {
     if (typeCode == DSCODE.CLASS.toByte()) {
       String className = readString(in);
       className = processIncomingClassName(className);
-      return Class.forName(className);
+      return Class.forName(className, false, StaticSerialization.class.getClassLoader());
     } else {
       return StaticSerialization.decodePrimitiveClass(typeCode);
     }

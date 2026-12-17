@@ -16,6 +16,7 @@ package org.apache.geode.pdx.internal;
 
 import java.io.DataOutput;
 import java.io.IOException;
+import java.io.InvalidClassException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -78,8 +79,9 @@ public class PdxInstanceEnum implements InternalPdxInstance, ComparableEnum {
     @SuppressWarnings("rawtypes")
     Class c;
     try {
-      c = InternalDataSerializer.getCachedClass(className);
-    } catch (ClassNotFoundException ex) {
+      c = InternalDataSerializer.getCachedClass(className, false);
+      InternalDataSerializer.validateClass(c);
+    } catch (ClassNotFoundException | InvalidClassException ex) {
       throw new PdxSerializationException(
           String.format("Could not create an instance of a class %s",
               className),
