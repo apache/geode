@@ -24,6 +24,7 @@ import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.Path;
 import java.text.MessageFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -193,12 +194,20 @@ public class ManagementUtils {
       throw new UnsupportedOperationException(
           "Couldn't create required directory structure for " + parentDirPath);
     }
+
+    Path stagingPath = parentDir.getCanonicalFile().toPath();
+
     for (int i = 0; i < fileData.length; i++) {
       byte[] bytes = ArrayUtils.toPrimitive(fileData[i]);
       if (i % 2 == 0) {
         // Expect file name as bytes at even index
         String fileName = new String(bytes);
         file = new File(parentDir, fileName);
+        // Resolve the file within the staging directory.
+        Path filePath = file.getCanonicalFile().toPath();
+        if (!filePath.startsWith(stagingPath) || filePath.equals(stagingPath)) {
+          throw new IOException("Invalid file name: " + fileName);
+        }
         fos = new FileOutputStream(file);
       } else {
         // Expect file contents as bytes at odd index
