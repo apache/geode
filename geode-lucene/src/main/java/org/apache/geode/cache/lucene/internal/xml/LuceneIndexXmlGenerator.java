@@ -16,12 +16,15 @@
 package org.apache.geode.cache.lucene.internal.xml;
 
 import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.ANALYZER;
+import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.DIMENSION;
 import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.FIELD;
 import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.INDEX;
 import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.NAME;
 import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.NAMESPACE;
 import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.PREFIX;
 import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.SERIALIZER;
+import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.SIMILARITY;
+import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.VECTOR_FIELD;
 
 import org.apache.lucene.analysis.Analyzer;
 import org.xml.sax.ContentHandler;
@@ -30,6 +33,7 @@ import org.xml.sax.helpers.AttributesImpl;
 
 import org.apache.geode.cache.Region;
 import org.apache.geode.cache.lucene.LuceneSerializer;
+import org.apache.geode.cache.lucene.VectorIndexMetadata;
 import org.apache.geode.internal.cache.xmlcache.CacheXmlGenerator;
 import org.apache.geode.internal.cache.xmlcache.XmlGenerator;
 import org.apache.geode.internal.cache.xmlcache.XmlGeneratorUtils;
@@ -66,6 +70,16 @@ public class LuceneIndexXmlGenerator implements XmlGenerator<Region<?, ?>> {
         XmlGeneratorUtils.addAttribute(fieldAttr, ANALYZER, analyzer.getClass().getName());
       }
       XmlGeneratorUtils.emptyElement(handler, PREFIX, FIELD, fieldAttr);
+    }
+
+    for (VectorIndexMetadata metadata : index.getVectorFields().values()) {
+      AttributesImpl vectorAttr = new AttributesImpl();
+      XmlGeneratorUtils.addAttribute(vectorAttr, NAME, metadata.getFieldName());
+      XmlGeneratorUtils.addAttribute(vectorAttr, DIMENSION,
+          Integer.toString(metadata.getDimension()));
+      XmlGeneratorUtils.addAttribute(vectorAttr, SIMILARITY,
+          metadata.getSimilarityFunction().name());
+      XmlGeneratorUtils.emptyElement(handler, PREFIX, VECTOR_FIELD, vectorAttr);
     }
 
     LuceneSerializer serializer = index.getLuceneSerializer();
