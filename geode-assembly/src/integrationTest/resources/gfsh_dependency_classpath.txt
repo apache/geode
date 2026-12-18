@@ -28,9 +28,9 @@ jackson-core-2.21.8.jar
 jackson-datatype-jdk8-2.21.8.jar
 jackson-databind-2.21.8.jar
 swagger-annotations-2.2.22.jar
-jaxb-runtime-4.0.2.jar
-jaxb-core-4.0.2.jar
-jakarta.xml.bind-api-4.0.2.jar
+jaxb-runtime-4.0.10.jar
+jaxb-core-4.0.10.jar
+jakarta.xml.bind-api-4.0.6.jar
 jopt-simple-5.0.4.jar
 log4j-slf4j-impl-2.25.5.jar
 log4j-core-2.25.5.jar
@@ -52,8 +52,8 @@ spring-context-6.1.21.jar
 spring-beans-6.1.21.jar
 spring-expression-6.1.21.jar
 spring-core-6.1.21.jar
-angus-activation-2.0.0.jar
-jakarta.activation-api-2.1.3.jar
+angus-activation-2.0.3.jar
+jakarta.activation-api-2.1.4.jar
 lucene-analysis-phonetic-9.12.3.jar
 lucene-analysis-common-9.12.3.jar
 lucene-queryparser-9.12.3.jar
@@ -64,7 +64,7 @@ httpcore5-h2-5.4.3.jar
 httpcore5-5.4.3.jar
 HikariCP-4.0.3.jar
 antlr-2.7.7.jar
-istack-commons-runtime-4.1.1.jar
+istack-commons-runtime-4.2.1.jar
 commons-validator-1.7.jar
 shiro-core-3.0.2.jar
 shiro-config-ogdl-3.0.2.jar
@@ -132,7 +132,7 @@ jline-terminal-3.30.17.jar
 jline-terminal-jni-3.30.17.jar
 jline-terminal-ffm-3.30.17.jar
 ST4-4.3.3.jar
-txw2-4.0.2.jar
+txw2-4.0.10.jar
 asm-commons-9.11.1.jar
 asm-tree-9.11.1.jar
 asm-9.11.1.jar
