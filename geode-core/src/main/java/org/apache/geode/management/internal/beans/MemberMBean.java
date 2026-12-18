@@ -434,10 +434,10 @@ public class MemberMBean extends NotificationBroadcasterSupport implements Membe
    */
   public String processCommand(String commandString, Map<String, String> env, Byte[][] binaryData) {
     // save the binaryData into stagedFile first, and then call the new api
-    File tempDir = FileUtils.getTempDirectory();
-    List<String> filePaths = null;
+    File tempDir = null;
     try {
-      filePaths = ManagementUtils.bytesToFiles(binaryData, tempDir.getAbsolutePath());
+      tempDir = FileUploader.createSecuredTempDirectory("geode-staged-").toFile();
+      List<String> filePaths = ManagementUtils.bytesToFiles(binaryData, tempDir.getAbsolutePath());
       return bridge.processCommand(commandString, env, filePaths);
     } catch (IOException e) {
       throw new RuntimeException(e.getMessage(), e);
