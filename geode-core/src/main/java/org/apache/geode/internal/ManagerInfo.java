@@ -122,11 +122,9 @@ public class ManagerInfo implements DataSerializable {
       InetAddress bindAddress) {
     ManagerInfo info = new ManagerInfo(pid, status, port, bindAddress);
     File infoFile = getManagerInfoFile(directory, true);
-    try {
-      FileOutputStream ostream = new FileOutputStream(infoFile);
+    try (FileOutputStream ostream = new FileOutputStream(infoFile)) {
       DataOutputStream dos = new DataOutputStream(ostream);
       DataSerializer.writeObject(info, dos);
-      ostream.close();
     } catch (IOException io) {
       throw new GemFireIOException(
           String.format("Could not write file %s.", infoFile), io);
@@ -206,8 +204,7 @@ public class ManagerInfo implements DataSerializable {
       throw new UnstartedSystemException(String.format("The info file %s does not exist.",
           infoFile.getPath()));
     }
-    try {
-      FileInputStream fis = new FileInputStream(infoFile);
+    try (FileInputStream fis = new FileInputStream(infoFile)) {
       if (fis.available() == 0) {
         throw new GemFireIOException(
             String.format(
@@ -217,7 +214,6 @@ public class ManagerInfo implements DataSerializable {
       }
       DataInputStream dis = new DataInputStream(fis);
       ManagerInfo result = DataSerializer.readObject(dis);
-      fis.close();
       return result;
     } catch (IOException io) {
       throw new GemFireIOException(
@@ -418,3 +414,4 @@ public class ManagerInfo implements DataSerializable {
     }
   }
 }
+
