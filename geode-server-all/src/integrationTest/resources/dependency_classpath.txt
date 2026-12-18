@@ -30,9 +30,9 @@ httpcore5-h2-5.4.3.jar
 httpcore5-5.4.3.jar
 HikariCP-4.0.3.jar
 commons-lang3-3.18.0.jar
-jaxb-runtime-4.0.2.jar
-jaxb-core-4.0.2.jar
-jakarta.xml.bind-api-4.0.2.jar
+jaxb-runtime-4.0.10.jar
+jaxb-core-4.0.10.jar
+jakarta.xml.bind-api-4.0.6.jar
 log4j-slf4j-impl-2.25.5.jar
 log4j-core-2.25.5.jar
 log4j-jcl-2.25.5.jar
@@ -66,9 +66,9 @@ jna-5.11.0.jar
 jopt-simple-5.0.4.jar
 classgraph-4.8.201.jar
 spring-aop-6.1.21.jar
-angus-activation-2.0.0.jar
-jakarta.activation-api-2.1.3.jar
-istack-commons-runtime-4.1.1.jar
+angus-activation-2.0.3.jar
+jakarta.activation-api-2.1.4.jar
+istack-commons-runtime-4.2.1.jar
 spring-web-6.1.21.jar
 spring-shell-table-3.3.3.jar
 spring-messaging-6.1.21.jar
@@ -126,7 +126,7 @@ spring-jcl-6.1.21.jar
 asm-commons-9.11.1.jar
 asm-tree-9.11.1.jar
 asm-9.11.1.jar
-txw2-4.0.2.jar
+txw2-4.0.10.jar
 reactor-core-3.8.7.jar
 jline-console-3.30.17.jar
 jline-builtins-3.30.17.jar
