@@ -16,9 +16,7 @@ package org.apache.geode.distributed.internal.membership.gms.locator;
 
 
 import java.io.IOException;
-import java.net.ConnectException;
 import java.net.InetAddress;
-import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketAddress;
 import java.net.UnknownHostException;
@@ -39,7 +37,6 @@ import org.apache.geode.distributed.internal.membership.api.MembershipLocatorSta
 import org.apache.geode.distributed.internal.membership.gms.GMSMembership;
 import org.apache.geode.distributed.internal.membership.gms.Services;
 import org.apache.geode.distributed.internal.tcpserver.HostAddress;
-import org.apache.geode.distributed.internal.tcpserver.HostAndPort;
 import org.apache.geode.distributed.internal.tcpserver.ProtocolChecker;
 import org.apache.geode.distributed.internal.tcpserver.TcpClient;
 import org.apache.geode.distributed.internal.tcpserver.TcpHandler;
@@ -183,12 +180,9 @@ public class MembershipLocatorImpl<ID extends MemberIdentifier> implements Membe
     if (isAlive()) {
       logger.info("Stopping {}", this);
       try {
-        locatorClient
-            .stop(
-                new HostAndPort(((InetSocketAddress) getSocketAddress()).getHostString(),
-                    getPort()));
-      } catch (ConnectException ignore) {
-        // must not be running
+        server.stop();
+      } catch (IOException e) {
+        logger.warn("Exception while stopping {}", this, e);
       }
 
       boolean interrupted = Thread.interrupted();

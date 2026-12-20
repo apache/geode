@@ -79,17 +79,13 @@ import org.apache.geode.distributed.internal.DistributionConfigImpl;
 import org.apache.geode.distributed.internal.HighPriorityAckedMessage;
 import org.apache.geode.distributed.internal.InternalDistributedSystem;
 import org.apache.geode.distributed.internal.membership.InternalDistributedMember;
-import org.apache.geode.distributed.internal.tcpserver.HostAndPort;
-import org.apache.geode.distributed.internal.tcpserver.TcpClient;
-import org.apache.geode.distributed.internal.tcpserver.TcpSocketFactory;
 import org.apache.geode.internal.admin.remote.TailLogResponse;
 import org.apache.geode.internal.cache.DiskStoreImpl;
 import org.apache.geode.internal.cache.backup.BackupOperation;
 import org.apache.geode.internal.logging.DateFormatter;
 import org.apache.geode.internal.logging.MergeLogFiles;
 import org.apache.geode.internal.net.SocketCreator;
-import org.apache.geode.internal.net.SocketCreatorFactory;
-import org.apache.geode.internal.security.SecurableCommunicationChannel;
+import org.apache.geode.internal.process.ProcessType;
 import org.apache.geode.internal.statistics.StatArchiveReader;
 import org.apache.geode.internal.statistics.StatArchiveReader.ResourceInst;
 import org.apache.geode.internal.statistics.StatArchiveReader.StatValue;
@@ -261,25 +257,10 @@ public class SystemAdmin {
   }
 
   @SuppressWarnings("hiding")
-  public void locatorStop(File directory, String portOption, String addressOption,
-      Properties propertyOption) throws InterruptedException {
+  public void locatorStop(File directory, Properties propertyOption)
+      throws InterruptedException {
     if (Thread.interrupted()) {
       throw new InterruptedException();
-    }
-    InetAddress addr = null; // fix for bug 30810
-    if (addressOption == null) {
-      addressOption = "";
-    }
-    addressOption = addressOption.trim();
-    if (!addressOption.equals("")) {
-      // make sure its a valid ip address
-      try {
-        addr = InetAddress.getByName(addressOption);
-      } catch (UnknownHostException ex) {
-        throw new IllegalArgumentException(
-            String.format("-address value was not a known IP address: %s",
-                ex));
-      }
     }
 
     if (propertyOption != null) {
@@ -288,28 +269,14 @@ public class SystemAdmin {
         System.setProperty(key, propertyOption.getProperty(key));
       }
     }
-    int port = DistributionLocator.parsePort(portOption);
-    int pid = 0;
     try {
-      ManagerInfo info = ManagerInfo.loadLocatorInfo(directory);
-      pid = info.getManagerProcessId();
-      if (portOption == null || portOption.trim().length() == 0) {
-        port = info.getManagerPort();
-      }
-      if (addr == null) {
-        addr = info.getManagerAddress();
-      }
+      ManagerInfo.loadLocatorInfo(directory);
 
+      File stopRequestFile = new File(directory, ProcessType.LOCATOR.getStopRequestFileName());
       try {
-        new TcpClient(SocketCreatorFactory
-            .getSocketCreatorForComponent(SecurableCommunicationChannel.LOCATOR),
-            InternalDataSerializer.getDSFIDSerializer().getObjectSerializer(),
-            InternalDataSerializer.getDSFIDSerializer().getObjectDeserializer(),
-            TcpSocketFactory.DEFAULT)
-                .stop(new HostAndPort(addr.getHostName(), port));
-      } catch (java.net.ConnectException ce) {
-        System.out.println(
-            "Unable to connect to Locator process. Possible causes are that an incorrect bind address/port combination was specified to the stop-locator command or the process is unresponsive.");
+        stopRequestFile.createNewFile();
+      } catch (IOException e) {
+        System.out.println("Unable to write " + stopRequestFile + ": " + e.getMessage());
         return;
       }
       // wait for the locator process to go away
@@ -1514,9 +1481,6 @@ public class SystemAdmin {
             + "The '-X' option can be used to set vendor-specific VM options and is usually used to increase the size of the locator VM when using multicast.");
     helpMap.put("stop-locator",
         "Stops a locator.\n"
-            + "The '-port=' option specifies the port the locator is listening on. It defaults to "
-            + DistributionLocator.DEFAULT_LOCATOR_PORT + ".\n"
-            + "The '-address=' option specifies the address the locator is listening on. It defaults to the local host's address.\n"
             + "The '-dir=' option can be used to specify the directory the locator is running in.");
     helpMap.put("status-locator",
         "Prints the status of a locator. The status string will one of the following: "
@@ -1666,7 +1630,7 @@ public class SystemAdmin {
     usageMap.put(START_LOCATOR,
         "start-locator [-port=<port>] [-address=<ipAddr>] [-dir=<locatorDir>] [-properties=<gemfire.properties>] [-peer=<true|false>] [-server=<true|false>] [-hostname-for-clients=<ipAddr>] [-D<system.property>=<value>] [-X<vm-setting>]");
     usageMap.put("stop-locator",
-        "stop-locator [-port=<port>] [-address=<ipAddr>] [-dir=<locatorDir>]");
+        "stop-locator [-dir=<locatorDir>]");
     usageMap.put("status-locator", "status-locator [-dir=<locatorDir>]");
     usageMap.put("info-locator", "info-locator [-dir=<locatorDir>]");
     usageMap.put("tail-locator-log", "tail-locator-log [-dir=<locatorDir>]");
@@ -1776,7 +1740,7 @@ public class SystemAdmin {
         "-persample", "-prunezeros", "-archive=", "-starttime=", "-endtime="});
     optionsMap.put(START_LOCATOR, new String[] {"-port=", "-dir=", "-address=", "-properties=",
         "-D", "-X", "-peer=", "-server=", "-hostname-for-clients="});
-    optionsMap.put("stop-locator", new String[] {"-port=", "-dir=", "-address=", "-D"});
+    optionsMap.put("stop-locator", new String[] {"-dir=", "-D"});
     optionsMap.put("status-locator", new String[] {"-dir=", "-D"});
     optionsMap.put("info-locator", new String[] {"-dir=", "-D"});
     optionsMap.put("tail-locator-log", new String[] {"-dir=", "-D"});
@@ -2136,7 +2100,7 @@ public class SystemAdmin {
               join(cmdLine)));
           usage(cmd);
         }
-        locatorStop(sysDir, portOption, addressOption, propertyOption);
+        locatorStop(sysDir, propertyOption);
         if (!quiet) {
           System.out
               .println("Locator stop complete.");
