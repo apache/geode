@@ -27,10 +27,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
-import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -71,7 +69,6 @@ import org.apache.geode.distributed.internal.tcpserver.HostAndPort;
 import org.apache.geode.distributed.internal.tcpserver.TcpClient;
 import org.apache.geode.distributed.internal.tcpserver.TcpHandler;
 import org.apache.geode.distributed.internal.tcpserver.TcpServer;
-import org.apache.geode.distributed.internal.tcpserver.TcpSocketFactory;
 import org.apache.geode.internal.AvailablePortHelper;
 import org.apache.geode.internal.InternalDataSerializer;
 import org.apache.geode.internal.cache.PoolStats;
@@ -134,8 +131,8 @@ public class AutoConnectionSourceImplIntegrationTest {
     try {
       if (server != null && server.isAlive()) {
         try {
-          issueStopRequest(port);
-        } catch (ConnectException ignore) {
+          server.stop();
+        } catch (IOException ignore) {
           // must not be running
         }
         server.join(60 * 1000);
@@ -149,16 +146,6 @@ public class AutoConnectionSourceImplIntegrationTest {
     } catch (Exception e) {
       // do nothing
     }
-  }
-
-  private void issueStopRequest(final int port)
-      throws ConnectException, UnknownHostException {
-    new TcpClient(SocketCreatorFactory
-        .getSocketCreatorForComponent(SecurableCommunicationChannel.LOCATOR),
-        InternalDataSerializer.getDSFIDSerializer().getObjectSerializer(),
-        InternalDataSerializer.getDSFIDSerializer().getObjectDeserializer(),
-        TcpSocketFactory.DEFAULT)
-            .stop(new HostAndPort(InetAddress.getLocalHost().getHostName(), port));
   }
 
   /**
@@ -306,8 +293,8 @@ public class AutoConnectionSourceImplIntegrationTest {
       handler.nextLocatorListResponse = new LocatorListResponse(locators, false);
       await().until(() -> !source.getOnlineLocators().isEmpty());
       try {
-        issueStopRequest(port);
-      } catch (ConnectException ignore) {
+        server.stop();
+      } catch (IOException ignore) {
         // must not be running
       }
       server.join(1000);
@@ -317,8 +304,8 @@ public class AutoConnectionSourceImplIntegrationTest {
       assertThat(source.findServer(null)).isEqualTo(server1);
     } finally {
       try {
-        issueStopRequest(secondPort);
-      } catch (ConnectException ignore) {
+        server2.stop();
+      } catch (IOException ignore) {
         // must not be running
       }
       server.join(60 * 1000);
@@ -340,8 +327,8 @@ public class AutoConnectionSourceImplIntegrationTest {
       await().until(() -> source.getOnlineLocators().size() == 1);
     } finally {
       try {
-        issueStopRequest(port);
-      } catch (ConnectException ignore) {
+        server.stop();
+      } catch (IOException ignore) {
         // must not be running
       }
       server.join(60 * 1000);
