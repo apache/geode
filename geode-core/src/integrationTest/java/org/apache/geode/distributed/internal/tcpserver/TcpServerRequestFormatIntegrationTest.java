@@ -108,14 +108,7 @@ public class TcpServerRequestFormatIntegrationTest {
   @After
   public void tearDown() throws Exception {
     if (server != null) {
-      TcpClient tcpClient = new TcpClient(new TcpSocketCreatorImpl(),
-          serializer.getObjectSerializer(),
-          serializer.getObjectDeserializer(), TcpSocketFactory.DEFAULT);
-      try {
-        tcpClient.stop(new HostAndPort(localhost.getHostAddress(), port));
-      } catch (Exception ignore) {
-        // best-effort stop
-      }
+      server.stop();
       server.join(TIMEOUT);
     }
   }

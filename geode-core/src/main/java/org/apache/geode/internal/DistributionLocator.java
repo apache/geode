@@ -18,6 +18,7 @@ package org.apache.geode.internal;
 import java.io.File;
 import java.io.IOException;
 import java.net.InetAddress;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.logging.log4j.Logger;
 
@@ -26,6 +27,8 @@ import org.apache.geode.annotations.internal.MakeNotStatic;
 import org.apache.geode.distributed.internal.InternalDistributedSystem;
 import org.apache.geode.distributed.internal.InternalLocator;
 import org.apache.geode.distributed.internal.tcpserver.HostAddress;
+import org.apache.geode.internal.process.ControlFileWatchdog;
+import org.apache.geode.internal.process.ProcessType;
 import org.apache.geode.logging.internal.executors.LoggingThread;
 import org.apache.geode.logging.internal.log4j.api.LogService;
 import org.apache.geode.util.internal.GeodeGlossary;
@@ -149,7 +152,20 @@ public class DistributionLocator {
         InternalLocator locator = InternalLocator.startLocator(port, new File(DEFAULT_LOG_FILE),
             null, null, hostAddress, true, null, hostnameForClients);
         ManagerInfo.setLocatorStarted(directory, port, address);
-        locator.waitToStop();
+        AtomicBoolean stopRequested = new AtomicBoolean();
+        ControlFileWatchdog stopRequestWatchdog = new ControlFileWatchdog(directory,
+            ProcessType.LOCATOR.getStopRequestFileName(), () -> {
+              stopRequested.set(true);
+              locator.stop();
+            }, true);
+        stopRequestWatchdog.start();
+        try {
+          locator.waitToStop();
+        } finally {
+          if (!stopRequested.get()) {
+            stopRequestWatchdog.stop();
+          }
+        }
       } finally {
         shutdown(port, address);
       }
