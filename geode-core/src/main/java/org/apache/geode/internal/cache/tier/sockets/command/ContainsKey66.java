@@ -76,7 +76,7 @@ public class ContainsKey66 extends BaseCommand {
     mode = ContainsKeyOp.MODE.values()[(clientMessage.getPart(2).getInt())];
     regionName = regionNamePart.getCachedString();
     try {
-      key = keyPart.getStringOrObject();
+      key = readKey(keyPart, securityService, Resource.DATA, Operation.READ, regionName);
     } catch (Exception e) {
       writeException(clientMessage, e, false, serverConnection);
       serverConnection.setAsTrue(RESPONDED);
@@ -112,14 +112,6 @@ public class ContainsKey66 extends BaseCommand {
       String reason =
           "was not found during containsKey request";
       writeRegionDestroyedEx(clientMessage, regionName, reason, serverConnection);
-      serverConnection.setAsTrue(RESPONDED);
-      return;
-    }
-
-    try {
-      securityService.authorize(Resource.DATA, Operation.READ, regionName, key);
-    } catch (NotAuthorizedException ex) {
-      writeException(clientMessage, ex, false, serverConnection);
       serverConnection.setAsTrue(RESPONDED);
       return;
     }

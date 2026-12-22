@@ -126,6 +126,8 @@ public class PutAll80 extends BaseCommand {
         return;
       }
 
+      securityService.authorize(Resource.DATA, Operation.WRITE, regionName);
+
       final int BASE_PART_COUNT = getBasePartCount();
 
       // part 1: eventID
@@ -245,8 +247,6 @@ public class PutAll80 extends BaseCommand {
         int timeout = clientMessage.getPart(BASE_PART_COUNT + 2 * numberOfKeys).getInt();
         serverConnection.setRequestSpecificTimeout(timeout);
       }
-
-      securityService.authorize(Resource.DATA, Operation.WRITE, regionName);
 
       AuthorizeRequest authzRequest = serverConnection.getAuthzRequest();
       if (authzRequest != null) {
