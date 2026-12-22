@@ -107,6 +107,8 @@ public class RemoveAll extends BaseCommand {
         return;
       }
 
+      securityService.authorize(Resource.DATA, Operation.WRITE, regionName);
+
       // part 1: eventID
       Part eventPart = clientMessage.getPart(1);
       ByteBuffer eventIdPartsBuffer = ByteBuffer.wrap(eventPart.getSerializedForm());
@@ -186,8 +188,6 @@ public class RemoveAll extends BaseCommand {
         int timeout = clientMessage.getPart(5 + numberOfKeys).getInt();
         serverConnection.setRequestSpecificTimeout(timeout);
       }
-
-      securityService.authorize(Resource.DATA, Operation.WRITE, regionName);
 
       AuthorizeRequest authzRequest = serverConnection.getAuthzRequest();
       if (authzRequest != null) {

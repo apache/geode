@@ -76,6 +76,16 @@ public class Get70 extends BaseCommand {
     final int parts = clientMessage.getNumberOfParts();
     final Part regionNamePart = clientMessage.getPart(0);
     final Part keyPart = clientMessage.getPart(1);
+    final String regionName = regionNamePart.getCachedString();
+    final Object key;
+    try {
+      key = readKey(keyPart, securityService, Resource.DATA, Operation.READ, regionName);
+    } catch (Exception e) {
+      writeException(clientMessage, e, false, serverConnection);
+      // responded = true;
+      serverConnection.setAsTrue(RESPONDED);
+      return;
+    }
     // valuePart = null; (redundant assignment)
     Object callbackArg = null;
     if (parts > 2) {
@@ -88,16 +98,6 @@ public class Get70 extends BaseCommand {
         serverConnection.setAsTrue(RESPONDED);
         return;
       }
-    }
-    final String regionName = regionNamePart.getCachedString();
-    final Object key;
-    try {
-      key = keyPart.getStringOrObject();
-    } catch (Exception e) {
-      writeException(clientMessage, e, false, serverConnection);
-      // responded = true;
-      serverConnection.setAsTrue(RESPONDED);
-      return;
     }
     if (logger.isDebugEnabled()) {
       logger.debug("{}: Received 7.0 get request ({} bytes) from {} for region {} key {} txId {}",
@@ -132,9 +132,6 @@ public class Get70 extends BaseCommand {
 
     GetOperationContext getContext = null;
     try {
-      // for integrated security
-      securityService.authorize(Resource.DATA, Operation.READ, regionName, key);
-
       AuthorizeRequest authzRequest = serverConnection.getAuthzRequest();
       if (authzRequest != null) {
         getContext = authzRequest.getAuthorize(regionName, key, callbackArg);

@@ -86,6 +86,8 @@ import org.apache.geode.internal.serialization.DSCODE;
 import org.apache.geode.internal.serialization.DataSerializableFixedID;
 import org.apache.geode.logging.internal.log4j.api.LogService;
 import org.apache.geode.security.GemFireSecurityException;
+import org.apache.geode.security.ResourcePermission;
+import org.apache.geode.security.ResourcePermission.Resource;
 import org.apache.geode.util.internal.GeodeGlossary;
 
 public abstract class BaseCommand implements Command {
@@ -876,6 +878,33 @@ public abstract class BaseCommand implements Command {
       handleThrowable(null, servConn, e);
     }
     return requestMsg;
+  }
+
+  /**
+   * Reads the key of a region operation.
+   *
+   * @param keyPart the message part holding the key
+   * @param resource the resource the operation applies to
+   * @param operation the operation performed on the key
+   * @param regionName the name of the region holding the key
+   * @return the key, or {@code null} if the part holds no key
+   */
+  protected static @Nullable Object readKey(final @NotNull Part keyPart,
+      final @NotNull SecurityService securityService, final @NotNull Resource resource,
+      final @NotNull ResourcePermission.Operation operation, final @Nullable String regionName)
+      throws IOException, ClassNotFoundException {
+    final boolean isObject = keyPart.isObject();
+    Object key = isObject ? null : keyPart.getStringOrObject();
+    if (key == null) {
+      securityService.authorize(resource, operation, regionName);
+      if (isObject) {
+        key = keyPart.getStringOrObject();
+      }
+    }
+    if (key != null) {
+      securityService.authorize(resource, operation, regionName, key);
+    }
+    return key;
   }
 
   /**
