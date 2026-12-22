@@ -56,17 +56,22 @@ public class UnregisterInterest extends BaseCommand {
     final InterestType interestType = InterestType.valueOf(clientMessage.getPart(1).getInt());
     final Part keyPart = clientMessage.getPart(2);
     final Part isClosingPart = clientMessage.getPart(3);
-    final byte[] isClosingPartBytes = (byte[]) isClosingPart.getObject();
-    final boolean isClosing = isClosingPartBytes[0] == 0x01;
     final String regionName = regionNamePart.getCachedString();
     Object key;
     try {
-      key = keyPart.getStringOrObject();
+      if (interestType == InterestType.REGULAR_EXPRESSION) {
+        securityService.authorize(Resource.DATA, Operation.READ, regionName);
+        key = keyPart.getStringOrObject();
+      } else {
+        key = readKey(keyPart, securityService, Resource.DATA, Operation.READ, regionName);
+      }
     } catch (Exception e) {
       writeException(clientMessage, e, false, serverConnection);
       serverConnection.setAsTrue(RESPONDED);
       return;
     }
+    final byte[] isClosingPartBytes = (byte[]) isClosingPart.getObject();
+    final boolean isClosing = isClosingPartBytes[0] == 0x01;
     final boolean keepAlive;
     try {
       final Part keepAlivePart = clientMessage.getPart(4);
@@ -98,18 +103,6 @@ public class UnregisterInterest extends BaseCommand {
       logger.warn("{}: {}", serverConnection.getName(), errMessage);
       writeErrorResponse(clientMessage, MessageType.UNREGISTER_INTEREST_DATA_ERROR, errMessage,
           serverConnection);
-      serverConnection.setAsTrue(RESPONDED);
-      return;
-    }
-
-    try {
-      if (interestType == InterestType.REGULAR_EXPRESSION) {
-        securityService.authorize(Resource.DATA, Operation.READ, regionName);
-      } else {
-        securityService.authorize(Resource.DATA, Operation.READ, regionName, key);
-      }
-    } catch (NotAuthorizedException ex) {
-      writeException(clientMessage, ex, false, serverConnection);
       serverConnection.setAsTrue(RESPONDED);
       return;
     }
