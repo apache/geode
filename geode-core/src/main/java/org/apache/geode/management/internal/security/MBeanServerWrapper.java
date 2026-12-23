@@ -18,6 +18,7 @@ import java.io.ObjectInputStream;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.Function;
 
 import javax.management.Attribute;
 import javax.management.AttributeList;
@@ -40,6 +41,7 @@ import javax.management.ObjectInstance;
 import javax.management.ObjectName;
 import javax.management.OperationsException;
 import javax.management.Query;
+import javax.management.QueryEval;
 import javax.management.QueryExp;
 import javax.management.ReflectionException;
 import javax.management.loading.ClassLoaderRepository;
@@ -147,19 +149,42 @@ public class MBeanServerWrapper implements MBeanServerForwarder {
   @Override
   public Set<ObjectInstance> queryMBeans(ObjectName name, QueryExp query) {
     // We need to filter out the AccessControlMXBean so that the clients wouldn't see it
-    if (query != null) {
-      return mbs.queryMBeans(name, Query.and(query, notAccessControlMBean));
-    } else {
-      return mbs.queryMBeans(name, notAccessControlMBean);
-    }
+    return select(mbs.queryMBeans(name, notAccessControlMBean), query,
+        ObjectInstance::getObjectName);
   }
 
   @Override
   public Set<ObjectName> queryNames(ObjectName name, QueryExp query) {
-    if (query != null) {
-      return mbs.queryNames(name, Query.and(query, notAccessControlMBean));
-    } else {
-      return mbs.queryNames(name, notAccessControlMBean);
+    return select(mbs.queryNames(name, notAccessControlMBean), query, Function.identity());
+  }
+
+  /**
+   * Returns the candidates that match the query.
+   */
+  private <T> Set<T> select(Set<T> candidates, QueryExp query, Function<T, ObjectName> toName) {
+    if (query == null) {
+      return candidates;
+    }
+    MBeanServer previous = QueryEval.getMBeanServer();
+    query.setMBeanServer(this);
+    try {
+      Set<T> selected = new HashSet<>();
+      for (T candidate : candidates) {
+        if (matches(query, toName.apply(candidate))) {
+          selected.add(candidate);
+        }
+      }
+      return selected;
+    } finally {
+      query.setMBeanServer(previous);
+    }
+  }
+
+  private static boolean matches(QueryExp query, ObjectName name) {
+    try {
+      return query.apply(name);
+    } catch (Exception e) {
+      return false;
     }
   }
 
@@ -176,8 +201,7 @@ public class MBeanServerWrapper implements MBeanServerForwarder {
   @Override
   public Object getAttribute(ObjectName name, String attribute)
       throws MBeanException, InstanceNotFoundException, ReflectionException {
-    ResourcePermission ctx = getOperationContext(name, attribute, false);
-    securityService.authorize(ctx);
+    securityService.authorize(getAttributeContext(name, attribute, Operation.READ));
     Object result;
     try {
       result = mbs.getAttribute(name, attribute);
@@ -191,7 +215,7 @@ public class MBeanServerWrapper implements MBeanServerForwarder {
   public AttributeList getAttributes(ObjectName name, String[] attributes)
       throws InstanceNotFoundException, ReflectionException {
     AttributeList results;
-    checkAuthorization(name, attributes);
+    checkAuthorization(name, attributes, Operation.READ);
     try {
       results = mbs.getAttributes(name, attributes);
     } catch (Exception e) {
@@ -202,11 +226,11 @@ public class MBeanServerWrapper implements MBeanServerForwarder {
     return results;
   }
 
-  void checkAuthorization(ObjectName name, String[] attributes)
+  void checkAuthorization(ObjectName name, String[] attributes, Operation defaultOperation)
       throws InstanceNotFoundException, ReflectionException {
     Set<ResourcePermission> contextSet = new HashSet<>();
     for (String attribute : attributes) {
-      ResourcePermission ctx = getOperationContext(name, attribute, false);
+      ResourcePermission ctx = getAttributeContext(name, attribute, defaultOperation);
       if (ctx != null) {
         if (contextSet.add(ctx)) {
           securityService.authorize(ctx);
@@ -219,8 +243,7 @@ public class MBeanServerWrapper implements MBeanServerForwarder {
   public void setAttribute(ObjectName name, Attribute attribute)
       throws InstanceNotFoundException, AttributeNotFoundException, InvalidAttributeValueException,
       MBeanException, ReflectionException {
-    ResourcePermission ctx = getOperationContext(name, attribute.getName(), false);
-    securityService.authorize(ctx);
+    securityService.authorize(getAttributeContext(name, attribute.getName(), Operation.MANAGE));
     mbs.setAttribute(name, attribute);
   }
 
@@ -229,8 +252,8 @@ public class MBeanServerWrapper implements MBeanServerForwarder {
       throws InstanceNotFoundException, ReflectionException {
     // call setAttribute instead to use the authorization logic
     checkAuthorization(name,
-        (String[]) attributes.parallelStream().map(attribute -> ((Attribute) attribute).getName())
-            .toArray());
+        attributes.asList().stream().map(Attribute::getName).toArray(String[]::new),
+        Operation.MANAGE);
     try {
       mbs.setAttributes(name, attributes);
     } catch (Exception e) {
@@ -252,6 +275,16 @@ public class MBeanServerWrapper implements MBeanServerForwarder {
     securityService.authorize(ctx);
 
     return mbs.invoke(name, operationName, params, signature);
+  }
+
+  private ResourcePermission getAttributeContext(ObjectName name, String attribute,
+      Operation defaultOperation) throws InstanceNotFoundException, ReflectionException {
+    ResourcePermission ctx = getOperationContext(name, attribute, false);
+    if (ctx == null
+        && !ManagementConstants.OBJECTNAME__DEFAULTDOMAIN.equals(name.getDomain())) {
+      ctx = new ResourcePermission(Resource.CLUSTER, defaultOperation);
+    }
+    return ctx;
   }
 
   // TODO: cache this
@@ -366,36 +399,42 @@ public class MBeanServerWrapper implements MBeanServerForwarder {
 
   @Override
   public Object instantiate(String className) throws ReflectionException, MBeanException {
+    checkClusterManageResource();
     return mbs.instantiate(className);
   }
 
   @Override
   public Object instantiate(String className, ObjectName loaderName)
       throws ReflectionException, MBeanException, InstanceNotFoundException {
+    checkClusterManageResource();
     return mbs.instantiate(className, loaderName);
   }
 
   @Override
   public Object instantiate(String className, Object[] params, String[] signature)
       throws ReflectionException, MBeanException {
+    checkClusterManageResource();
     return mbs.instantiate(className, params, signature);
   }
 
   @Override
   public Object instantiate(String className, ObjectName loaderName, Object[] params,
       String[] signature) throws ReflectionException, MBeanException, InstanceNotFoundException {
+    checkClusterManageResource();
     return mbs.instantiate(className, params, signature);
   }
 
   @SuppressWarnings("deprecation")
   @Override
   public ObjectInputStream deserialize(ObjectName name, byte[] data) throws OperationsException {
+    checkClusterManageResource();
     return mbs.deserialize(name, data);
   }
 
   @Override
   public ObjectInputStream deserialize(String className, byte[] data)
       throws OperationsException, ReflectionException {
+    checkClusterManageResource();
     return mbs.deserialize(className, data);
   }
 
@@ -403,6 +442,7 @@ public class MBeanServerWrapper implements MBeanServerForwarder {
   @Override
   public ObjectInputStream deserialize(String className, ObjectName loaderName, byte[] data)
       throws OperationsException, ReflectionException {
+    checkClusterManageResource();
     return mbs.deserialize(className, loaderName, data);
   }
 
