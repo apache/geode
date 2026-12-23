@@ -65,11 +65,13 @@ public class AuthenticationExpiredWANDunitTest {
 
     locator = clusterStartupRule.startLocatorVM(0,
         l -> l.withSecurityManager(ExpirableSecurityManager.class)
+            .withCredential("test", "test")
             .withProperty(DISTRIBUTED_SYSTEM_ID, "1"));
 
     int locatorPort = locator.getPort();
     MemberVM remoteLocator = clusterStartupRule.startLocatorVM(1,
         l -> l.withSecurityManager(ExpirableSecurityManager.class)
+            .withCredential("test", "test")
             .withProperty(REMOTE_LOCATORS, "localhost[" + locatorPort + "]")
             .withProperty(DISTRIBUTED_SYSTEM_ID, "2"));
 
