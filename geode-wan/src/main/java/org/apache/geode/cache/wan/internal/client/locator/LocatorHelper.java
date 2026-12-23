@@ -18,20 +18,106 @@ package org.apache.geode.cache.wan.internal.client.locator;
 import static org.apache.geode.internal.lang.utils.JavaWorkarounds.computeIfAbsent;
 
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
 
+import org.apache.commons.lang3.StringUtils;
+import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.NotNull;
 
 import org.apache.geode.cache.client.internal.locator.wan.LocatorMembershipListener;
 import org.apache.geode.distributed.internal.DistributionConfig;
+import org.apache.geode.distributed.internal.InternalDistributedSystem;
+import org.apache.geode.distributed.internal.membership.adapter.auth.GMSAuthenticator;
 import org.apache.geode.internal.CopyOnWriteHashSet;
 import org.apache.geode.internal.admin.remote.DistributionLocatorId;
+import org.apache.geode.internal.cache.tier.sockets.Handshake;
+import org.apache.geode.internal.security.Credentials;
+import org.apache.geode.internal.security.SecurityService;
+import org.apache.geode.logging.internal.log4j.api.LogService;
+import org.apache.geode.security.GemFireSecurityException;
+import org.apache.geode.security.ResourcePermission.Operation;
+import org.apache.geode.security.ResourcePermission.Resource;
+import org.apache.geode.util.internal.GeodeGlossary;
 
 /**
  * This is a helper class which helps to add the locator information to the allLocatorInfoMap.
  */
 public class LocatorHelper {
+
+  private static final Logger logger = LogService.getLogger();
+
+  /**
+   * Returns the properties this member presents when it connects to a cluster, or {@code null} if
+   * it has none.
+   */
+  static Properties getMemberProperties(DistributionConfig config) {
+    final Properties securityProperties = config.getSecurityProps();
+    if (securityProperties == null) {
+      return null;
+    }
+    final String authInit = config.getSecurityPeerAuthInit();
+    if (StringUtils.isBlank(authInit)) {
+      return Credentials.getCredentials(securityProperties);
+    }
+    final InternalDistributedSystem system = InternalDistributedSystem.getConnectedInstance();
+    if (system == null) {
+      return null;
+    }
+    try {
+      return Handshake.getCredentials(authInit, securityProperties,
+          system.getDistributedMember(), true, system.getLogWriter(),
+          system.getSecurityLogWriter());
+    } catch (GemFireSecurityException e) {
+      logger.warn("Locator membership listener could not obtain member properties: {}",
+          e.getMessage());
+      return null;
+    }
+  }
+
+  /**
+   * When set to {@code true}, properties are optional in a locator exchange.
+   */
+  static final String EXCHANGE_PROPERTIES_OPTIONAL_PROPERTY =
+      GeodeGlossary.GEMFIRE_PREFIX + "WANLocator.EXCHANGE_PROPERTIES_OPTIONAL";
+
+  /**
+   * Returns whether a locator exchange that presents the given properties is accepted by this
+   * member's cluster.
+   *
+   * @param properties the properties presented, or {@code null} if none were
+   */
+  static boolean isAccepted(Properties properties, DistributionConfig config) {
+    if (properties == null && Boolean.getBoolean(EXCHANGE_PROPERTIES_OPTIONAL_PROPERTY)) {
+      return true;
+    }
+    final InternalDistributedSystem system = InternalDistributedSystem.getConnectedInstance();
+    if (system == null) {
+      return StringUtils.isBlank(config.getSecurityManager())
+          && StringUtils.isBlank(config.getSecurityPeerAuthenticator());
+    }
+    final SecurityService securityService = system.getSecurityService();
+    if (!securityService.isIntegratedSecurity()) {
+      return new GMSAuthenticator(system.getSecurityProperties(), securityService,
+          system.getSecurityLogWriter(), system.getLogWriter()).authenticate(null,
+              properties) == null;
+    }
+    if (properties == null) {
+      return false;
+    }
+    try {
+      securityService.login(properties);
+      try {
+        securityService.authorize(Resource.CLUSTER, Operation.MANAGE);
+      } finally {
+        securityService.logout();
+      }
+      return true;
+    } catch (GemFireSecurityException e) {
+      return false;
+    }
+  }
 
   /**
    * This method adds the given locator to allLocatorInfoMap. It also invokes a locatorListener to
