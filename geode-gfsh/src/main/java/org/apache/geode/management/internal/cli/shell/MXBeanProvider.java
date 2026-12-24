@@ -18,12 +18,9 @@ import static org.apache.commons.lang3.StringUtils.isBlank;
 import static org.apache.geode.internal.Assert.assertState;
 
 import java.io.IOException;
-import java.util.Set;
 
 import javax.management.MalformedObjectNameException;
 import javax.management.ObjectName;
-import javax.management.Query;
-import javax.management.QueryExp;
 
 import org.apache.geode.management.DistributedSystemMXBean;
 import org.apache.geode.management.MemberMXBean;
@@ -81,15 +78,18 @@ public class MXBeanProvider {
       // here in a conforming pattern
       final ObjectName objectName = ObjectName.getInstance(objectNamePattern);
 
-      final QueryExp query = Query.or(Query.eq(Query.attr("Name"), Query.value(member)),
-          Query.eq(Query.attr("Id"), Query.value(member)));
+      final OperationInvoker invoker = Gfsh.getCurrentInstance().getOperationInvoker();
 
-      final Set<ObjectName> memberObjectNames =
-          Gfsh.getCurrentInstance().getOperationInvoker().queryNames(objectName, query);
-
-      if (!memberObjectNames.isEmpty()) {
-        memberBean = Gfsh.getCurrentInstance().getOperationInvoker()
-            .getMBeanProxy(memberObjectNames.iterator().next(), MemberMXBean.class);
+      for (ObjectName memberObjectName : invoker.queryNames(objectName, null)) {
+        if (isBlank(serviceName) && memberObjectName.getKeyProperty("service") != null) {
+          continue;
+        }
+        final String resourceName = memberObjectName.getCanonicalName();
+        if (member.equals(invoker.getAttribute(resourceName, "Name"))
+            || member.equals(invoker.getAttribute(resourceName, "Id"))) {
+          memberBean = invoker.getMBeanProxy(memberObjectName, MemberMXBean.class);
+          break;
+        }
       }
     } catch (MalformedObjectNameException e) {
       Gfsh.getCurrentInstance().logSevere(e.getMessage(), e);
