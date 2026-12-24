@@ -53,15 +53,16 @@ public class LocatorHelper {
    * it has none.
    */
   static Properties getMemberProperties(DistributionConfig config) {
-    final Properties securityProperties = config.getSecurityProps();
+    final InternalDistributedSystem system = InternalDistributedSystem.getConnectedInstance();
+    final DistributionConfig memberConfig = system == null ? config : system.getConfig();
+    final Properties securityProperties = memberConfig.getSecurityProps();
     if (securityProperties == null) {
       return null;
     }
-    final String authInit = config.getSecurityPeerAuthInit();
+    final String authInit = memberConfig.getSecurityPeerAuthInit();
     if (StringUtils.isBlank(authInit)) {
       return Credentials.getCredentials(securityProperties);
     }
-    final InternalDistributedSystem system = InternalDistributedSystem.getConnectedInstance();
     if (system == null) {
       return null;
     }
