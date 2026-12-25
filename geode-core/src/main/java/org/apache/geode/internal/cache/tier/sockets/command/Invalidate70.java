@@ -77,6 +77,15 @@ public class Invalidate70 extends BaseCommand {
     regionNamePart = clientMessage.getPart(0);
     keyPart = clientMessage.getPart(1);
     eventPart = clientMessage.getPart(2);
+    regionName = regionNamePart.getCachedString();
+    try {
+      key = readKey(keyPart, securityService, ResourcePermission.Resource.DATA,
+          ResourcePermission.Operation.WRITE, regionName);
+    } catch (Exception e) {
+      writeException(clientMessage, e, false, serverConnection);
+      serverConnection.setAsTrue(RESPONDED);
+      return;
+    }
     // callbackArgPart = null; (redundant assignment)
     if (clientMessage.getNumberOfParts() > 3) {
       callbackArgPart = clientMessage.getPart(3);
@@ -87,14 +96,6 @@ public class Invalidate70 extends BaseCommand {
         serverConnection.setAsTrue(RESPONDED);
         return;
       }
-    }
-    regionName = regionNamePart.getCachedString();
-    try {
-      key = keyPart.getStringOrObject();
-    } catch (Exception e) {
-      writeException(clientMessage, e, false, serverConnection);
-      serverConnection.setAsTrue(RESPONDED);
-      return;
     }
     if (logger.isDebugEnabled()) {
       logger.debug(serverConnection.getName() + ": Received invalidate request ("
@@ -137,10 +138,6 @@ public class Invalidate70 extends BaseCommand {
     VersionTag tag = null;
 
     try {
-      // for integrated security
-      securityService.authorize(ResourcePermission.Resource.DATA,
-          ResourcePermission.Operation.WRITE, regionName, key);
-
       AuthorizeRequest authzRequest = serverConnection.getAuthzRequest();
       if (authzRequest != null) {
         InvalidateOperationContext invalidateContext =

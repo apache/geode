@@ -78,11 +78,26 @@ public class Put70 extends BaseCommand {
     int idx = 0;
 
     final Part regionNamePart = clientMessage.getPart(idx++);
+    final Part operationPart = clientMessage.getPart(idx++);
+    final int flags = clientMessage.getPart(idx++).getInt();
+    final boolean requireOldValue = ((flags & 0x01) == 0x01);
+    final boolean haveExpectedOldValue = ((flags & 0x02) == 0x02);
+    final Part expectedOldValuePart = haveExpectedOldValue ? clientMessage.getPart(idx++) : null;
+    final Part keyPart = clientMessage.getPart(idx++);
+
+    final String regionName = regionNamePart.getCachedString();
+    final Object key;
+    try {
+      key = readKey(keyPart, securityService, ResourcePermission.Resource.DATA,
+          ResourcePermission.Operation.WRITE, regionName);
+    } catch (Exception e) {
+      writeException(clientMessage, e, false, serverConnection);
+      serverConnection.setAsTrue(RESPONDED);
+      return;
+    }
 
     final Operation operation;
     try {
-      final Part operationPart = clientMessage.getPart(idx++);
-
       if (operationPart.isBytes()) {
         final byte[] bytes = operationPart.getSerializedForm();
         if (null == bytes || 0 == bytes.length) {
@@ -107,13 +122,10 @@ public class Put70 extends BaseCommand {
       return;
     }
 
-    final int flags = clientMessage.getPart(idx++).getInt();
-    final boolean requireOldValue = ((flags & 0x01) == 0x01);
-    final boolean haveExpectedOldValue = ((flags & 0x02) == 0x02);
     final Object expectedOldValue;
     if (haveExpectedOldValue) {
       try {
-        expectedOldValue = clientMessage.getPart(idx++).getObject();
+        expectedOldValue = expectedOldValuePart.getObject();
       } catch (ClassNotFoundException e) {
         writeException(clientMessage, e, false, serverConnection);
         serverConnection.setAsTrue(RESPONDED);
@@ -122,8 +134,6 @@ public class Put70 extends BaseCommand {
     } else {
       expectedOldValue = null;
     }
-
-    final Part keyPart = clientMessage.getPart(idx++);
 
     final boolean isDelta;
     try {
@@ -150,17 +160,6 @@ public class Put70 extends BaseCommand {
         return;
       }
     }
-
-    final Object key;
-    try {
-      key = keyPart.getStringOrObject();
-    } catch (Exception e) {
-      writeException(clientMessage, e, false, serverConnection);
-      serverConnection.setAsTrue(RESPONDED);
-      return;
-    }
-
-    final String regionName = regionNamePart.getCachedString();
 
     final boolean isDebugEnabled = logger.isDebugEnabled();
     if (isDebugEnabled) {
@@ -242,10 +241,6 @@ public class Put70 extends BaseCommand {
       boolean isObject = valuePart.isObject();
       boolean isMetaRegion = region.isUsedForMetaRegion();
       clientMessage.setMetaRegion(isMetaRegion);
-
-      securityService.authorize(ResourcePermission.Resource.DATA,
-          ResourcePermission.Operation.WRITE, regionName,
-          key);
 
       AuthorizeRequest authzRequest = null;
       if (!isMetaRegion) {

@@ -38,6 +38,7 @@ import org.apache.geode.internal.cache.tier.sockets.Part;
 import org.apache.geode.internal.cache.tier.sockets.ServerConnection;
 import org.apache.geode.internal.security.AuthorizeRequest;
 import org.apache.geode.internal.security.SecurityService;
+import org.apache.geode.security.NotAuthorizedException;
 import org.apache.geode.security.ResourcePermission.Operation;
 import org.apache.geode.security.ResourcePermission.Resource;
 
@@ -75,6 +76,13 @@ public class RegisterInterestList66 extends BaseCommand {
 
     regionNamePart = clientMessage.getPart(0);
     regionName = regionNamePart.getCachedString();
+    try {
+      securityService.authorize(Resource.DATA, Operation.READ, regionName);
+    } catch (NotAuthorizedException e) {
+      writeChunkedException(clientMessage, e, serverConnection);
+      serverConnection.setAsTrue(RESPONDED);
+      return;
+    }
 
     // Retrieve the InterestResultPolicy
     final InterestResultPolicy policy;
@@ -165,7 +173,6 @@ public class RegisterInterestList66 extends BaseCommand {
           new Object[] {serverConnection.getName(), regionName});
     }
     try {
-      securityService.authorize(Resource.DATA, Operation.READ, regionName);
       AuthorizeRequest authorizeRequest = serverConnection.getAuthzRequest();
       if (authorizeRequest != null) {
         if (!DynamicRegionFactory.regionIsDynamicRegionList(regionName)) {

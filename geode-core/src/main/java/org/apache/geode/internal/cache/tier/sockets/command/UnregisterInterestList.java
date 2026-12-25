@@ -61,6 +61,13 @@ public class UnregisterInterestList extends BaseCommand {
 
     regionNamePart = clientMessage.getPart(0);
     regionName = regionNamePart.getCachedString();
+    try {
+      securityService.authorize(Resource.DATA, Operation.READ, regionName);
+    } catch (NotAuthorizedException ex) {
+      writeException(clientMessage, ex, false, serverConnection);
+      serverConnection.setAsTrue(RESPONDED);
+      return;
+    }
 
     Part isClosingListPart = clientMessage.getPart(1);
     byte[] isClosingListPartBytes = (byte[]) isClosingListPart.getObject();
@@ -112,14 +119,6 @@ public class UnregisterInterestList extends BaseCommand {
       logger.warn("{}: {}", serverConnection.getName(), errMessage);
       writeErrorResponse(clientMessage, MessageType.UNREGISTER_INTEREST_DATA_ERROR, errMessage,
           serverConnection);
-      serverConnection.setAsTrue(RESPONDED);
-      return;
-    }
-
-    try {
-      securityService.authorize(Resource.DATA, Operation.READ, regionName);
-    } catch (NotAuthorizedException ex) {
-      writeException(clientMessage, ex, false, serverConnection);
       serverConnection.setAsTrue(RESPONDED);
       return;
     }

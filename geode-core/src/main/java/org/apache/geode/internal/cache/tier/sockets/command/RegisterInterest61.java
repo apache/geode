@@ -76,6 +76,25 @@ public class RegisterInterest61 extends BaseCommand {
 
     final InterestType interestType = InterestType.valueOf(clientMessage.getPart(1).getInt());
 
+    Object key;
+    try {
+      final Part keyPart = clientMessage.getPart(4);
+      if (interestType == InterestType.REGULAR_EXPRESSION) {
+        if (keyPart.isObject()) {
+          throw new IOException(
+              "The key part of a regular expression request is not in the expected form.");
+        }
+        securityService.authorize(Resource.DATA, Operation.READ, regionName);
+        key = keyPart.getStringOrObject();
+      } else {
+        key = readKey(keyPart, securityService, Resource.DATA, Operation.READ, regionName);
+      }
+    } catch (Exception e) {
+      writeChunkedException(clientMessage, e, serverConnection);
+      serverConnection.setAsTrue(RESPONDED);
+      return;
+    }
+
     final InterestResultPolicy policy;
     try {
       policy = readInterestResultPolicy(clientMessage.getPart(2));
@@ -104,20 +123,6 @@ public class RegisterInterest61 extends BaseCommand {
       // The second byte here is serializeValues
       regionDataPolicy = DataPolicy.fromOrdinal(regionDataPolicyPartBytes[0]);
       serializeValues = regionDataPolicyPartBytes[1] == (byte) 0x01;
-    } catch (Exception e) {
-      writeChunkedException(clientMessage, e, serverConnection);
-      serverConnection.setAsTrue(RESPONDED);
-      return;
-    }
-
-    Object key;
-    try {
-      final Part keyPart = clientMessage.getPart(4);
-      if (interestType == InterestType.REGULAR_EXPRESSION && keyPart.isObject()) {
-        throw new IOException(
-            "The key part of a regular expression request is not in the expected form.");
-      }
-      key = keyPart.getStringOrObject();
     } catch (Exception e) {
       writeChunkedException(clientMessage, e, serverConnection);
       serverConnection.setAsTrue(RESPONDED);
@@ -169,11 +174,6 @@ public class RegisterInterest61 extends BaseCommand {
     }
 
     try {
-      if (interestType == InterestType.REGULAR_EXPRESSION) {
-        securityService.authorize(Resource.DATA, Operation.READ, regionName);
-      } else {
-        securityService.authorize(Resource.DATA, Operation.READ, regionName, key);
-      }
       AuthorizeRequest authorizeRequest = serverConnection.getAuthzRequest();
       if (authorizeRequest != null) {
         if (!DynamicRegionFactory.regionIsDynamicRegionList(regionName)) {
