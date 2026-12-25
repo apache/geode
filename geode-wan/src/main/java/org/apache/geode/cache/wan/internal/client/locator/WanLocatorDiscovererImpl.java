@@ -80,7 +80,8 @@ public class WanLocatorDiscovererImpl implements WanLocatorDiscoverer {
           DistributionLocatorId.unmarshal(locatorsOnThisVM.nextToken());
       if (!locatorId.equals(localLocatorId)) {
         LocatorDiscovery localDiscovery =
-            new LocatorDiscovery(this, localLocatorId, request, locatorListener);
+            new LocatorDiscovery(this, localLocatorId, request, locatorListener,
+                () -> LocatorHelper.getMemberProperties(config));
         LocatorDiscovery.LocalLocatorDiscovery localLocatorDiscovery =
             localDiscovery.new LocalLocatorDiscovery();
         _executor.execute(localLocatorDiscovery);
@@ -102,7 +103,8 @@ public class WanLocatorDiscovererImpl implements WanLocatorDiscoverer {
         DistributionLocatorId remoteLocatorId =
             DistributionLocatorId.unmarshal(remoteLocators.nextToken());
         LocatorDiscovery localDiscovery =
-            new LocatorDiscovery(this, remoteLocatorId, request, locatorListener);
+            new LocatorDiscovery(this, remoteLocatorId, request, locatorListener,
+                () -> LocatorHelper.getMemberProperties(config));
         LocatorDiscovery.RemoteLocatorDiscovery remoteLocatorDiscovery =
             localDiscovery.new RemoteLocatorDiscovery();
         _executor.execute(remoteLocatorDiscovery);
