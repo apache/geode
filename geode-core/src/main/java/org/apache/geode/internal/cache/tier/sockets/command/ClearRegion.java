@@ -34,6 +34,7 @@ import org.apache.geode.internal.cache.tier.sockets.Part;
 import org.apache.geode.internal.cache.tier.sockets.ServerConnection;
 import org.apache.geode.internal.security.AuthorizeRequest;
 import org.apache.geode.internal.security.SecurityService;
+import org.apache.geode.security.NotAuthorizedException;
 import org.apache.geode.security.ResourcePermission.Operation;
 import org.apache.geode.security.ResourcePermission.Resource;
 
@@ -69,6 +70,14 @@ public class ClearRegion extends BaseCommand {
     // Retrieve the data from the message parts
     regionNamePart = clientMessage.getPart(0);
     eventPart = clientMessage.getPart(1);
+    regionName = regionNamePart.getCachedString();
+    try {
+      securityService.authorize(Resource.DATA, Operation.WRITE, regionName);
+    } catch (NotAuthorizedException e) {
+      writeException(clientMessage, e, false, serverConnection);
+      serverConnection.setAsTrue(RESPONDED);
+      return;
+    }
     // callbackArgPart = null; (redundant assignment)
     if (clientMessage.getNumberOfParts() > 2) {
       callbackArgPart = clientMessage.getPart(2);
@@ -80,7 +89,6 @@ public class ClearRegion extends BaseCommand {
         return;
       }
     }
-    regionName = regionNamePart.getCachedString();
     if (logger.isDebugEnabled()) {
       logger.debug(serverConnection.getName() + ": Received clear region request ("
           + clientMessage.getPayloadLength() + " bytes) from " + serverConnection.getSocketString()
@@ -116,8 +124,6 @@ public class ClearRegion extends BaseCommand {
 
     try {
       // Clear the region
-      securityService.authorize(Resource.DATA, Operation.WRITE, regionName);
-
       AuthorizeRequest authzRequest = serverConnection.getAuthzRequest();
       if (authzRequest != null) {
         RegionClearOperationContext clearContext =
