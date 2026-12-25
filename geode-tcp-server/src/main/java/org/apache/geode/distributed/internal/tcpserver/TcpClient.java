@@ -83,23 +83,6 @@ public class TcpClient {
   }
 
   /**
-   * Stops the TcpServer running on a given host and port
-   */
-  public void stop(HostAndPort hostAndPort) throws java.net.ConnectException {
-    try {
-      ShutdownRequest request = new ShutdownRequest();
-      requestToServer(hostAndPort, request, DEFAULT_REQUEST_TIMEOUT, true);
-    } catch (java.net.ConnectException ce) {
-      // must not be running, rethrow so the caller can handle.
-      // In most cases this Exception should be ignored.
-      throw ce;
-    } catch (Exception ex) {
-      logger.error(
-          "TcpClient.stop(): exception connecting to locator " + hostAndPort + ex);
-    }
-  }
-
-  /**
    * Contacts the Locator running on the given host, and port and gets information about it. Two
    * <code>String</code>s are returned: the first string is the working directory of the locator
    * and the second string is the product directory of the locator.
