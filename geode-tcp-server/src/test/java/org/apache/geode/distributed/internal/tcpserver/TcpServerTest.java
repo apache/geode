@@ -29,7 +29,6 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.EOFException;
 import java.io.IOException;
-import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.SocketException;
 import java.net.UnknownHostException;
@@ -110,7 +109,7 @@ public class TcpServerTest {
     assertTrue(requestedInfo.length > 1);
     assertThat(requestedInfo[0]).contains("geode-tcp-server");
 
-    stopServer(tcpClient);
+    stopServer();
   }
 
   private TcpClient createTcpClient() {
@@ -153,7 +152,7 @@ public class TcpServerTest {
       latch.countDown();
       delayedThread.join(TIMEOUT);
       assertFalse(delayedThread.isAlive()); // GemStoneAddition
-      stopServer(tcpClient);
+      stopServer();
     }
   }
 
@@ -187,15 +186,11 @@ public class TcpServerTest {
     assertThat(result).isNotNull();
     assertEquals(test.id, result.id);
 
-    stopServer(tcpClient);
+    stopServer();
   }
 
-  private void stopServer(final TcpClient tcpClient) throws InterruptedException {
-    try {
-      tcpClient.stop(new HostAndPort(localhost.getHostAddress(), port));
-    } catch (ConnectException ignore) {
-      // must not be running
-    }
+  private void stopServer() throws IOException, InterruptedException {
+    server.stop();
     server.join(TIMEOUT);
     assertFalse(server.isAlive());
   }

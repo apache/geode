@@ -34,7 +34,6 @@ import org.apache.geode.cache.client.internal.locator.QueueConnectionRequest;
 import org.apache.geode.distributed.internal.membership.gms.locator.FindCoordinatorRequest;
 import org.apache.geode.distributed.internal.membership.gms.locator.GetViewRequest;
 import org.apache.geode.distributed.internal.tcpserver.InfoRequest;
-import org.apache.geode.distributed.internal.tcpserver.ShutdownRequest;
 import org.apache.geode.distributed.internal.tcpserver.VersionRequest;
 import org.apache.geode.internal.InternalDataSerializer;
 import org.apache.geode.internal.admin.remote.DistributionLocatorId;
@@ -59,7 +58,6 @@ public class LocatorRequestDeserializer implements ObjectDeserializer {
   private static final Set<String> EXPECTED_REQUEST_CLASS_NAMES =
       Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
           InfoRequest.class.getName(),
-          ShutdownRequest.class.getName(),
           VersionRequest.class.getName(),
           SharedConfigurationStatusRequest.class.getName(),
           ClusterManagementServiceInfoRequest.class.getName(),
