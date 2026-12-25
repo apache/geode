@@ -16,6 +16,7 @@ package org.apache.geode.cache.lucene.internal;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.startsWith;
@@ -47,6 +48,7 @@ import org.mockito.Mockito;
 
 import org.apache.geode.InternalGemFireError;
 import org.apache.geode.cache.CacheClosedException;
+import org.apache.geode.cache.Operation;
 import org.apache.geode.cache.Region;
 import org.apache.geode.cache.asyncqueue.AsyncEvent;
 import org.apache.geode.cache.lucene.internal.repository.IndexRepository;
@@ -55,6 +57,7 @@ import org.apache.geode.internal.Assert;
 import org.apache.geode.internal.cache.BucketNotFoundException;
 import org.apache.geode.internal.cache.EntrySnapshot;
 import org.apache.geode.internal.cache.InternalCache;
+import org.apache.geode.internal.cache.wan.GatewaySenderEventImpl;
 import org.apache.geode.test.fake.Fakes;
 import org.apache.geode.test.junit.categories.LuceneTest;
 
@@ -95,6 +98,26 @@ public class LuceneEventListenerJUnitTest {
     } finally {
       cache.setPdxReadSerializedOverride(originalPdxReadSerialized);
     }
+  }
+
+  @Test
+  public void lexicalIndexUsesCurrentEntryWhenQueueOmitsUpdateValue() throws Exception {
+    IndexRepository repository = mock(IndexRepository.class);
+    Region region = mock(Region.class);
+    EntrySnapshot entry = mock(EntrySnapshot.class);
+    when(entry.getRawValue(true)).thenReturn("current value");
+    when(region.getEntry("key")).thenReturn(entry);
+    when(manager.getRepository(region, "key", null)).thenReturn(repository);
+
+    GatewaySenderEventImpl event = mock(GatewaySenderEventImpl.class);
+    when(event.getRegion()).thenReturn(region);
+    when(event.getKey()).thenReturn("key");
+    when(event.getOperation()).thenReturn(Operation.UPDATE);
+
+    assertTrue(listener.processEvents(Arrays.asList(event)));
+
+    verify(repository).update("key", "current value");
+    verify(repository).commit();
   }
 
   @Test
