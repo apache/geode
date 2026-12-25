@@ -158,7 +158,9 @@ public class LuceneEventListener implements AsyncEventListener {
             }
 
             if (!isTier0Managed) {
-              Object value = resolveEventPayload(event, region, key);
+              // LuceneEventSubstitutionFilter omits the value, even for creates and updates.
+              // Read the current entry so a delayed event also respects a later put or destroy.
+              Object value = getValue(region.getEntry(key));
               if (value != null) {
                 repo.update(key, value);
               } else {
