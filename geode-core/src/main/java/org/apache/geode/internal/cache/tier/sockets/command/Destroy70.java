@@ -147,6 +147,17 @@ public class Destroy70 extends BaseCommand {
     final Part keyPart = clientMessage.getPart(1);
     final Part expectedOldValuePart = clientMessage.getPart(2);
 
+    final String regionName = regionNamePart.getCachedString();
+    final Object key;
+    try {
+      key = readKey(keyPart, securityService, ResourcePermission.Resource.DATA,
+          ResourcePermission.Operation.WRITE, regionName);
+    } catch (Exception e) {
+      writeException(clientMessage, e, false, serverConnection);
+      serverConnection.setAsTrue(RESPONDED);
+      return;
+    }
+
     final Operation operation;
     try {
       final Part operationPart = clientMessage.getPart(3);
@@ -204,17 +215,6 @@ public class Destroy70 extends BaseCommand {
         return;
       }
     }
-
-    final Object key;
-    try {
-      key = keyPart.getStringOrObject();
-    } catch (Exception e) {
-      writeException(clientMessage, e, false, serverConnection);
-      serverConnection.setAsTrue(RESPONDED);
-      return;
-    }
-
-    final String regionName = regionNamePart.getCachedString();
 
     if (logger.isDebugEnabled()) {
       logger.debug(
@@ -279,11 +279,6 @@ public class Destroy70 extends BaseCommand {
     }
 
     try {
-      // for integrated security
-      securityService.authorize(ResourcePermission.Resource.DATA,
-          ResourcePermission.Operation.WRITE, regionName,
-          key);
-
       AuthorizeRequest authzRequest = serverConnection.getAuthzRequest();
       if (authzRequest != null) {
         if (DynamicRegionFactory.regionIsDynamicRegionList(regionName)) {
