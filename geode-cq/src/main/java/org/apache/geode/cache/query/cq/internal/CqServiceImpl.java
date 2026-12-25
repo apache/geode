@@ -1042,8 +1042,14 @@ public class CqServiceImpl implements CqService {
             if (isDebugEnabled) {
               logger.debug("CqService.dispatchCqListeners(): Requesting full value...");
             }
-            Part result = (Part) GetEventValueOp
-                .executeOnPrimary(cqEvent.getQueueManager().getPool(), cqEvent.getEventID(), null);
+            UserAttributes.userAttributes.set(getUserAttributes(cqName));
+            Part result;
+            try {
+              result = (Part) GetEventValueOp.executeOnPrimary(
+                  cqEvent.getQueueManager().getPool(), cqEvent.getEventID(), null);
+            } finally {
+              UserAttributes.userAttributes.set(null);
+            }
             Object newVal = result.getObject();
             if (result == null || newVal == null) {
               if (!cache.getCancelCriterion().isCancelInProgress()) {

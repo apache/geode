@@ -34,6 +34,8 @@ import org.apache.geode.internal.cache.tier.sockets.Message;
 import org.apache.geode.internal.cache.tier.sockets.Part;
 import org.apache.geode.internal.cache.tier.sockets.ServerConnection;
 import org.apache.geode.internal.security.SecurityService;
+import org.apache.geode.security.ResourcePermission.Operation;
+import org.apache.geode.security.ResourcePermission.Resource;
 
 /**
  * Represents a request for (full) value of a given event from ha container
@@ -124,17 +126,28 @@ public class RequestEventValue extends BaseCommand {
             if (logger.isDebugEnabled()) {
               logger.debug("Value retrieved for event {}", event);
             }
-            Object val = ((ClientUpdateMessageImpl) data).getValueToConflate();
+            ClientUpdateMessageImpl updateMessage = (ClientUpdateMessageImpl) data;
+            String regionName = updateMessage.getRegionName();
+            Object key = updateMessage.getKeyOfInterest();
+            Object val = updateMessage.getValueToConflate();
+
+            boolean internalMessage = serverConnection.isInternalMessage(clientMessage,
+                ServerConnection.allowInternalMessagesWithoutCredentials);
+            if (!internalMessage) {
+              securityService.authorize(Resource.DATA, Operation.READ, regionName, key);
+            }
+
             if (!(val instanceof byte[])) {
               if (val instanceof CachedDeserializable) {
                 val = ((CachedDeserializable) val).getSerializedValue();
               } else {
                 val = CacheServerHelper.serialize(val);
               }
-              ((ClientUpdateMessageImpl) data).setLatestValue(val);
+              updateMessage.setLatestValue(val);
             }
-            valueAndIsObject[0] = val;
-            valueAndIsObject[1] = ((ClientUpdateMessageImpl) data).valueIsObject();
+            valueAndIsObject[0] = internalMessage ? val
+                : securityService.postProcess(regionName, key, val, updateMessage.valueIsObject());
+            valueAndIsObject[1] = updateMessage.valueIsObject();
           }
         } catch (Exception e) {
           writeException(clientMessage, e, false, serverConnection);
