@@ -138,7 +138,6 @@ public class VectorSegmentCompactionJUnitTest {
       int totalDocs = numBatches * batchSize;
       int numClusters = 64;
       int k = 10;
-      int numQueries = 20;
 
       Random rng = new Random(sq8 ? 9001L : 4001L);
       float[][] centroids = generateUnitVectors(rng, numClusters, dim);
@@ -185,24 +184,23 @@ public class VectorSegmentCompactionJUnitTest {
               .isLessThanOrEqualTo(4);
 
           IndexSearcher searcher = new IndexSearcher(reader);
-          double totalRecall = 0.0;
-          for (int q = 0; q < numQueries; q++) {
-            float[] queryVec = perturbAndNormalize(rng, centroids[q % numClusters], 0.10f);
+          // Query every cluster so the recall check covers the entire corpus distribution.
+          int matches = 0;
+          for (float[] centroid : centroids) {
+            float[] queryVec = perturbAndNormalize(rng, centroid, 0.10f);
             Set<Integer> exactTopK =
                 computeExactTopK(corpus, queryVec, VectorSimilarityFunction.COSINE, k);
 
             TopDocs hits = searcher.search(new KnnFloatVectorQuery("embedding", queryVec, k), k);
-            int overlap = 0;
             for (ScoreDoc sd : hits.scoreDocs) {
               Document doc = searcher.storedFields().document(sd.doc);
               if (exactTopK.contains(SerializerUtil.getKey(doc))) {
-                overlap++;
+                matches++;
               }
             }
-            totalRecall += (double) overlap / k;
           }
 
-          double meanRecall = totalRecall / numQueries;
+          double meanRecall = (double) matches / (centroids.length * k);
           double minExpected = sq8 ? 0.90 : 0.95;
           assertThat(meanRecall)
               .as("Mean Recall@%d after %d commits (sq8=%s)", k, numBatches, sq8)

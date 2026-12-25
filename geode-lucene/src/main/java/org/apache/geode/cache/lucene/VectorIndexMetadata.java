@@ -33,7 +33,8 @@ import org.apache.geode.DataSerializer;
  * <p>
  * Holds the field name, vector dimensionality, {@link VectorSimilarityFunction} metric, HNSW graph
  * construction parameters ({@code maxConnections} M and {@code beamWidth} efConstruction), and
- * whether 8-bit scalar quantization (SQ8) is enabled.
+ * whether scalar quantization (SQ8) is enabled. Lucene 9.12 stores seven bits of precision
+ * in one byte per quantized component.
  *
  * @since Geode 2.1
  */

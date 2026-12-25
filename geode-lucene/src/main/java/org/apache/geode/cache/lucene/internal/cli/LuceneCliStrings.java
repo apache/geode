@@ -58,7 +58,7 @@ public class LuceneCliStrings {
       "Vector similarity function (COSINE, DOT_PRODUCT, EUCLIDEAN) for each --vector-field. Defaults to COSINE.";
   public static final String LUCENE_CREATE_INDEX__VECTOR_SQ8 = "vector-sq8";
   public static final String LUCENE_CREATE_INDEX__VECTOR_SQ8_HELP =
-      "Enable 8-bit scalar quantization (true/false) for each --vector-field. Defaults to false.";
+      "Enable 7-bit scalar quantization (true/false) for each --vector-field. Defaults to false.";
 
   // Describe lucene index commands
   public static final String LUCENE_DESCRIBE_INDEX = "describe lucene index";

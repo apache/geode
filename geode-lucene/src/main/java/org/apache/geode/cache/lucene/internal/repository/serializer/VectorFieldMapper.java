@@ -58,6 +58,11 @@ public final class VectorFieldMapper {
 
   private static final Field MISSING_FIELD_SENTINEL;
 
+  // Lucene 9.12 stores seven quantization bits per byte. Use the full observed range to
+  // avoid clipping large components when scoring across independently quantized segments.
+  private static final int SCALAR_BITS = 7;
+  private static final float FULL_RANGE = 1.0f;
+
   /** Tuned IndexWriter RAM buffer (MB) for vector-enabled indexes to reduce flush churn. */
   public static final double VECTOR_RAM_BUFFER_SIZE_MB = 64.0;
 
@@ -278,7 +283,7 @@ public final class VectorFieldMapper {
     }
     KnnVectorsFormat baseFormat = metadata.isQuantizeSQ8()
         ? new Lucene99HnswScalarQuantizedVectorsFormat(metadata.getMaxConnections(),
-            metadata.getBeamWidth())
+            metadata.getBeamWidth(), 1, SCALAR_BITS, false, FULL_RANGE, null)
         : new Lucene99HnswVectorsFormat(metadata.getMaxConnections(), metadata.getBeamWidth());
     if (metadata.getDimension() > baseFormat.getMaxDimensions(metadata.getFieldName())) {
       return new HighDimensionKnnVectorsFormat(baseFormat, metadata.getDimension());
