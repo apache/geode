@@ -61,17 +61,6 @@ public class GetEventValueOp {
     }
 
     @Override
-    protected boolean needsUserId() {
-      return false;
-    }
-
-    @Override
-    protected void sendMessage(Connection cnx) throws Exception {
-      getMessage().clearMessageHasSecurePartFlag();
-      getMessage().send(false);
-    }
-
-    @Override
     protected Object processResponse(final @NotNull Message msg) throws Exception {
       Part part = msg.getPart(0);
       final int msgType = msg.getMessageType();

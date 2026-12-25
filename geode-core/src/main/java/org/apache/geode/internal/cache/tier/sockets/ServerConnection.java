@@ -1283,7 +1283,7 @@ public class ServerConnection implements Runnable {
   public boolean isInternalMessage(Message message, boolean allowOldInternalMessages) {
     int messageType = message.getMessageType();
     boolean isInternalMessage = messageType == MessageType.PING
-        || messageType == MessageType.REQUEST_EVENT_VALUE || messageType == MessageType.MAKE_PRIMARY
+        || messageType == MessageType.MAKE_PRIMARY
         || messageType == MessageType.REMOVE_USER_AUTH || messageType == MessageType.CLIENT_READY
         || messageType == MessageType.SIZE || messageType == MessageType.TX_FAILOVER
         || messageType == MessageType.TX_SYNCHRONIZATION || messageType == MessageType.COMMIT
@@ -1306,7 +1306,8 @@ public class ServerConnection implements Runnable {
           || messageType == MessageType.ADD_PDX_ENUM
           || messageType == MessageType.GET_PDX_ID_FOR_ENUM
           || messageType == MessageType.GET_PDX_ENUM_BY_ID
-          || messageType == MessageType.GET_PDX_TYPES || messageType == MessageType.GET_PDX_ENUMS;
+          || messageType == MessageType.GET_PDX_TYPES || messageType == MessageType.GET_PDX_ENUMS
+          || (messageType == MessageType.REQUEST_EVENT_VALUE && !message.isSecureMode());
     }
     return isInternalMessage;
   }
