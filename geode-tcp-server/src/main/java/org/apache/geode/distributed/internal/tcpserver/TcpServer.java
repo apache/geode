@@ -169,9 +169,7 @@ public class TcpServer {
 
   /**
    * After constructing a TcpServer use this method to start its server-socket listening thread.
-   * A TcpServer should be stopped via a ShutdownRequest made through a TcpClient.
-   *
-   * @see TcpClient#stop(HostAndPort)
+   * A TcpServer is stopped with {@link #stop()}.
    */
   public void start() throws IOException {
     shuttingDown = false;
@@ -205,6 +203,16 @@ public class TcpServer {
         logger.info("Listening on port " + getPort() + " bound on address " + bind_address);
       }
       srv_sock.setReuseAddress(true);
+    }
+  }
+
+  /**
+   * Stops the server-socket listening thread.
+   */
+  public void stop() throws IOException {
+    shuttingDown = true;
+    if (srv_sock != null) {
+      srv_sock.close();
     }
   }
 
@@ -429,13 +437,7 @@ public class TcpServer {
       logger.debug("Locator received request " + request + " from " + socket.getInetAddress());
     }
     final Object response;
-    if (request instanceof ShutdownRequest) {
-      shuttingDown = true;
-      // Don't call shutdown from within the worker thread, see java bug #6576792.
-      // Closing the socket will cause our acceptor thread to shutdown the executor
-      srv_sock.close();
-      response = new ShutdownResponse();
-    } else if (request instanceof VersionRequest) {
+    if (request instanceof VersionRequest) {
       response = handleVersionRequest();
     } else {
       response = handler.processRequest(request);

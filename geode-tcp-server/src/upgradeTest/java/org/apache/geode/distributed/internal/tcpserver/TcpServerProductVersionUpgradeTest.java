@@ -163,9 +163,6 @@ public class TcpServerProductVersionUpgradeTest implements Serializable {
         createRequestResponseFunction(locatorPort, VersionRequest.class.getName(),
             VersionResponse.class.getName()));
     testDeprecatedMessageTypes(clientVM, locatorPort);
-    clientVM.invoke("issue shutdown request",
-        createRequestResponseFunction(locatorPort, ShutdownRequest.class.getName(),
-            ShutdownResponse.class.getName()));
     locatorVM.invoke("wait for locator to stop", () -> {
       Locator locator = Locator.getLocator();
       if (locator != null) {

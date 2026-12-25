@@ -26,7 +26,6 @@ import static org.apache.geode.test.util.ResourceUtils.createTempFileFromResourc
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.IOException;
-import java.net.ConnectException;
 import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.Properties;
@@ -97,15 +96,9 @@ public class TCPServerSSLInegrationTest {
   }
 
   @After
-  public void teardown() throws ConnectException, InterruptedException {
+  public void teardown() throws IOException, InterruptedException {
 
-    /*
-     * Initially, the DummySocketCreator was set to fail the TLS handshake. In order to shut
-     * the TcpServer down, we have to communicate with it so the handshake has to succeed.
-     */
-    socketCreator.setFailTLSHandshake(false);
-
-    getTcpClient().stop(new HostAndPort(localhost.getHostAddress(), port));
+    server.stop();
 
     server.join(60 * 1000);
 

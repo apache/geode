@@ -33,7 +33,7 @@ import org.apache.geode.logging.internal.log4j.api.LogService;
  *
  * @since GemFire 8.0
  */
-class ControlFileWatchdog implements Runnable {
+public class ControlFileWatchdog implements Runnable {
   private static final Logger logger = LogService.getLogger();
 
   private static final long STOP_TIMEOUT_MILLIS = 60 * 1000;
@@ -47,7 +47,7 @@ class ControlFileWatchdog implements Runnable {
   private Thread thread;
   private boolean alive;
 
-  ControlFileWatchdog(final File directory, final String fileName,
+  public ControlFileWatchdog(final File directory, final String fileName,
       final ControlRequestHandler requestHandler, final boolean stopAfterRequest) {
     notNull(directory, "Invalid directory '" + directory + "' specified");
     notEmpty(fileName, "Invalid fileName '" + fileName + "' specified");
@@ -115,7 +115,7 @@ class ControlFileWatchdog implements Runnable {
     }
   }
 
-  void start() {
+  public void start() {
     synchronized (this) {
       if (thread == null) {
         thread = new LoggingThread(createThreadName(), this);
@@ -126,7 +126,7 @@ class ControlFileWatchdog implements Runnable {
     }
   }
 
-  void stop() throws InterruptedException {
+  public void stop() throws InterruptedException {
     Thread stopping = null;
     synchronized (this) {
       if (thread != null) {
@@ -184,7 +184,7 @@ class ControlFileWatchdog implements Runnable {
   /**
    * Defines the callback to be invoked when the control file exists.
    */
-  interface ControlRequestHandler {
+  public interface ControlRequestHandler {
     void handleRequest() throws IOException;
   }
 }
