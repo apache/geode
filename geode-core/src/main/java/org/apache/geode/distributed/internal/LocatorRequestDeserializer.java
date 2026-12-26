@@ -76,6 +76,7 @@ public class LocatorRequestDeserializer implements ObjectDeserializer {
           "org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorJoinRequest",
           "org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorPingRequest",
           "org.apache.geode.cache.client.internal.locator.wan.LocatorJoinMessage",
+          "org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorExchangeRequest",
           // Types carried within those requests.
           DistributionLocatorId.class.getName(),
           InetAddress.class.getName(),
