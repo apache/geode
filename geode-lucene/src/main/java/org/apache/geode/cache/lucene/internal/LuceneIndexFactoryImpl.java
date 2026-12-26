@@ -14,6 +14,7 @@
  */
 package org.apache.geode.cache.lucene.internal;
 
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -22,10 +23,12 @@ import org.apache.lucene.analysis.standard.StandardAnalyzer;
 
 import org.apache.geode.cache.lucene.LuceneIndexFactory;
 import org.apache.geode.cache.lucene.LuceneSerializer;
+import org.apache.geode.cache.lucene.VectorIndexMetadata;
 
 public class LuceneIndexFactoryImpl implements LuceneIndexFactory {
   private final LuceneServiceImpl service;
   private final Map<String, Analyzer> fields = new LinkedHashMap<>();
+  private final Map<String, VectorIndexMetadata> vectorFields = new LinkedHashMap<>();
   private LuceneSerializer serializer;
 
 
@@ -40,21 +43,31 @@ public class LuceneIndexFactoryImpl implements LuceneIndexFactory {
 
   @Override
   public LuceneIndexFactoryImpl setFields(final String... fields) {
-    this.fields.clear();
+    Map<String, Analyzer> fieldMap = new LinkedHashMap<>();
     for (String field : fields) {
-      addField(field);
+      fieldMap.put(field, new StandardAnalyzer());
     }
-    return this;
+    return setFields(fieldMap);
   }
 
   @Override
   public LuceneIndexFactoryImpl addField(final String name, final Analyzer analyzer) {
+    if (vectorFields.containsKey(name)) {
+      throw new IllegalArgumentException(
+          "Field '" + name + "' cannot be configured as both a text field and a vector field");
+    }
     fields.put(name, analyzer);
     return this;
   }
 
   @Override
   public LuceneIndexFactoryImpl setFields(final Map<String, Analyzer> fieldMap) {
+    for (String name : fieldMap.keySet()) {
+      if (vectorFields.containsKey(name)) {
+        throw new IllegalArgumentException(
+            "Field '" + name + "' cannot be configured as both a text field and a vector field");
+      }
+    }
     fields.clear();
     fields.putAll(fieldMap);
     return this;
@@ -67,12 +80,40 @@ public class LuceneIndexFactoryImpl implements LuceneIndexFactory {
 
   public void create(final String indexName, final String regionPath,
       boolean allowOnExistingRegion) {
-    service.createIndex(indexName, regionPath, fields, serializer, allowOnExistingRegion);
+    Map<String, Analyzer> fieldSnapshot = new LinkedHashMap<>(fields);
+    if (vectorFields.isEmpty()) {
+      service.createIndex(indexName, regionPath, fieldSnapshot, serializer, allowOnExistingRegion);
+    } else {
+      service.createIndex(indexName, regionPath, fieldSnapshot, new LinkedHashMap<>(vectorFields),
+          serializer,
+          allowOnExistingRegion);
+    }
   }
 
   @Override
   public LuceneIndexFactoryImpl setLuceneSerializer(LuceneSerializer luceneSerializer) {
     serializer = luceneSerializer;
     return this;
+  }
+
+  @Override
+  public LuceneIndexFactoryImpl addVectorField(final VectorIndexMetadata metadata) {
+    if (metadata == null) {
+      throw new IllegalArgumentException("VectorIndexMetadata must not be null");
+    }
+    String fieldName = metadata.getFieldName();
+    if (vectorFields.containsKey(fieldName)) {
+      throw new IllegalArgumentException("Duplicate vector field name: '" + fieldName + "'");
+    }
+    if (fields.containsKey(fieldName)) {
+      throw new IllegalArgumentException(
+          "Field '" + fieldName + "' cannot be configured as both a text field and a vector field");
+    }
+    vectorFields.put(fieldName, metadata);
+    return this;
+  }
+
+  public Map<String, VectorIndexMetadata> getVectorFields() {
+    return Collections.unmodifiableMap(vectorFields);
   }
 }

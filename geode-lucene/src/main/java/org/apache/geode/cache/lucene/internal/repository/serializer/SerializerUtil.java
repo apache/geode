@@ -39,7 +39,8 @@ import org.apache.geode.internal.util.BlobHelper;
  * Static utility functions for mapping objects to lucene documents
  */
 public class SerializerUtil {
-  private static final String KEY_FIELD = "_KEY";
+  public static final String KEY_FIELD = "_KEY";
+  public static final String NUMERIC_POINT_SUFFIX = "_point";
 
   private static final Set<Class> SUPPORTED_PRIMITIVE_TYPES;
 
@@ -104,19 +105,23 @@ public class SerializerUtil {
     } else if (clazz == Long.class) {
       // Use LongPoint with "_point" suffix to avoid IndexOptions conflict with TextField on same
       // field name
-      doc.add(new org.apache.lucene.document.LongPoint(field + "_point", (Long) fieldValue));
+      doc.add(new org.apache.lucene.document.LongPoint(field + NUMERIC_POINT_SUFFIX,
+          (Long) fieldValue));
     } else if (clazz == Integer.class) {
       // Use IntPoint with "_point" suffix to avoid IndexOptions conflict with TextField on same
       // field name
-      doc.add(new org.apache.lucene.document.IntPoint(field + "_point", (Integer) fieldValue));
+      doc.add(new org.apache.lucene.document.IntPoint(field + NUMERIC_POINT_SUFFIX,
+          (Integer) fieldValue));
     } else if (clazz == Float.class) {
       // Use FloatPoint with "_point" suffix to avoid IndexOptions conflict with TextField on same
       // field name
-      doc.add(new org.apache.lucene.document.FloatPoint(field + "_point", (Float) fieldValue));
+      doc.add(new org.apache.lucene.document.FloatPoint(field + NUMERIC_POINT_SUFFIX,
+          (Float) fieldValue));
     } else if (clazz == Double.class) {
       // Use DoublePoint with "_point" suffix to avoid IndexOptions conflict with TextField on same
       // field name
-      doc.add(new org.apache.lucene.document.DoublePoint(field + "_point", (Double) fieldValue));
+      doc.add(new org.apache.lucene.document.DoublePoint(field + NUMERIC_POINT_SUFFIX,
+          (Double) fieldValue));
     } else {
       return false;
     }
