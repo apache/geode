@@ -32,6 +32,7 @@ import org.apache.geode.distributed.internal.InternalDistributedSystem;
 import org.apache.geode.internal.ConfigSource;
 import org.apache.geode.internal.cache.execute.InternalFunction;
 import org.apache.geode.internal.cache.xmlcache.CacheXmlGenerator;
+import org.apache.geode.internal.util.ArgumentRedactor;
 import org.apache.geode.logging.internal.log4j.api.LogService;
 import org.apache.geode.management.internal.functions.CliFunctionResult;
 
@@ -75,32 +76,13 @@ public class ExportConfigFunction implements InternalFunction<Object> {
           (DistributionConfigImpl) ((InternalDistributedSystem) cache.getDistributedSystem())
               .getConfig();
       StringBuilder propStringBuf = new StringBuilder();
-      String lineSeparator = lineSeparator();
-      for (Map.Entry entry : config.getConfigPropsFromSource(ConfigSource.runtime()).entrySet()) {
-        if (entry.getValue() != null && !entry.getValue().equals("")) {
-          propStringBuf.append(entry.getKey()).append("=").append(entry.getValue())
-              .append(lineSeparator);
-        }
-      }
-      for (Map.Entry entry : config.getConfigPropsFromSource(ConfigSource.api()).entrySet()) {
-        if (entry.getValue() != null && !entry.getValue().equals("")) {
-          propStringBuf.append(entry.getKey()).append("=").append(entry.getValue())
-              .append(lineSeparator);
-        }
-      }
-      for (Map.Entry entry : config.getConfigPropsDefinedUsingFiles().entrySet()) {
-        if (entry.getValue() != null && !entry.getValue().equals("")) {
-          propStringBuf.append(entry.getKey()).append("=").append(entry.getValue())
-              .append(lineSeparator);
-        }
-      }
+      appendProperties(propStringBuf, config,
+          config.getConfigPropsFromSource(ConfigSource.runtime()));
+      appendProperties(propStringBuf, config, config.getConfigPropsFromSource(ConfigSource.api()));
+      appendProperties(propStringBuf, config, config.getConfigPropsDefinedUsingFiles());
       // fix for bug 46653
-      for (Map.Entry entry : config.getConfigPropsFromSource(ConfigSource.launcher()).entrySet()) {
-        if (entry.getValue() != null && !entry.getValue().equals("")) {
-          propStringBuf.append(entry.getKey()).append("=").append(entry.getValue())
-              .append(lineSeparator);
-        }
-      }
+      appendProperties(propStringBuf, config,
+          config.getConfigPropsFromSource(ConfigSource.launcher()));
 
       CliFunctionResult result = new CliFunctionResult(memberId,
           new String[] {xmlWriter.toString(), propStringBuf.toString()});
@@ -120,6 +102,24 @@ public class ExportConfigFunction implements InternalFunction<Object> {
       logger.error("Could not export config {}", th.getMessage(), th);
       CliFunctionResult result = new CliFunctionResult(memberId, th, null);
       context.getResultSender().lastResult(result);
+    }
+  }
+
+  private static void appendProperties(StringBuilder propStringBuf, DistributionConfigImpl config,
+      Map<String, String> properties) {
+    for (Map.Entry<String, String> entry : properties.entrySet()) {
+      String name = entry.getKey();
+      String value = entry.getValue();
+      if (value == null || value.equals("")) {
+        continue;
+      }
+      ConfigSource source = config.getConfigSource(name);
+      if (source != null && source.getType() == ConfigSource.Type.SECURE_FILE) {
+        value = ArgumentRedactor.getRedacted();
+      } else {
+        value = ArgumentRedactor.redactArgumentIfNecessary(name, value);
+      }
+      propStringBuf.append(name).append("=").append(value).append(lineSeparator());
     }
   }
 
