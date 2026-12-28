@@ -43,7 +43,7 @@ latency and 24x7 availability requirements.
 ## <a name="obtaining"></a>How to Get Apache Geode
 
 You can download Apache Geode from the
-[website](https://geode.apache.org/releases/), run a Docker
+website, run a Docker
 [image](https://hub.docker.com/r/apache/geode/), or install with
 [Homebrew](https://formulae.brew.sh/formula/apache-geode) on OSX. Application developers
 can load dependencies from [Maven
@@ -208,9 +208,9 @@ Examples](https://github.com/apache/geode-examples) repository or the
 
 Apache Geode applications can be written in these client technologies:
 
-* Java [client](https://geode.apache.org/docs/guide/18/topologies_and_comm/cs_configuration/chapter_overview.html)
-  or [peer](https://geode.apache.org/docs/guide/18/topologies_and_comm/p2p_configuration/chapter_overview.html)
-* [REST](https://geode.apache.org/docs/guide/18/rest_apps/chapter_overview.html)
+* Java client
+  or peer
+* REST
 * [Memcached](https://cwiki.apache.org/confluence/display/GEODE/Moving+from+memcached+to+gemcached)
 
 The following libraries are available external to the Apache Geode project:
