@@ -17,6 +17,7 @@ package org.apache.geode.cache.lucene.internal;
 
 import static org.apache.geode.cache.Region.SEPARATOR;
 import static org.apache.geode.cache.Region.SEPARATOR_CHAR;
+import static org.apache.geode.cache.lucene.internal.repository.serializer.SerializerUtil.NUMERIC_POINT_SUFFIX;
 import static org.apache.geode.internal.serialization.DataSerializableFixedID.CREATE_REGION_MESSAGE_LUCENE;
 
 import java.util.ArrayList;
@@ -46,11 +47,13 @@ import org.apache.geode.cache.asyncqueue.internal.AsyncEventQueueImpl;
 import org.apache.geode.cache.execute.Execution;
 import org.apache.geode.cache.execute.FunctionService;
 import org.apache.geode.cache.execute.ResultCollector;
+import org.apache.geode.cache.lucene.FlatFormatSerializer;
 import org.apache.geode.cache.lucene.LuceneIndex;
 import org.apache.geode.cache.lucene.LuceneIndexDestroyedException;
 import org.apache.geode.cache.lucene.LuceneIndexExistsException;
 import org.apache.geode.cache.lucene.LuceneQueryFactory;
 import org.apache.geode.cache.lucene.LuceneSerializer;
+import org.apache.geode.cache.lucene.VectorIndexMetadata;
 import org.apache.geode.cache.lucene.internal.directory.DumpDirectoryFiles;
 import org.apache.geode.cache.lucene.internal.distributed.EntryScore;
 import org.apache.geode.cache.lucene.internal.distributed.IndexingInProgressFunction;
@@ -76,6 +79,7 @@ import org.apache.geode.internal.cache.InternalCache;
 import org.apache.geode.internal.cache.PartitionedRegion;
 import org.apache.geode.internal.cache.PrimaryBucketException;
 import org.apache.geode.internal.cache.RegionListener;
+import org.apache.geode.internal.cache.UpdateAttributesProcessor;
 import org.apache.geode.internal.cache.extension.Extensible;
 import org.apache.geode.internal.cache.xmlcache.XmlGenerator;
 import org.apache.geode.internal.serialization.DataSerializableFixedID;
@@ -98,6 +102,7 @@ public class LuceneServiceImpl implements InternalLuceneService, DataSerializabl
   private static final Logger logger = LogService.getLogger();
 
   private InternalCache cache;
+  private final Object registryLock = new Object();
   private final Map<String, LuceneIndex> indexMap = new ConcurrentHashMap<>();
   private final Map<String, LuceneIndexCreationProfile> definedIndexMap = new ConcurrentHashMap<>();
   private IndexListener managementListener;
@@ -190,50 +195,90 @@ public class LuceneServiceImpl implements InternalLuceneService, DataSerializabl
 
   public void createIndex(String indexName, String regionPath, Map<String, Analyzer> fieldAnalyzers,
       LuceneSerializer serializer, boolean allowOnExistingRegion) {
-    if (fieldAnalyzers == null || fieldAnalyzers.isEmpty()) {
+    createIndex(indexName, regionPath, fieldAnalyzers, Collections.emptyMap(), serializer,
+        allowOnExistingRegion);
+  }
+
+  public void createIndex(String indexName, String regionPath, Map<String, Analyzer> fieldAnalyzers,
+      Map<String, VectorIndexMetadata> vectorFields, LuceneSerializer serializer,
+      boolean allowOnExistingRegion) {
+    boolean hasTextFields = fieldAnalyzers != null && !fieldAnalyzers.isEmpty();
+    boolean hasVectorFields = vectorFields != null && !vectorFields.isEmpty();
+    if (!hasTextFields && !hasVectorFields) {
       throw new IllegalArgumentException("At least one field must be indexed");
     }
-    Analyzer analyzer = new PerFieldAnalyzerWrapper(new StandardAnalyzer(), fieldAnalyzers);
-    Set<String> fieldsSet = fieldAnalyzers.keySet();
+    Map<String, Analyzer> effectiveFieldAnalyzers =
+        fieldAnalyzers == null ? Collections.emptyMap() : fieldAnalyzers;
+    Analyzer analyzer =
+        new PerFieldAnalyzerWrapper(new StandardAnalyzer(), effectiveFieldAnalyzers);
+    Set<String> fieldsSet = effectiveFieldAnalyzers.keySet();
     String[] fields = fieldsSet.toArray(new String[fieldsSet.size()]);
 
-    createIndex(indexName, regionPath, analyzer, fieldAnalyzers, serializer, allowOnExistingRegion,
-        fields);
+    createIndex(indexName, regionPath, analyzer, effectiveFieldAnalyzers, vectorFields, serializer,
+        allowOnExistingRegion, fields);
   }
 
   public void createIndex(final String indexName, String regionPath, final Analyzer analyzer,
       final Map<String, Analyzer> fieldAnalyzers, final LuceneSerializer serializer,
+      boolean allowOnExistingRegion, final String... fields) {
+    createIndex(indexName, regionPath, analyzer, fieldAnalyzers, Collections.emptyMap(), serializer,
+        allowOnExistingRegion, fields);
+  }
+
+  public void createIndex(final String indexName, String regionPath, final Analyzer analyzer,
+      final Map<String, Analyzer> fieldAnalyzers,
+      final Map<String, VectorIndexMetadata> vectorFields, final LuceneSerializer serializer,
       boolean allowOnExistingRegion, final String... fields) {
 
     if (!regionPath.startsWith(SEPARATOR)) {
       regionPath = SEPARATOR + regionPath;
     }
 
+    Map<String, VectorIndexMetadata> effectiveVectorFields =
+        vectorFields == null ? Collections.emptyMap() : vectorFields;
+    if (serializer instanceof FlatFormatSerializer) {
+      for (String path : effectiveVectorFields.keySet()) {
+        if (path.startsWith(".") || path.endsWith(".") || path.contains("..")) {
+          throw new IllegalArgumentException(
+              "Empty path component in flat vector field '" + path + "'");
+        }
+      }
+    }
+    if (!effectiveVectorFields.isEmpty() && fields != null) {
+      for (String field : fields) {
+        String pointField = field + NUMERIC_POINT_SUFFIX;
+        if (effectiveVectorFields.containsKey(pointField)) {
+          throw new IllegalArgumentException("Vector field '" + pointField
+              + "' conflicts with the numeric point field for '" + field + "'");
+        }
+      }
+    }
+
     // We must always register the index (this is where IndexAlreadyExistsException is detected)
-    registerDefinedIndex(indexName, regionPath, new LuceneIndexCreationProfile(indexName,
-        regionPath, fields, analyzer, fieldAnalyzers, serializer));
+    LuceneIndexCreationProfile reservation = new LuceneIndexCreationProfile(indexName,
+        regionPath, fields, analyzer, fieldAnalyzers, serializer, effectiveVectorFields);
+    registerDefinedIndex(indexName, regionPath, reservation);
     try {
       // If the region does not yet exist, install LuceneRegionListener and return
       PartitionedRegion region = (PartitionedRegion) cache.getRegion(regionPath);
       if (region == null) {
-        LuceneRegionListener regionListener = new LuceneRegionListener(this, indexName,
-            regionPath, fields, analyzer, fieldAnalyzers, serializer);
+        LuceneRegionListener regionListener = new LuceneRegionListener(this, reservation,
+            analyzer, fieldAnalyzers, serializer);
         cache.addRegionListener(regionListener);
         return;
-      } else if (allowOnExistingRegion) {
-        validateAllMembersAreTheSameVersion(region);
       }
 
       if (!allowOnExistingRegion) {
-        definedIndexMap.remove(LuceneServiceImpl.getUniqueIndexName(indexName, regionPath));
         throw new IllegalStateException("The lucene index must be created before region");
       }
 
       // do work normally handled by LuceneRegionListener (if region already exists)
       createIndexOnExistingRegion(region, indexName, regionPath, fields, analyzer, fieldAnalyzers,
-          serializer);
+          effectiveVectorFields, serializer, reservation);
     } catch (Exception exception) {
-      definedIndexMap.remove(LuceneServiceImpl.getUniqueIndexName(indexName, regionPath));
+      synchronized (registryLock) {
+        definedIndexMap.remove(getUniqueIndexName(indexName, regionPath), reservation);
+      }
       throw exception;
     }
   }
@@ -255,11 +300,13 @@ public class LuceneServiceImpl implements InternalLuceneService, DataSerializabl
 
   private void createIndexOnExistingRegion(PartitionedRegion region, String indexName,
       String regionPath, String[] fields, Analyzer analyzer, Map<String, Analyzer> fieldAnalyzers,
-      LuceneSerializer serializer) {
+      Map<String, VectorIndexMetadata> vectorFields, LuceneSerializer serializer,
+      LuceneIndexCreationProfile luceneIndexCreationProfile) {
+    if (!vectorFields.isEmpty()) {
+      region.validateCacheServiceProfileMemberCompatibility(luceneIndexCreationProfile);
+    }
+    validateAllMembersAreTheSameVersion(region);
     validateRegionAttributes(region.getAttributes());
-
-    LuceneIndexCreationProfile luceneIndexCreationProfile = new LuceneIndexCreationProfile(
-        indexName, regionPath, fields, analyzer, fieldAnalyzers, serializer);
 
     Runnable validateIndexProfile =
         getIndexValidationRunnable(region, indexName, luceneIndexCreationProfile);
@@ -268,10 +315,10 @@ public class LuceneServiceImpl implements InternalLuceneService, DataSerializabl
     String aeqId = LuceneServiceImpl.getUniqueIndexName(indexName, regionPath);
     region.updatePRConfigWithNewGatewaySenderAfterAssigningBuckets(aeqId);
     LuceneIndexImpl luceneIndex = beforeDataRegionCreated(indexName, regionPath,
-        region.getAttributes(), analyzer, fieldAnalyzers, aeqId, serializer, fields);
+        region.getAttributes(), analyzer, fieldAnalyzers, vectorFields, aeqId, serializer, fields);
 
     try {
-      afterDataRegionCreated(luceneIndex);
+      afterDataRegionCreated(luceneIndex, luceneIndexCreationProfile);
     } catch (LuceneIndexDestroyedException e) {
       logger.warn(String.format("Lucene index %s on region %s was destroyed while being created",
           indexName, regionPath));
@@ -287,8 +334,17 @@ public class LuceneServiceImpl implements InternalLuceneService, DataSerializabl
       region.addCacheServiceProfile(luceneIndexCreationProfile);
       try {
         validateLuceneIndexProfile(region);
-      } catch (IllegalStateException e) {
+      } catch (RuntimeException e) {
         region.removeCacheServiceProfile(luceneIndexCreationProfile.getId());
+        try {
+          new UpdateAttributesProcessor(region).distribute(false);
+        } catch (RuntimeException refreshFailure) {
+          e.addSuppressed(refreshFailure);
+        }
+        if (!(e instanceof IllegalStateException)
+            || !luceneIndexCreationProfile.getVectorFields().isEmpty()) {
+          throw e;
+        }
         throw new UnsupportedOperationException(
             String.format(
                 "Lucene index %s cannot be created because its parameters are incompatible with another Lucene index",
@@ -373,6 +429,11 @@ public class LuceneServiceImpl implements InternalLuceneService, DataSerializabl
    * Public because this is called by the Xml parsing code
    */
   public void afterDataRegionCreated(InternalLuceneIndex index) {
+    afterDataRegionCreated(index, getDefinedIndex(index.getName(), index.getRegionPath()));
+  }
+
+  public void afterDataRegionCreated(InternalLuceneIndex index,
+      LuceneIndexCreationProfile reservation) {
     index.initialize();
 
     if (managementListener != null) {
@@ -385,17 +446,27 @@ public class LuceneServiceImpl implements InternalLuceneService, DataSerializabl
     PartitionedRepositoryManager repositoryManager =
         (PartitionedRepositoryManager) index.getRepositoryManager();
     repositoryManager.allowRepositoryComputation();
-    registerIndex(index);
+    registerIndex(index, reservation);
   }
 
   public LuceneIndexImpl beforeDataRegionCreated(final String indexName, final String regionPath,
       RegionAttributes attributes, final Analyzer analyzer,
       final Map<String, Analyzer> fieldAnalyzers, String aeqId, final LuceneSerializer serializer,
       final String... fields) {
+    return beforeDataRegionCreated(indexName, regionPath, attributes, analyzer, fieldAnalyzers,
+        Collections.emptyMap(), aeqId, serializer, fields);
+  }
+
+  public LuceneIndexImpl beforeDataRegionCreated(final String indexName, final String regionPath,
+      RegionAttributes attributes, final Analyzer analyzer,
+      final Map<String, Analyzer> fieldAnalyzers,
+      final Map<String, VectorIndexMetadata> vectorFields, String aeqId,
+      final LuceneSerializer serializer, final String... fields) {
     LuceneIndexImpl index = createIndexObject(indexName, regionPath);
     index.setSearchableFields(fields);
     index.setAnalyzer(analyzer);
     index.setFieldAnalyzers(fieldAnalyzers);
+    index.setVectorFields(vectorFields);
     index.setLuceneSerializer(serializer);
     index.setupRepositoryManager(serializer);
     index.createAEQ(attributes, aeqId);
@@ -410,10 +481,12 @@ public class LuceneServiceImpl implements InternalLuceneService, DataSerializabl
   private void registerDefinedIndex(final String indexName, final String regionPath,
       final LuceneIndexCreationProfile luceneIndexCreationProfile) {
     String regionAndIndex = LuceneServiceImpl.getUniqueIndexName(indexName, regionPath);
-    if (definedIndexMap.containsKey(regionAndIndex) || indexMap.containsKey(regionAndIndex)) {
-      throw new LuceneIndexExistsException(indexName, regionPath);
+    synchronized (registryLock) {
+      if (definedIndexMap.containsKey(regionAndIndex) || indexMap.containsKey(regionAndIndex)) {
+        throw new LuceneIndexExistsException(indexName, regionPath);
+      }
+      definedIndexMap.put(regionAndIndex, luceneIndexCreationProfile);
     }
-    definedIndexMap.put(regionAndIndex, luceneIndexCreationProfile);
   }
 
   @Override
@@ -423,6 +496,21 @@ public class LuceneServiceImpl implements InternalLuceneService, DataSerializabl
       return null;
     }
     return indexMap.get(getUniqueIndexName(indexName, region.getFullPath()));
+  }
+
+  public LuceneIndexCreationProfile getIndexCreationProfile(String name, String regionPath) {
+    String key = getUniqueIndexName(name, regionPath);
+    LuceneIndexImpl index;
+    synchronized (registryLock) {
+      LuceneIndexCreationProfile defined = definedIndexMap.get(key);
+      if (defined != null) {
+        return defined;
+      }
+      index = (LuceneIndexImpl) indexMap.get(key);
+    }
+    return index == null ? null : new LuceneIndexCreationProfile(name, regionPath,
+        index.getFieldNames(), index.getAnalyzer(), index.getFieldAnalyzers(),
+        index.getLuceneSerializer(), index.getVectorFields());
   }
 
   @Override
@@ -475,11 +563,17 @@ public class LuceneServiceImpl implements InternalLuceneService, DataSerializabl
       regionPath = SEPARATOR + regionPath;
     }
     String uniqueIndexName = LuceneServiceImpl.getUniqueIndexName(indexName, regionPath);
-    if (definedIndexMap.containsKey(uniqueIndexName)) {
-      definedIndexMap.remove(uniqueIndexName);
-      RegionListener listenerToRemove = getRegionListener(indexName, regionPath);
-      if (listenerToRemove != null) {
-        cache.removeRegionListener(listenerToRemove);
+    LuceneIndexCreationProfile removed;
+    synchronized (registryLock) {
+      removed = definedIndexMap.remove(uniqueIndexName);
+    }
+    if (removed != null) {
+      for (RegionListener listener : cache.getRegionListeners()) {
+        if (listener instanceof LuceneRegionListener
+            && ((LuceneRegionListener) listener).ownsDefinition(removed)) {
+          cache.removeRegionListener(listener);
+          break;
+        }
       }
       logger.info(String.format("Destroyed Lucene index %s from %s region %s",
           indexName, "defined", regionPath));
@@ -491,23 +585,6 @@ public class LuceneServiceImpl implements InternalLuceneService, DataSerializabl
           String.format("Lucene index %s was not found in region %s", indexName,
               displayRegionPath));
     }
-  }
-
-  protected RegionListener getRegionListener(String indexName, String regionPath) {
-    if (!regionPath.startsWith(SEPARATOR)) {
-      regionPath = SEPARATOR + regionPath;
-    }
-    RegionListener rl = null;
-    for (RegionListener listener : cache.getRegionListeners()) {
-      if (listener instanceof LuceneRegionListener) {
-        LuceneRegionListener lrl = (LuceneRegionListener) listener;
-        if (lrl.getRegionPath().equals(regionPath) && lrl.getIndexName().equals(indexName)) {
-          rl = lrl;
-          break;
-        }
-      }
-    }
-    return rl;
   }
 
   @Override
@@ -574,7 +651,7 @@ public class LuceneServiceImpl implements InternalLuceneService, DataSerializabl
   }
 
   private void removeFromIndexMap(LuceneIndex index) {
-    indexMap.remove(getUniqueIndexName(index.getName(), index.getRegionPath()));
+    indexMap.remove(getUniqueIndexName(index.getName(), index.getRegionPath()), index);
   }
 
   @Override
@@ -598,21 +675,20 @@ public class LuceneServiceImpl implements InternalLuceneService, DataSerializabl
     // nothing to do there.
   }
 
-  private boolean hasIndexBeenDestroyed(String uniqueIndexName) {
-    return !definedIndexMap.containsKey(uniqueIndexName);
-  }
-
-  private void registerIndex(LuceneIndex index) {
-    String regionAndIndex = getUniqueIndexName(index.getName(), index.getRegionPath());
-    if (hasIndexBeenDestroyed(regionAndIndex)) {
-      ((InternalLuceneIndex) index).destroy(true);
-      throw new LuceneIndexDestroyedException(index.getName(), index.getRegionPath());
-    } else {
-      if (!indexMap.containsKey(regionAndIndex)) {
-        indexMap.put(regionAndIndex, index);
+  private void registerIndex(InternalLuceneIndex index, LuceneIndexCreationProfile reservation) {
+    String key = getUniqueIndexName(index.getName(), index.getRegionPath());
+    boolean destroyed;
+    synchronized (registryLock) {
+      if (reservation != null && definedIndexMap.remove(key, reservation)) {
+        indexMap.put(key, index);
+        return;
       }
-      definedIndexMap.remove(regionAndIndex);
+      destroyed = !definedIndexMap.containsKey(key) && !indexMap.containsKey(key);
     }
+    if (destroyed) {
+      index.destroy(true);
+    }
+    throw new LuceneIndexDestroyedException(index.getName(), index.getRegionPath());
   }
 
   public void unregisterIndex(final String region) {

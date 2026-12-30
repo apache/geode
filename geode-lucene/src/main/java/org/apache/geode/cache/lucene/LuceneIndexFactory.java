@@ -17,13 +17,16 @@ package org.apache.geode.cache.lucene;
 import java.util.Map;
 
 import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.index.VectorSimilarityFunction;
 
 /**
  * A factory for creating a lucene index on the current member. Obtain a factory from
  * {@link LuceneService#createIndexFactory()}.
  *
  * Configure the index using the add methods, and then call {@link #create(String, String)} to
- * create the index.
+ * create the index. Each vector field name must be unique and distinct from lexical fields,
+ * their generated numeric point fields, and reserved internal names. Custom serializers must
+ * emit Lucene vector fields with the configured dimension and similarity.
  */
 public interface LuceneIndexFactory {
 
@@ -95,4 +98,37 @@ public interface LuceneIndexFactory {
    * @since Geode 1.4
    */
   LuceneIndexFactory setLuceneSerializer(LuceneSerializer luceneSerializer);
+
+  /**
+   * Adds a float vector field using Lucene's default indexing format. The built-in serializers
+   * omit malformed vectors while continuing to index other fields from the same region entry.
+   *
+   * @param name name of the vector field on the POJO or PdxInstance, or
+   *        {@link LuceneService#REGION_VALUE_FIELD} to index an entire vector value
+   * @param dimension vector dimension from 1 through
+   *        {@link org.apache.lucene.codecs.KnnVectorsFormat#DEFAULT_MAX_DIMENSIONS}, inclusive
+   * @param similarity similarity metric
+   * @return this factory
+   * @throws IllegalArgumentException if a parameter is invalid or the field name is already used
+   * @throws UnsupportedOperationException if the factory implementation does not support vectors
+   * @since Geode 2.1
+   */
+  default LuceneIndexFactory addVectorField(String name, int dimension,
+      VectorSimilarityFunction similarity) {
+    return addVectorField(new VectorIndexMetadata(name, dimension, similarity));
+  }
+
+  /**
+   * Add a vector field configured by an immutable {@link VectorIndexMetadata} descriptor.
+   *
+   * @param metadata The vector field metadata descriptor (must not be null).
+   * @return this factory
+   * @throws IllegalArgumentException if {@code metadata} is null or the field name is already used
+   * @throws UnsupportedOperationException if the factory implementation does not support vectors
+   * @since Geode 2.1
+   */
+  default LuceneIndexFactory addVectorField(VectorIndexMetadata metadata) {
+    throw new UnsupportedOperationException(
+        "Vector fields are not supported by " + getClass().getName());
+  }
 }

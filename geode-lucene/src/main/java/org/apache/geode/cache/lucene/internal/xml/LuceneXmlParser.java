@@ -16,19 +16,24 @@
 package org.apache.geode.cache.lucene.internal.xml;
 
 import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.ANALYZER;
+import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.DIMENSION;
 import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.FIELD;
 import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.INDEX;
 import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.NAME;
 import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.NAMESPACE;
 import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.SERIALIZER;
+import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.SIMILARITY;
+import static org.apache.geode.cache.lucene.internal.xml.LuceneXmlConstants.VECTOR_FIELD;
 
 import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.index.VectorSimilarityFunction;
 import org.xml.sax.Attributes;
 import org.xml.sax.SAXException;
 
 import org.apache.geode.cache.CacheXmlException;
 import org.apache.geode.cache.Declarable;
 import org.apache.geode.cache.lucene.LuceneSerializer;
+import org.apache.geode.cache.lucene.VectorIndexMetadata;
 import org.apache.geode.internal.InternalDataSerializer;
 import org.apache.geode.internal.cache.xmlcache.AbstractXmlParser;
 import org.apache.geode.internal.cache.xmlcache.CacheCreation;
@@ -55,6 +60,9 @@ public class LuceneXmlParser extends AbstractXmlParser {
     }
     if (FIELD.equals(localName)) {
       startField(atts);
+    }
+    if (VECTOR_FIELD.equals(localName)) {
+      startVectorField(atts);
     }
     if (SERIALIZER.equals(localName)) {
       startSerializer(atts);
@@ -96,6 +104,41 @@ public class LuceneXmlParser extends AbstractXmlParser {
     }
   }
 
+  private void startVectorField(Attributes atts) {
+    if (stack.peek() instanceof StringBuilder) {
+      stack.pop();
+    }
+
+    if (!(stack.peek() instanceof LuceneIndexCreation)) {
+      throw new CacheXmlException(
+          "lucene <vector-field> elements must occur within lucene <index> elements");
+    }
+    LuceneIndexCreation creation = (LuceneIndexCreation) stack.peek();
+    String name = atts.getValue(NAME);
+    String dimStr = atts.getValue(DIMENSION);
+    String similarityStr = atts.getValue(SIMILARITY);
+    try {
+      if (dimStr == null || dimStr.trim().isEmpty()) {
+        throw new IllegalArgumentException(
+            "lucene <vector-field> requires a positive 'dimension' attribute");
+      }
+      int dimension = Integer.parseInt(dimStr.trim());
+      VectorSimilarityFunction similarity =
+          similarityStr == null
+              ? VectorSimilarityFunction.COSINE
+              : VectorSimilarityFunction.valueOf(similarityStr.trim());
+      if (creation.getVectorFields().containsKey(name)) {
+        throw new IllegalArgumentException(
+            "Duplicate lucene <vector-field> name: '" + name + "'");
+      }
+
+      creation.addVectorField(new VectorIndexMetadata(name, dimension, similarity));
+    } catch (IllegalArgumentException e) {
+      throw new CacheXmlException("Invalid lucene <vector-field> configuration: " + e.getMessage(),
+          e);
+    }
+  }
+
   private void startIndex(Attributes atts) {
     if (!(stack.peek() instanceof RegionCreation)) {
       throw new CacheXmlException("lucene <index> elements must occur within <region> elements");
@@ -130,8 +173,17 @@ public class LuceneXmlParser extends AbstractXmlParser {
       stack.pop();
     }
 
-    // Remove the index creation from the stack
-    stack.pop();
+    LuceneIndexCreation creation = (LuceneIndexCreation) stack.pop();
+    if (creation.getFieldNames().length == 0 && creation.getVectorFields().isEmpty()) {
+      throw new CacheXmlException("A lucene index must declare at least one field");
+    }
+    for (String field : creation.getFieldNames()) {
+      if (creation.getVectorFields().containsKey(field)) {
+        throw new CacheXmlException(
+            "Lucene field '" + field
+                + "' cannot be configured as both a text field and a vector field");
+      }
+    }
   }
 
   private void endSerializer() {

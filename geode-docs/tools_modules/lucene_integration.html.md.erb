@@ -143,6 +143,59 @@ This XML configuration file specifies a Lucene index with three fields and three
 </cache>
 ```
 
+## <a id="lucene-vector-fields" class="no-quick-link"></a>Indexing and Querying Vector Fields
+
+Use `addVectorField` to index numeric embeddings with Lucene's float vector index.
+An index can contain vector fields, text fields, or both. Specify the dimension and similarity
+function for each vector field. The following example declares a two-dimensional cosine vector
+alongside a text field, before creating the region.
+
+``` java
+luceneService.createIndexFactory()
+  .addField("title")
+  .addVectorField("embedding", 2, VectorSimilarityFunction.COSINE)
+  .create("documentIndex", "documents");
+```
+
+To declare the same index inside the region's `cache.xml` configuration, use:
+
+``` xml
+<lucene:index name="documentIndex">
+  <lucene:field name="title"/>
+  <lucene:vector-field name="embedding" dimension="2" similarity="COSINE"/>
+</lucene:index>
+```
+
+The built-in serializers accept `float[]`, `double[]`, `Number[]`, and lists of numbers.
+Supply indexed and query vectors of the configured dimension with finite float components.
+After conversion to float, the sum of the squared components, accumulated in double precision,
+must be at most `Float.MAX_VALUE / 8`. For `COSINE`, the squared norm accumulated in float
+precision must also be positive and finite. For `DOT_PRODUCT`, Lucene's
+`VectorUtil.isUnitVector` must accept the vector. Zero vectors are valid for `EUCLIDEAN` and
+`MAXIMUM_INNER_PRODUCT`. If an entry's
+vector is missing or invalid, the built-in serializers omit that vector and still index the
+entry's other valid fields.
+
+Query vectors with a `LuceneQueryProvider` that creates a Lucene `KnnFloatVectorQuery`.
+Lucene's nearest-neighbor search is approximate. The index is updated asynchronously, just
+like a text index.
+
+``` java
+LuceneQuery<String, Object> query = luceneService.createLuceneQueryFactory()
+  .setLimit(10)
+  .create("documentIndex", "documents",
+    index -> new KnnFloatVectorQuery("embedding", new float[] {1, 0}, 10));
+Collection<String> keys = query.findKeys();
+```
+
+In a distributed cluster, deploy the query provider class on the servers and permit it under
+the configured serialization policy.
+
+Every member hosting a region with a vector index must run Apache Geode 2.1 or later. Geode
+enforces this requirement for data stores and partition accessors. Before importing or persisting
+XML containing `<lucene:vector-field>`, also upgrade every locator that writes shared cluster
+configuration to Geode 2.1 or later.
+
 ## <a id="using-flatformatserializer" class="no-quick-link"></a>Using FlatFormatSerializer to Index Fields within Nested Objects
 
 <%=vars.product_name%> supplies a built-in serializer, `org.apache.geode.cache.lucene.FlatFormatSerializer`

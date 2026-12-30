@@ -197,11 +197,24 @@ public class CreateRegionProcessor implements ProfileExchangeProcessor {
     // nothing
   }
 
+  private static String checkMemberCompatibility(Iterable<CacheServiceProfile> profiles,
+      String regionPath, InternalDistributedMember member) {
+    for (CacheServiceProfile profile : profiles) {
+      String error = profile.checkMemberCompatibility(regionPath, member);
+      if (error != null) {
+        return error;
+      }
+    }
+    return null;
+  }
+
   class CreateRegionReplyProcessor extends ReplyProcessor21 {
+    private final Map<String, CacheServiceProfile> localProfiles;
 
     CreateRegionReplyProcessor(Set members) {
       super((InternalDistributedSystem) newRegion.getCache()
           .getDistributedSystem(), members);
+      localProfiles = ((LocalRegion) newRegion).getCacheServiceProfiles();
     }
 
     private final Map<DistributedMember, Map<ThreadIdentifier, EventSequenceNumberHolder>> remoteEventStates =
@@ -233,7 +246,13 @@ public class CreateRegionProcessor implements ProfileExchangeProcessor {
         logger.debug("CreateRegionProcessor processing {}", msg);
       }
       try {
-        if (reply.profile != null) {
+        if (reply.profile != null && reply.getException() == null) {
+          String error = checkMemberCompatibility(localProfiles.values(), lr.getFullPath(),
+              reply.getSender());
+          if (error != null) {
+            processException(new ReplyException(new IllegalStateException(error)));
+            return; // The finally block accounts for this reply.
+          }
           if (newRegion instanceof DistributedRegion) {
             DistributedRegion dr = (DistributedRegion) newRegion;
             if (!dr.getDataPolicy().withPersistence() && reply.profile.isPersistent) {
@@ -509,6 +528,12 @@ public class CreateRegionProcessor implements ProfileExchangeProcessor {
     }
 
     protected String checkCompatibility(CacheDistributionAdvisee rgn, CacheProfile profile) {
+      Map<String, CacheServiceProfile> myProfiles = ((LocalRegion) rgn).getCacheServiceProfiles();
+      String memberError =
+          checkMemberCompatibility(myProfiles.values(), rgn.getFullPath(), getSender());
+      if (memberError != null) {
+        return memberError;
+      }
       Scope otherScope = rgn.getAttributes().getScope();
       String result = null;
 
@@ -606,7 +631,6 @@ public class CreateRegionProcessor implements ProfileExchangeProcessor {
       }
 
       String cspResult = null;
-      Map<String, CacheServiceProfile> myProfiles = ((LocalRegion) rgn).getCacheServiceProfiles();
       // Iterate and compare the remote CacheServiceProfiles to the local ones
       for (CacheServiceProfile remoteProfile : profile.cacheServiceProfiles) {
         CacheServiceProfile localProfile = myProfiles.get(remoteProfile.getId());

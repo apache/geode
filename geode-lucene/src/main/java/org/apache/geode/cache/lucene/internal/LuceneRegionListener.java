@@ -16,6 +16,7 @@ package org.apache.geode.cache.lucene.internal;
 
 import static org.apache.geode.cache.Region.SEPARATOR;
 
+import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -26,6 +27,7 @@ import org.apache.geode.cache.Region;
 import org.apache.geode.cache.RegionAttributes;
 import org.apache.geode.cache.lucene.LuceneIndexDestroyedException;
 import org.apache.geode.cache.lucene.LuceneSerializer;
+import org.apache.geode.cache.lucene.VectorIndexMetadata;
 import org.apache.geode.internal.cache.InternalRegionArguments;
 import org.apache.geode.internal.cache.PartitionedRegion;
 import org.apache.geode.internal.cache.RegionListener;
@@ -36,6 +38,7 @@ public class LuceneRegionListener implements RegionListener {
 
   private final LuceneServiceImpl service;
 
+  private final LuceneIndexCreationProfile reservation;
   private final String indexName;
 
   private final String regionPath;
@@ -43,6 +46,8 @@ public class LuceneRegionListener implements RegionListener {
   private final Analyzer analyzer;
 
   private final Map<String, Analyzer> fieldAnalyzers;
+
+  private final Map<String, VectorIndexMetadata> vectorFields;
 
   private final String[] fields;
 
@@ -59,13 +64,32 @@ public class LuceneRegionListener implements RegionListener {
   public LuceneRegionListener(LuceneServiceImpl service, String indexName,
       String regionPath, String[] fields, Analyzer analyzer, Map<String, Analyzer> fieldAnalyzers,
       LuceneSerializer serializer) {
+    this(service, indexName, regionPath, fields, analyzer, fieldAnalyzers, Collections.emptyMap(),
+        serializer);
+  }
+
+  public LuceneRegionListener(LuceneServiceImpl service, String indexName,
+      String regionPath, String[] fields, Analyzer analyzer, Map<String, Analyzer> fieldAnalyzers,
+      Map<String, VectorIndexMetadata> vectorFields, LuceneSerializer serializer) {
+    this(service, new LuceneIndexCreationProfile(indexName, regionPath, fields, analyzer,
+        fieldAnalyzers, serializer, vectorFields), analyzer, fieldAnalyzers, serializer);
+  }
+
+  LuceneRegionListener(LuceneServiceImpl service, LuceneIndexCreationProfile reservation,
+      Analyzer analyzer, Map<String, Analyzer> fieldAnalyzers, LuceneSerializer serializer) {
     this.service = service;
-    this.indexName = indexName;
-    this.regionPath = regionPath;
-    this.fields = fields;
+    this.reservation = reservation;
+    indexName = reservation.getIndexName();
+    regionPath = reservation.getRegionPath();
+    fields = reservation.getFieldNames();
     this.analyzer = analyzer;
     this.fieldAnalyzers = fieldAnalyzers;
+    vectorFields = reservation.getVectorFields();
     this.serializer = serializer;
+  }
+
+  boolean ownsDefinition(LuceneIndexCreationProfile profile) {
+    return reservation == profile;
   }
 
   public String getRegionPath() {
@@ -96,11 +120,15 @@ public class LuceneRegionListener implements RegionListener {
       }
 
       // Add index creation profile
-      internalRegionArgs.addCacheServiceProfile(new LuceneIndexCreationProfile(indexName,
-          regionPath, fields, analyzer, fieldAnalyzers, serializer));
+      internalRegionArgs.addCacheServiceProfile(reservation);
 
-      luceneIndex = service.beforeDataRegionCreated(indexName, regionPath, attrs,
-          analyzer, fieldAnalyzers, aeqId, serializer, fields);
+      if (vectorFields.isEmpty()) {
+        luceneIndex = service.beforeDataRegionCreated(indexName, regionPath, attrs,
+            analyzer, fieldAnalyzers, aeqId, serializer, fields);
+      } else {
+        luceneIndex = service.beforeDataRegionCreated(indexName, regionPath, attrs,
+            analyzer, fieldAnalyzers, vectorFields, aeqId, serializer, fields);
+      }
 
       // Add internal async event id
       internalRegionArgs.addInternalAsyncEventQueueId(aeqId);
@@ -113,7 +141,7 @@ public class LuceneRegionListener implements RegionListener {
     if (region.getFullPath().equals(regionPath)
         && afterCreateInvoked.compareAndSet(false, true)) {
       try {
-        service.afterDataRegionCreated(luceneIndex);
+        service.afterDataRegionCreated(luceneIndex, reservation);
       } catch (LuceneIndexDestroyedException e) {
         logger.warn(String.format("Lucene index %s on region %s was destroyed while being created",
             indexName, regionPath));
@@ -132,12 +160,9 @@ public class LuceneRegionListener implements RegionListener {
 
   @Override
   public void cleanupFailedInitialization(Region region) {
-    // Reset the booleans
-    beforeCreateInvoked.set(false);
-    afterCreateInvoked.set(false);
-
-    // Clean up the region in the LuceneService
     if (region.getFullPath().equals(regionPath)) {
+      beforeCreateInvoked.set(false);
+      afterCreateInvoked.set(false);
       service.cleanupFailedInitialization(region);
     }
   }

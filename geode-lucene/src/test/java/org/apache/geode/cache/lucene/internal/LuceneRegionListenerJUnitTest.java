@@ -18,56 +18,77 @@ import static org.apache.geode.cache.Region.SEPARATOR;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.Collections;
 
 import org.apache.lucene.analysis.Analyzer;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
 import org.apache.geode.cache.DataPolicy;
 import org.apache.geode.cache.EvictionAlgorithm;
 import org.apache.geode.cache.EvictionAttributes;
-import org.apache.geode.cache.Region;
 import org.apache.geode.cache.RegionAttributes;
 import org.apache.geode.cache.lucene.LuceneSerializer;
 import org.apache.geode.internal.cache.InternalCache;
 import org.apache.geode.internal.cache.InternalRegionArguments;
+import org.apache.geode.internal.cache.PartitionedRegion;
 import org.apache.geode.test.fake.Fakes;
 import org.apache.geode.test.junit.categories.LuceneTest;
 
 @Category({LuceneTest.class})
 public class LuceneRegionListenerJUnitTest {
 
-  @Test
-  public void beforeDataRegionCreatedShouldHaveSerializer() {
-    String name = "indexName";
-    String regionPath = "regionName";
-    String[] fields = {"field1", "field2"};
-    String aeqId = LuceneServiceImpl.getUniqueIndexName(name, regionPath);
-    InternalCache cache = Fakes.cache();
-    final Region region = Fakes.region(regionPath, cache);
-    RegionAttributes attributes = region.getAttributes();
+  private final String name = "indexName";
+  private final String regionPath = "R";
+  private final String[] fields = {"field1", "field2"};
+  private final String aeqId = LuceneServiceImpl.getUniqueIndexName(name, regionPath);
+  private final InternalCache cache = Fakes.cache();
+  private final RegionAttributes attributes = Fakes.region(regionPath, cache).getAttributes();
+  private final LuceneServiceImpl service = mock(LuceneServiceImpl.class);
+  private final Analyzer analyzer = mock(Analyzer.class);
+  private final LuceneSerializer serializer = mock(LuceneSerializer.class);
+  private final InternalRegionArguments internalRegionArgs = mock(InternalRegionArguments.class);
+  private final LuceneRegionListener listener = new LuceneRegionListener(service, name,
+      SEPARATOR + regionPath, fields, analyzer, null, serializer);
+
+  @Before
+  public void configureRegion() {
     DataPolicy policy = attributes.getDataPolicy();
     when(policy.withPartitioning()).thenReturn(true);
     EvictionAttributes evictionAttributes = mock(EvictionAttributes.class);
     when(attributes.getEvictionAttributes()).thenReturn(evictionAttributes);
-    CopyOnWriteArraySet set = new CopyOnWriteArraySet();
-    set.add(aeqId);
-    when(attributes.getAsyncEventQueueIds()).thenReturn(set);
+    when(attributes.getAsyncEventQueueIds()).thenReturn(Collections.singleton(aeqId));
     when(evictionAttributes.getAlgorithm()).thenReturn(EvictionAlgorithm.NONE);
-    LuceneServiceImpl service = mock(LuceneServiceImpl.class);
-    Analyzer analyzer = mock(Analyzer.class);
-    LuceneSerializer serializer = mock(LuceneSerializer.class);
-    InternalRegionArguments internalRegionArgs = mock(InternalRegionArguments.class);
-    when(internalRegionArgs.addCacheServiceProfile(any())).thenReturn(internalRegionArgs);
+  }
 
-    LuceneRegionListener listener = new LuceneRegionListener(service, name, SEPARATOR + regionPath,
-        fields, analyzer, null, serializer);
+  @Test
+  public void beforeDataRegionCreatedShouldHaveSerializer() {
     listener.beforeCreate(null, regionPath, attributes, internalRegionArgs);
     verify(service).beforeDataRegionCreated(eq(name), eq(SEPARATOR + regionPath), eq(attributes),
         eq(analyzer), any(), eq(aeqId), eq(serializer), any(String[].class));
+  }
+
+  @Test
+  public void cleanupOnlyResetsCallbacksForItsOwnRegion() {
+    listener.beforeCreate(null, regionPath, attributes, internalRegionArgs);
+    PartitionedRegion matching = mock(PartitionedRegion.class);
+    when(matching.getFullPath()).thenReturn(SEPARATOR + regionPath);
+    listener.afterCreate(matching);
+    listener.cleanupFailedInitialization(Fakes.region("S", cache));
+    listener.beforeCreate(null, regionPath, attributes, internalRegionArgs);
+    listener.afterCreate(matching);
+    verify(service).afterDataRegionCreated(eq(null), any());
+    verify(internalRegionArgs).addCacheServiceProfile(any());
+
+    listener.cleanupFailedInitialization(matching);
+    listener.beforeCreate(null, regionPath, attributes, internalRegionArgs);
+    listener.afterCreate(matching);
+    verify(service, times(2)).afterDataRegionCreated(eq(null), any());
+    verify(internalRegionArgs, times(2)).addCacheServiceProfile(any());
   }
 }
