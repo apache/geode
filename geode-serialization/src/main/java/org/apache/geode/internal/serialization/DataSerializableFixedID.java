@@ -624,7 +624,9 @@ public interface DataSerializableFixedID extends SerializationVersions, BasicSer
   short REMOTE_LOCATOR_RESPONSE = 2138;
   short LOCATOR_JOIN_MESSAGE = 2139;
 
-  // 2140 through 2141 unused
+  short REMOTE_LOCATOR_EXCHANGE_REQUEST = 2140;
+
+  // 2141 unused
 
   short REMOTE_LOCATOR_PING_REQUEST = 2142;
   short REMOTE_LOCATOR_PING_RESPONSE = 2143;
