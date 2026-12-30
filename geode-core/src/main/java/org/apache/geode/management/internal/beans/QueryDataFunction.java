@@ -37,7 +37,6 @@ import org.apache.geode.cache.query.SelectResults;
 import org.apache.geode.cache.query.internal.DefaultQuery;
 import org.apache.geode.cache.query.internal.ExecutionContext;
 import org.apache.geode.cache.query.internal.QueryExecutionContext;
-import org.apache.geode.internal.InternalEntity;
 import org.apache.geode.internal.cache.BucketRegion;
 import org.apache.geode.internal.cache.InternalCache;
 import org.apache.geode.internal.cache.LocalDataSet;
@@ -53,7 +52,7 @@ import org.apache.geode.management.internal.json.QueryResultFormatter;
  * DataQueryEngine.queryData()
  */
 @SuppressWarnings({"unchecked"})
-public class QueryDataFunction implements Function, InternalEntity {
+public class QueryDataFunction implements InternalFunction {
 
   private static final long serialVersionUID = 1L;
 
