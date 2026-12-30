@@ -1,6 +1,6 @@
 <div align="center">
     
-[![Apache Geode logo](https://apache.github.io/geode/img/logo.png)](http://apache.github.io/geode)
+[![Apache Geode logo](https://geode.apache.org/img/logo.png)](http://geode.apache.org)
 
 [![Build Status](https://github.com/apache/geode/actions/workflows/gradle.yml/badge.svg?branch=develop)](https://github.com/apache/geode/actions/workflows/gradle.yml?query=branch%3Adevelop) [![CodeQL](https://github.com/apache/geode/actions/workflows/codeql.yml/badge.svg?branch=develop)](https://github.com/apache/geode/actions/workflows/codeql.yml?query=branch%3Adevelop) [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0) [![Maven Central](https://img.shields.io/badge/dynamic/xml?url=https%3A%2F%2Frepo1.maven.org%2Fmaven2%2Forg%2Fapache%2Fgeode%2Fgeode-core%2Fmaven-metadata.xml&query=concat%28%22v%22%2C%2F%2Fversion%5Bstarts-with%28text%28%29%2C%222.%22%29%5D%5Blast%28%29%5D%2C%22%20%7C%20v%22%2C%2F%2Fversion%5Bstarts-with%28text%28%29%2C%221.15%22%29%5D%5Blast%28%29%5D%29&label=maven-central)](https://central.sonatype.com/artifact/org.apache.geode/geode-core/versions) [![Javadoc](https://javadoc.io/badge2/org.apache.geode/geode-core/javadoc.svg)](https://javadoc.io/doc/org.apache.geode/geode-core) [![homebrew](https://img.shields.io/homebrew/v/apache-geode.svg)](https://formulae.brew.sh/formula/apache-geode) [![Docker Pulls](https://img.shields.io/docker/pulls/apache/geode.svg)](https://hub.docker.com/r/apache/geode/) [![Docker Pulls (legacy)](https://img.shields.io/docker/pulls/apachegeode/geode.svg?label=docker%20pulls%20%28legacy%29)](https://hub.docker.com/r/apachegeode/geode/) 
 
@@ -14,14 +14,14 @@
 4. [Location of Directions for Building from Source](#building)
 5. [Geode in 5 minutes](#started)
 6. [Application Development](#development)
-7. [Documentation](https://apache.github.io/geode/docs/)
+7. [Documentation](https://geode.apache.org/docs/geode/)
 8. [Wiki](https://cwiki.apache.org/confluence/display/GEODE/Index)
 9. [How to Contribute](https://cwiki.apache.org/confluence/display/GEODE/How+to+Contribute)
 10. [Export Control](#export)
 
 ## <a name="overview"></a>Overview
 
-[Apache Geode](http://apache.github.io/geode/) is
+[Apache Geode](http://geode.apache.org/) is
 a data management platform that provides real-time, consistent access to
 data-intensive applications throughout widely distributed cloud architectures.
 
@@ -43,7 +43,7 @@ latency and 24x7 availability requirements.
 ## <a name="obtaining"></a>How to Get Apache Geode
 
 You can download Apache Geode from the
-[website](https://apache.github.io/geode/releases/), run a Docker
+[website](https://github.com/apache/geode/releases), run a Docker
 [image](https://hub.docker.com/r/apache/geode/), or install with
 [Homebrew](https://formulae.brew.sh/formula/apache-geode) on OSX. Application developers
 can load dependencies from [Maven
@@ -202,15 +202,15 @@ gfsh> shutdown --include-locators=true
 
 For more information see the [Geode
 Examples](https://github.com/apache/geode-examples) repository or the
-[documentation](https://apache.github.io/geode/docs/).
+[Documentation](https://geode.apache.org/docs/geode/).
 
 ## <a name="development"></a>Application Development
 
 Apache Geode applications can be written in these client technologies:
 
-* Java [client](https://apache.github.io/geode/docs/guide/18/topologies_and_comm/cs_configuration/chapter_overview.html)
-  or [peer](https://apache.github.io/geode/docs/guide/18/topologies_and_comm/p2p_configuration/chapter_overview.html)
-* [REST](https://apache.github.io/geode/docs/guide/18/rest_apps/chapter_overview.html)
+* Java [client](https://geode.apache.org/docs/geode/topologies_and_comm/cs_configuration/chapter_overview)
+  or [peer](https://geode.apache.org/docs/geode/topologies_and_comm/p2p_configuration/chapter_overview)
+* [REST](https://geode.apache.org/docs/geode/rest_apps/chapter_overview)
 * [Memcached](https://cwiki.apache.org/confluence/display/GEODE/Moving+from+memcached+to+gemcached)
 
 The following libraries are available external to the Apache Geode project:
