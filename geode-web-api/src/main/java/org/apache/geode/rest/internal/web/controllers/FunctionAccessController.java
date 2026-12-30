@@ -155,10 +155,12 @@ public class FunctionAccessController extends AbstractBaseController {
     if (argsInBody != null) {
       args = jsonToObjectArray(argsInBody);
     }
+    // a single argument is passed to the function as is, not wrapped in an array
+    final Object functionArgs = args != null && args.length == 1 ? args[0] : args;
 
     // check for required permissions of the function
     Collection<ResourcePermission> requiredPermissions =
-        function.getRequiredPermissions(region, args);
+        function.getRequiredPermissions(region, functionArgs);
     for (ResourcePermission requiredPermission : requiredPermissions) {
       securityService.authorize(requiredPermission);
     }
@@ -189,11 +191,7 @@ public class FunctionAccessController extends AbstractBaseController {
     try {
       if (args != null) {
         // execute function with specified arguments
-        if (args.length == 1) {
-          results = execution.setArguments(args[0]).execute(functionId);
-        } else {
-          results = execution.setArguments(args).execute(functionId);
-        }
+        results = execution.setArguments(functionArgs).execute(functionId);
       } else {
         // execute function with no args
         results = execution.execute(functionId);
