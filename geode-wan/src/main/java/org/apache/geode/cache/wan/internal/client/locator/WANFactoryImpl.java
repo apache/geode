@@ -16,6 +16,7 @@ package org.apache.geode.cache.wan.internal.client.locator;
 
 import org.apache.geode.cache.client.internal.locator.wan.LocatorJoinMessage;
 import org.apache.geode.cache.client.internal.locator.wan.LocatorMembershipListener;
+import org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorExchangeRequest;
 import org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorJoinRequest;
 import org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorJoinResponse;
 import org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorPingRequest;
@@ -74,5 +75,7 @@ public class WANFactoryImpl implements WANFactory, DataSerializableFixedIdRegist
         RemoteLocatorPingResponse.class);
     registrar.register(DataSerializableFixedID.REMOTE_LOCATOR_RESPONSE,
         RemoteLocatorResponse.class);
+    registrar.register(DataSerializableFixedID.REMOTE_LOCATOR_EXCHANGE_REQUEST,
+        RemoteLocatorExchangeRequest.class);
   }
 }

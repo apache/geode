@@ -18,12 +18,15 @@ package org.apache.geode.cache.wan.internal.client.locator;
 import static org.apache.geode.distributed.internal.WanLocatorDiscoverer.WAN_LOCATOR_CONNECTION_TIMEOUT;
 
 import java.io.IOException;
+import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 import org.apache.logging.log4j.Logger;
 
 import org.apache.geode.annotations.VisibleForTesting;
 import org.apache.geode.cache.client.internal.locator.wan.LocatorMembershipListener;
+import org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorExchangeRequest;
 import org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorJoinRequest;
 import org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorJoinResponse;
 import org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorPingRequest;
@@ -73,8 +76,12 @@ public class LocatorDiscovery {
   // exchangeRemoteLocators()
   private final boolean skipWaiting;
 
+  private final Supplier<Properties> memberProperties;
+
   public LocatorDiscovery(WanLocatorDiscoverer discoverer, DistributionLocatorId locator,
-      RemoteLocatorJoinRequest request, LocatorMembershipListener locatorListener) {
+      RemoteLocatorJoinRequest request, LocatorMembershipListener locatorListener,
+      Supplier<Properties> memberProperties) {
+    this.memberProperties = memberProperties;
     this.discoverer = discoverer;
     locatorId = locator;
     this.request = request;
@@ -92,6 +99,7 @@ public class LocatorDiscovery {
   LocatorDiscovery(WanLocatorDiscoverer discoverer, DistributionLocatorId locator,
       RemoteLocatorJoinRequest request, LocatorMembershipListener locatorListener,
       TcpClient locatorClient) {
+    memberProperties = () -> null;
     this.discoverer = discoverer;
     locatorId = locator;
     this.request = request;
@@ -162,8 +170,7 @@ public class LocatorDiscovery {
     int retryAttempt = 1;
     while (!discoverer.isStopped()) {
       try {
-        RemoteLocatorJoinResponse response = (RemoteLocatorJoinResponse) locatorClient
-            .requestToServer(locatorId.getHost(), request, WAN_LOCATOR_CONNECTION_TIMEOUT, true);
+        RemoteLocatorJoinResponse response = exchange();
         if (response != null) {
           addExchangedLocators(response);
           logger.info(
@@ -208,8 +215,7 @@ public class LocatorDiscovery {
     int retryAttempt = 1;
     while (!discoverer.isStopped()) {
       try {
-        RemoteLocatorJoinResponse response = (RemoteLocatorJoinResponse) locatorClient
-            .requestToServer(locatorId.getHost(), request, WAN_LOCATOR_CONNECTION_TIMEOUT, true);
+        RemoteLocatorJoinResponse response = exchange();
         if (response != null) {
           addExchangedLocators(response);
           logger.info(
@@ -259,6 +265,25 @@ public class LocatorDiscovery {
         Thread.currentThread().interrupt();
       }
     }
+  }
+
+  private RemoteLocatorJoinResponse exchange() throws IOException, ClassNotFoundException {
+    final Properties properties = memberProperties.get();
+    if (properties != null) {
+      try {
+        final RemoteLocatorJoinResponse response = (RemoteLocatorJoinResponse) locatorClient
+            .requestToServer(locatorId.getHost(),
+                new RemoteLocatorExchangeRequest(properties, request),
+                WAN_LOCATOR_CONNECTION_TIMEOUT, true);
+        if (response != null) {
+          return response;
+        }
+      } catch (IOException ignore) {
+        // the request is sent on its own below
+      }
+    }
+    return (RemoteLocatorJoinResponse) locatorClient
+        .requestToServer(locatorId.getHost(), request, WAN_LOCATOR_CONNECTION_TIMEOUT, true);
   }
 
   @VisibleForTesting
