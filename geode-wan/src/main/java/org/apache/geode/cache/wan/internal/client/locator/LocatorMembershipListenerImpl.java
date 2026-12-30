@@ -17,12 +17,14 @@ package org.apache.geode.cache.wan.internal.client.locator;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -35,6 +37,7 @@ import org.apache.logging.log4j.Logger;
 import org.apache.geode.annotations.VisibleForTesting;
 import org.apache.geode.cache.client.internal.locator.wan.LocatorJoinMessage;
 import org.apache.geode.cache.client.internal.locator.wan.LocatorMembershipListener;
+import org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorExchangeRequest;
 import org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorJoinRequest;
 import org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorJoinResponse;
 import org.apache.geode.cache.client.internal.locator.wan.RemoteLocatorPingRequest;
@@ -130,7 +133,8 @@ public class LocatorMembershipListenerImpl implements LocatorMembershipListener 
       int joiningLocatorDistributedSystemId) {
     Runnable distributeLocatorsRunnable =
         new DistributeLocatorsRunnable(config.getMemberTimeout(), tcpClient, localLocatorId,
-            remoteLocators, joiningLocator, joiningLocatorDistributedSystemId);
+            remoteLocators, joiningLocator, joiningLocatorDistributedSystemId,
+            LocatorHelper.getMemberProperties(config));
     try {
       notifyLocatorJoinPool.execute(distributeLocatorsRunnable);
     } catch (RejectedExecutionException rejected) {
@@ -187,6 +191,24 @@ public class LocatorMembershipListenerImpl implements LocatorMembershipListener 
   @Override
   public Object handleRequest(Object request) {
     Object response = null;
+
+    if (request instanceof RemoteLocatorExchangeRequest) {
+      final RemoteLocatorExchangeRequest exchange = (RemoteLocatorExchangeRequest) request;
+      if (!LocatorHelper.isAccepted(exchange.getProperties(), config)) {
+        logger.warn("Locator membership listener did not accept {}", request);
+        return null;
+      }
+      if (exchange.getRequest() instanceof LocatorJoinMessage) {
+        informAboutRemoteLocators((LocatorJoinMessage) exchange.getRequest());
+        return new RemoteLocatorPingResponse();
+      }
+      return updateAllLocatorInfo((RemoteLocatorJoinRequest) exchange.getRequest());
+    }
+    if ((request instanceof RemoteLocatorJoinRequest || request instanceof LocatorJoinMessage)
+        && !LocatorHelper.isAccepted(null, config)) {
+      logger.warn("Locator membership listener did not accept {}", request);
+      return null;
+    }
 
     if (request instanceof RemoteLocatorJoinRequest) {
       response = updateAllLocatorInfo((RemoteLocatorJoinRequest) request);
@@ -283,13 +305,15 @@ public class LocatorMembershipListenerImpl implements LocatorMembershipListener 
     private final Map<Integer, Set<DistributionLocatorId>> remoteLocators;
     private final DistributionLocatorId joiningLocator;
     private final int joiningLocatorDistributedSystemId;
+    private final Properties memberProperties;
 
     DistributeLocatorsRunnable(int memberTimeout,
         TcpClient tcpClient,
         DistributionLocatorId localLocatorId,
         Map<Integer, Set<DistributionLocatorId>> remoteLocators,
         DistributionLocatorId joiningLocator,
-        int joiningLocatorDistributedSystemId) {
+        int joiningLocatorDistributedSystemId,
+        Properties memberProperties) {
 
       this.memberTimeout = memberTimeout;
       this.tcpClient = tcpClient;
@@ -297,6 +321,24 @@ public class LocatorMembershipListenerImpl implements LocatorMembershipListener 
       this.remoteLocators = remoteLocators;
       this.joiningLocator = joiningLocator;
       this.joiningLocatorDistributedSystemId = joiningLocatorDistributedSystemId;
+      this.memberProperties = memberProperties;
+    }
+
+    private void send(DistributionLocatorId targetLocator, LocatorJoinMessage locatorJoinMessage)
+        throws IOException, ClassNotFoundException {
+      if (memberProperties != null) {
+        try {
+          if (tcpClient.requestToServer(targetLocator.getHost(),
+              new RemoteLocatorExchangeRequest(memberProperties, locatorJoinMessage),
+              memberTimeout, true) != null) {
+            return;
+          }
+        } catch (IOException ignore) {
+          // the message is sent on its own below
+        }
+      }
+      tcpClient.requestToServer(targetLocator.getHost(), locatorJoinMessage, memberTimeout,
+          false);
     }
 
     void sendMessage(DistributionLocatorId targetLocator, LocatorJoinMessage locatorJoinMessage,
@@ -304,9 +346,7 @@ public class LocatorMembershipListenerImpl implements LocatorMembershipListener 
       DistributionLocatorId advertisedLocator = locatorJoinMessage.getLocator();
 
       try {
-        tcpClient.requestToServer(targetLocator.getHost(),
-            locatorJoinMessage, memberTimeout,
-            false);
+        send(targetLocator, locatorJoinMessage);
       } catch (Exception exception) {
         if (logger.isDebugEnabled()) {
           logger.debug(LISTENER_FAILURE_MESSAGE,
@@ -327,9 +367,7 @@ public class LocatorMembershipListenerImpl implements LocatorMembershipListener 
       DistributionLocatorId advertisedLocator = locatorJoinMessage.getLocator();
 
       try {
-        tcpClient.requestToServer(targetLocator.getHost(),
-            locatorJoinMessage, memberTimeout,
-            false);
+        send(targetLocator, locatorJoinMessage);
 
         return true;
       } catch (Exception exception) {

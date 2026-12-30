@@ -2,6 +2,10 @@ org/apache/geode/cache/client/internal/locator/wan/LocatorJoinMessage,2
 fromData,55
 toData,49
 
+org/apache/geode/cache/client/internal/locator/wan/RemoteLocatorExchangeRequest,2
+fromData,140
+toData,105
+
 org/apache/geode/cache/client/internal/locator/wan/RemoteLocatorJoinRequest,2
 fromData,30
 toData,27
