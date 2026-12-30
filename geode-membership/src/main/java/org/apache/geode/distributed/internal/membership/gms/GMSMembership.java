@@ -1492,6 +1492,11 @@ public class GMSMembership<ID extends MemberIdentifier> implements Membership<ID
   }
 
   @Override
+  public byte[] getMemberKey() {
+    return services.getJoinLeave().getMemberKey();
+  }
+
+  @Override
   public boolean waitForNewMember(ID remoteId) {
     boolean foundRemoteId = false;
     CountDownLatch currentLatch = null;

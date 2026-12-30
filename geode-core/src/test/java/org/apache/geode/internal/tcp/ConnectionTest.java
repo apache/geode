@@ -18,16 +18,21 @@ import static org.apache.geode.internal.inet.LocalHostUtil.getLocalHost;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayInputStream;
 import java.io.DataInput;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -45,10 +50,15 @@ import org.apache.geode.distributed.internal.Distribution;
 import org.apache.geode.distributed.internal.DistributionConfig;
 import org.apache.geode.distributed.internal.DistributionManager;
 import org.apache.geode.distributed.internal.DistributionMessage;
+import org.apache.geode.distributed.internal.membership.InternalDistributedMember;
+import org.apache.geode.internal.HeapDataOutputStream;
+import org.apache.geode.internal.InternalDataSerializer;
 import org.apache.geode.internal.monitoring.ThreadsMonitoring;
 import org.apache.geode.internal.monitoring.executor.AbstractExecutor;
 import org.apache.geode.internal.net.BufferPool;
 import org.apache.geode.internal.net.SocketCloser;
+import org.apache.geode.internal.serialization.KnownVersion;
+import org.apache.geode.internal.serialization.VersioningIO;
 import org.apache.geode.test.junit.categories.MembershipTest;
 
 @Category(MembershipTest.class)
@@ -247,6 +257,102 @@ public class ConnectionTest {
 
     verify(dataInput).readInt();
     verifyNoMoreInteractions(dataInput);
+  }
+
+  @Test
+  public void readHandshakeForReceiverDoesNotReplyWhenMemberKeyDiffers() throws Exception {
+    final TCPConduit tcpConduit = mock(TCPConduit.class);
+    final SocketChannel channel = SocketChannel.open();
+    final Connection connection = receiverFor(tcpConduit, channel);
+    final InternalDistributedMember remoteMember =
+        new InternalDistributedMember("localhost", 41000);
+    final byte[] memberKey = new byte[] {1, 2, 3, 4};
+    when(tcpConduit.isMemberKeyMismatch(memberKey)).thenReturn(true);
+
+    final boolean stopped =
+        connection.readHandshakeForReceiver(handshakeFor(remoteMember, memberKey));
+
+    assertThat(stopped).isTrue();
+    verify(tcpConduit).isMemberKeyMismatch(memberKey);
+    verify(connection, never()).writeFully(any(), any(), anyBoolean(), any());
+
+    channel.close();
+  }
+
+  @Test
+  public void readHandshakeForReceiverDoesNotReplyWhenMemberKeyIsMissing() throws Exception {
+    final TCPConduit tcpConduit = mock(TCPConduit.class);
+    final SocketChannel channel = SocketChannel.open();
+    final Connection connection = receiverFor(tcpConduit, channel);
+    final InternalDistributedMember remoteMember =
+        new InternalDistributedMember("localhost", 41000);
+    when(tcpConduit.isMemberKeyMismatch(null)).thenReturn(true);
+
+    final boolean stopped = connection.readHandshakeForReceiver(handshakeFor(remoteMember, null));
+
+    assertThat(stopped).isTrue();
+    verify(tcpConduit).isMemberKeyMismatch(null);
+    verify(connection, never()).writeFully(any(), any(), anyBoolean(), any());
+
+    channel.close();
+  }
+
+  @Test
+  public void readHandshakeForReceiverRepliesWhenMemberKeyMatches() throws Exception {
+    final TCPConduit tcpConduit = mock(TCPConduit.class);
+    final SocketChannel channel = SocketChannel.open();
+    final Connection connection = receiverFor(tcpConduit, channel);
+    final InternalDistributedMember remoteMember =
+        new InternalDistributedMember("localhost", 41000);
+    final byte[] memberKey = new byte[] {1, 2, 3, 4};
+    when(tcpConduit.isMemberKeyMismatch(memberKey)).thenReturn(false);
+
+    final boolean stopped =
+        connection.readHandshakeForReceiver(handshakeFor(remoteMember, memberKey));
+
+    assertThat(stopped).isFalse();
+    verify(tcpConduit).isMemberKeyMismatch(memberKey);
+    verify(connection).writeFully(any(), any(), anyBoolean(), any());
+
+    channel.close();
+  }
+
+  private static Connection receiverFor(final TCPConduit tcpConduit, final SocketChannel channel)
+      throws Exception {
+    final ConnectionTable connectionTable = mock(ConnectionTable.class);
+    when(connectionTable.getConduit()).thenReturn(tcpConduit);
+    when(connectionTable.getDM()).thenReturn(mock(DistributionManager.class));
+    when(connectionTable.getBufferPool()).thenReturn(new BufferPool(mock(DMStats.class)));
+    when(connectionTable.getSocketCloser()).thenReturn(mock(SocketCloser.class));
+    when(tcpConduit.getSocketId()).thenReturn(new InetSocketAddress(getLocalHost(), 10337));
+    when(tcpConduit.getConfig()).thenReturn(mock(DistributionConfig.class));
+    when(tcpConduit.getCancelCriterion()).thenReturn(mock(CancelCriterion.class));
+    when(tcpConduit.getMemberId()).thenReturn(new InternalDistributedMember("localhost", 2345));
+    when(tcpConduit.getStats()).thenReturn(mock(DMStats.class));
+
+    final Connection connection = spy(new Connection(connectionTable, channel.socket()));
+    doNothing().when(connection).writeFully(any(), any(), anyBoolean(), any());
+    return connection;
+  }
+
+  /**
+   * Builds a connect handshake in the layout the sender writes.
+   */
+  private static DataInputStream handshakeFor(final InternalDistributedMember member,
+      final byte[] memberKey) throws IOException {
+    final HeapDataOutputStream out = new HeapDataOutputStream(512);
+    out.writeByte(0);
+    out.writeByte(Connection.HANDSHAKE_VERSION);
+    InternalDataSerializer.invokeToData(member, out);
+    out.writeBoolean(true); // sharedResource
+    out.writeBoolean(true); // preserveOrder
+    out.writeLong(1L); // uniqueId
+    VersioningIO.writeOrdinal(out, KnownVersion.CURRENT.ordinal(), true);
+    out.writeInt(1); // domino count
+    if (memberKey != null) {
+      out.write(memberKey);
+    }
+    return new DataInputStream(new ByteArrayInputStream(out.toByteArray()));
   }
 
 }
