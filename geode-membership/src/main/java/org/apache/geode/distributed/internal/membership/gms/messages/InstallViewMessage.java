@@ -16,6 +16,7 @@ package org.apache.geode.distributed.internal.membership.gms.messages;
 
 import java.io.DataInput;
 import java.io.DataOutput;
+import java.io.EOFException;
 import java.io.IOException;
 import java.util.Objects;
 
@@ -49,6 +50,7 @@ public class InstallViewMessage<ID extends MemberIdentifier> extends AbstractGMS
   private Object credentials;
   private messageType kind;
   private int previousViewId;
+  private byte[] memberKey;
 
   public InstallViewMessage(GMSMembershipView<ID> view, Object credentials, boolean preparing) {
     this.view = view;
@@ -80,6 +82,14 @@ public class InstallViewMessage<ID extends MemberIdentifier> extends AbstractGMS
     return credentials;
   }
 
+  public byte[] getMemberKey() {
+    return memberKey;
+  }
+
+  public void setMemberKey(byte[] memberKey) {
+    this.memberKey = memberKey;
+  }
+
   public boolean isPreparing() {
     return kind == messageType.PREPARE;
   }
@@ -101,6 +111,7 @@ public class InstallViewMessage<ID extends MemberIdentifier> extends AbstractGMS
     out.writeInt(kind.ordinal());
     context.getSerializer().writeObject(view, out);
     context.getSerializer().writeObject(credentials, out);
+    StaticSerialization.writeByteArray(memberKey, out);
   }
 
   @Override
@@ -112,6 +123,18 @@ public class InstallViewMessage<ID extends MemberIdentifier> extends AbstractGMS
     credentials = StaticSerialization.readAllPropertyValueTypes()
         ? context.getDeserializer().readObject(in)
         : StaticSerialization.readStringPropertiesObject(in);
+    memberKey = readMemberKey(in);
+  }
+
+  /**
+   * Reads the member key. Returns null if the message has none.
+   */
+  private static byte[] readMemberKey(DataInput in) throws IOException {
+    try {
+      return StaticSerialization.readByteArray(in);
+    } catch (EOFException e) {
+      return null;
+    }
   }
 
   @Override

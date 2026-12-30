@@ -29,6 +29,7 @@ import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
+import java.security.MessageDigest;
 import java.util.Map;
 import java.util.Properties;
 import java.util.function.Function;
@@ -1066,6 +1067,24 @@ public class TCPConduit implements Runnable {
    */
   boolean waitForMembershipCheck(InternalDistributedMember remoteId) {
     return membership.waitForNewMember(remoteId);
+  }
+
+  /**
+   * Returns the key shared by the members of the cluster, or null if this member has none.
+   */
+  byte[] getMemberKey() {
+    return membership.getMemberKey();
+  }
+
+  /**
+   * Returns true if this member compares member keys and the given key is not its own.
+   */
+  boolean isMemberKeyMismatch(byte[] memberKey) {
+    if (!getDM().getSystem().getSecurityService().isPeerSecurityRequired()) {
+      return false;
+    }
+    final byte[] expected = getMemberKey();
+    return expected == null || memberKey == null || !MessageDigest.isEqual(expected, memberKey);
   }
 
   private class Stopper extends CancelCriterion {

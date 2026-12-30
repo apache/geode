@@ -213,6 +213,11 @@ public interface Membership<ID extends MemberIdentifier> {
   boolean waitForNewMember(ID remoteId);
 
   /**
+   * Returns the key shared by the members of the cluster, or null if this member has none.
+   */
+  byte[] getMemberKey();
+
+  /**
    * Release critical resources, avoiding any possibility of deadlock
    */
   void emergencyClose();
