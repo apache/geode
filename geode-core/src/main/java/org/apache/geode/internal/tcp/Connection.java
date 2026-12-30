@@ -938,6 +938,10 @@ public class Connection implements Runnable {
       // write the product version ordinal
       VersioningIO.writeOrdinal(connectHandshake, KnownVersion.CURRENT.ordinal(), true);
       connectHandshake.writeInt(dominoCount.get() + 1);
+      final byte[] memberKey = owner.getConduit().getMemberKey();
+      if (memberKey != null) {
+        connectHandshake.write(memberKey, 0, memberKey.length);
+      }
       // this writes the sending member + thread name that is stored in senderName
       // on the receiver to show the cause of reader thread creation
       connectHandshake.setMessageHeader(NORMAL_MSG_TYPE, OperationExecutors.STANDARD_EXECUTOR,
@@ -2922,7 +2926,8 @@ public class Connection implements Runnable {
   /**
    * Returns true if handshake was read successfully, false otherwise.
    */
-  boolean readHandshakeForReceiver(final DataInput dis) {
+  boolean readHandshakeForReceiver(final DataInputStream dis) {
+    final byte[] memberKey;
     try {
       checkHandshakeInitialByte(dis);
       checkHandshakeVersion(dis);
@@ -2937,6 +2942,7 @@ public class Connection implements Runnable {
           null);
       final int dominoNumber = readDominoNumber(dis, sharedResource);
       dominoCount.set(dominoNumber);
+      memberKey = readMemberKey(dis);
       if (!sharedResource) {
         if (tipDomino()) {
           logger.info("thread owned receiver forcing itself to send on thread owned sockets");
@@ -2971,6 +2977,12 @@ public class Connection implements Runnable {
       final String authInit = System.getProperty(SECURITY_SYSTEM_PREFIX + SECURITY_PEER_AUTH_INIT);
       final boolean isSecure = authInit != null && !authInit.isEmpty();
 
+      if (owner.getConduit().isMemberKeyMismatch(memberKey)) {
+        notifyHandshakeWaiter(false);
+        logger.warn("{} received a different member key.", p2pReaderName());
+        requestClose("received a different member key");
+        return true;
+      }
       if (isSecure) {
         if (!owner.getConduit().waitForMembershipCheck(remoteMember)) {
           notifyHandshakeWaiter(false);
@@ -2992,6 +3004,19 @@ public class Connection implements Runnable {
       return true;
     }
     return false;
+  }
+
+  /**
+   * Reads the member key that follows the domino count. Returns null if the handshake has none.
+   */
+  static byte[] readMemberKey(final DataInputStream dis) throws IOException {
+    final int size = dis.available();
+    if (size <= 0) {
+      return null;
+    }
+    final byte[] memberKey = new byte[size];
+    dis.readFully(memberKey);
+    return memberKey;
   }
 
   static int readDominoNumber(final DataInput dis, final boolean sharedResource)

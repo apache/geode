@@ -20,6 +20,7 @@ import static org.apache.geode.internal.serialization.DataSerializableFixedID.LE
 import static org.apache.geode.internal.serialization.DataSerializableFixedID.REMOVE_MEMBER_REQUEST;
 
 import java.io.IOException;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -141,6 +142,13 @@ public class GMSJoinLeave<ID extends MemberIdentifier> implements JoinLeave<ID> 
    * have I connected to the distributed system?
    */
   private volatile boolean isJoined;
+
+  private static final int MEMBER_KEY_SIZE = 32;
+
+  /**
+   * the key shared by the members of the cluster
+   */
+  private volatile byte[] memberKey;
 
   /**
    * guarded by viewInstallationLock
@@ -551,6 +559,11 @@ public class GMSJoinLeave<ID extends MemberIdentifier> implements JoinLeave<ID> 
   }
 
   @Override
+  public byte[] getMemberKey() {
+    return memberKey;
+  }
+
+  @Override
   public boolean isMemberLeaving(ID mbr) {
     if (getPendingRequestIDs(LEAVE_REQUEST_MESSAGE).contains(mbr)
         || getPendingRequestIDs(REMOVE_MEMBER_REQUEST).contains(mbr)
@@ -828,6 +841,11 @@ public class GMSJoinLeave<ID extends MemberIdentifier> implements JoinLeave<ID> 
 
     logger.info("This member is becoming the membership coordinator with address {}", localAddress);
     isCoordinator = true;
+    if (memberKey == null) {
+      final byte[] newKey = new byte[MEMBER_KEY_SIZE];
+      new SecureRandom().nextBytes(newKey);
+      memberKey = newKey;
+    }
     org.apache.geode.distributed.internal.membership.gms.interfaces.Locator<ID> locator =
         services.getLocator();
     if (locator != null) {
@@ -944,6 +962,7 @@ public class GMSJoinLeave<ID extends MemberIdentifier> implements JoinLeave<ID> 
     int id = view.getViewId();
     InstallViewMessage<ID> msg = new InstallViewMessage<>(view,
         services.getAuthenticator().getCredentials(localAddress), preparing);
+    msg.setMemberKey(memberKey);
     List<ID> recips = new ArrayList<>(view.getMembers());
 
     // a recent member was seen not to receive a new view - I think this is why
@@ -1053,6 +1072,10 @@ public class GMSJoinLeave<ID extends MemberIdentifier> implements JoinLeave<ID> 
       // ignore old views
       ackView(m);
       return;
+    }
+
+    if (memberKey == null && view.contains(localAddress)) {
+      memberKey = m.getMemberKey();
     }
 
     boolean viewContainsMyNewAddress = false;
@@ -2121,6 +2144,7 @@ public class GMSJoinLeave<ID extends MemberIdentifier> implements JoinLeave<ID> 
       if (v != null) {
         InstallViewMessage<ID> msg = new InstallViewMessage<>(v,
             services.getAuthenticator().getCredentials(localAddress), false);
+        msg.setMemberKey(memberKey);
         List<ID> recips =
             new ArrayList<>(v.size() + v.getCrashedMembers().size());
         recips.addAll(v.getMembers());
