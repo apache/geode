@@ -42,6 +42,7 @@ import org.apache.geode.alerting.internal.spi.AlertingAction;
 import org.apache.geode.alerting.internal.spi.AlertingIOException;
 import org.apache.geode.distributed.DistributedSystemDisconnectedException;
 import org.apache.geode.distributed.internal.DistributionManager;
+import org.apache.geode.distributed.internal.InternalDistributedSystem;
 import org.apache.geode.distributed.internal.direct.DirectChannel;
 import org.apache.geode.distributed.internal.membership.InternalDistributedMember;
 import org.apache.geode.distributed.internal.membership.api.Membership;
@@ -49,6 +50,7 @@ import org.apache.geode.internal.inet.LocalHostUtil;
 import org.apache.geode.internal.net.BufferPool;
 import org.apache.geode.internal.net.SSLConfig;
 import org.apache.geode.internal.net.SocketCreator;
+import org.apache.geode.internal.security.SecurityService;
 
 public class TCPConduitTest {
 
@@ -308,5 +310,43 @@ public class TCPConduitTest {
     return () -> {
       // nothing
     };
+  }
+
+  @Test
+  public void memberKeyIsNotComparedWhenPeerSecurityIsNotRequired() {
+    final TCPConduit tcpConduit = conduitWithPeerSecurityRequired(false);
+
+    assertThat(tcpConduit.isMemberKeyMismatch(null)).isFalse();
+    assertThat(tcpConduit.isMemberKeyMismatch(new byte[] {9})).isFalse();
+  }
+
+  @Test
+  public void memberKeyIsComparedWhenPeerSecurityIsRequired() {
+    final TCPConduit tcpConduit = conduitWithPeerSecurityRequired(true);
+    when(membership.getMemberKey()).thenReturn(new byte[] {1, 2, 3, 4});
+
+    assertThat(tcpConduit.isMemberKeyMismatch(new byte[] {1, 2, 3, 4})).isFalse();
+    assertThat(tcpConduit.isMemberKeyMismatch(new byte[] {1, 2, 3, 5})).isTrue();
+    assertThat(tcpConduit.isMemberKeyMismatch(new byte[0])).isTrue();
+    assertThat(tcpConduit.isMemberKeyMismatch(null)).isTrue();
+  }
+
+  @Test
+  public void memberKeyDoesNotMatchWhenThisMemberHasNone() {
+    final TCPConduit tcpConduit = conduitWithPeerSecurityRequired(true);
+    when(membership.getMemberKey()).thenReturn(null);
+
+    assertThat(tcpConduit.isMemberKeyMismatch(new byte[] {1, 2, 3, 4})).isTrue();
+  }
+
+  private TCPConduit conduitWithPeerSecurityRequired(final boolean required) {
+    final SecurityService securityService = mock(SecurityService.class);
+    final InternalDistributedSystem system = mock(InternalDistributedSystem.class);
+    when(directChannel.getDM().getSystem()).thenReturn(system);
+    when(system.getSecurityService()).thenReturn(securityService);
+    when(securityService.isPeerSecurityRequired()).thenReturn(required);
+    return new TCPConduit(membership, 0, localHost, false, directChannel, mock(BufferPool.class),
+        new Properties(),
+        TCPConduit -> connectionTable, socketCreator, doNothing(), false);
   }
 }
