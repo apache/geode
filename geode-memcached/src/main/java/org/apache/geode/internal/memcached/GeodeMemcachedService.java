@@ -14,6 +14,8 @@
  */
 package org.apache.geode.internal.memcached;
 
+import java.util.Locale;
+
 import org.apache.logging.log4j.Logger;
 
 import org.apache.geode.cache.Cache;
@@ -59,7 +61,7 @@ public class GeodeMemcachedService implements CacheService {
       }
       memcachedServer =
           new GemFireMemcachedServer(bindAddress, port,
-              GemFireMemcachedServer.Protocol.valueOf(protocol.toUpperCase()));
+              GemFireMemcachedServer.Protocol.valueOf(protocol.toUpperCase(Locale.ROOT)));
       memcachedServer.start();
     }
   }
