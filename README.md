@@ -14,7 +14,7 @@
 4. [Location of Directions for Building from Source](#building)
 5. [Geode in 5 minutes](#started)
 6. [Application Development](#development)
-7. [Documentation](https://geode.apache.org/docs/)
+7. [Documentation](https://geode.apache.org/docs/geode/)
 8. [Wiki](https://cwiki.apache.org/confluence/display/GEODE/Index)
 9. [How to Contribute](https://cwiki.apache.org/confluence/display/GEODE/How+to+Contribute)
 10. [Export Control](#export)
@@ -43,7 +43,7 @@ latency and 24x7 availability requirements.
 ## <a name="obtaining"></a>How to Get Apache Geode
 
 You can download Apache Geode from the
-[website](https://geode.apache.org/releases/), run a Docker
+[website](https://github.com/apache/geode/releases), run a Docker
 [image](https://hub.docker.com/r/apache/geode/), or install with
 [Homebrew](https://formulae.brew.sh/formula/apache-geode) on OSX. Application developers
 can load dependencies from [Maven
@@ -202,15 +202,15 @@ gfsh> shutdown --include-locators=true
 
 For more information see the [Geode
 Examples](https://github.com/apache/geode-examples) repository or the
-[documentation](https://geode.apache.org/docs/).
+[Documentation](https://geode.apache.org/docs/geode/).
 
 ## <a name="development"></a>Application Development
 
 Apache Geode applications can be written in these client technologies:
 
-* Java [client](https://geode.apache.org/docs/guide/18/topologies_and_comm/cs_configuration/chapter_overview.html)
-  or [peer](https://geode.apache.org/docs/guide/18/topologies_and_comm/p2p_configuration/chapter_overview.html)
-* [REST](https://geode.apache.org/docs/guide/18/rest_apps/chapter_overview.html)
+* Java [client](https://geode.apache.org/docs/geode/topologies_and_comm/cs_configuration/chapter_overview)
+  or [peer](https://geode.apache.org/docs/geode/topologies_and_comm/p2p_configuration/chapter_overview)
+* [REST](https://geode.apache.org/docs/geode/rest_apps/chapter_overview)
 * [Memcached](https://cwiki.apache.org/confluence/display/GEODE/Moving+from+memcached+to+gemcached)
 
 The following libraries are available external to the Apache Geode project:
