@@ -27,6 +27,7 @@ import org.junit.Test;
 
 import org.apache.geode.cache.RegionShortcut;
 import org.apache.geode.examples.SimpleSecurityManager;
+import org.apache.geode.management.internal.beans.QueryDataFunction;
 import org.apache.geode.management.internal.cli.functions.AlterRuntimeConfigFunction;
 import org.apache.geode.management.internal.cli.functions.ChangeLogLevelFunction;
 import org.apache.geode.management.internal.cli.functions.CloseDurableClientFunction;
@@ -153,6 +154,7 @@ public class CoreFunctionSecurityTest {
     functionStringMap.put(new GetRegionNamesFunction(), "*");
     functionStringMap.put(new RecreateCacheFunction(), "*");
     functionStringMap.put(new DownloadJarFunction(), "*");
+    functionStringMap.put(new QueryDataFunction(), "*");
 
     functionStringMap.keySet().forEach(FunctionService::registerFunction);
   }
