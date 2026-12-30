@@ -81,6 +81,11 @@ public interface JoinLeave<ID extends MemberIdentifier> extends Service<ID> {
   boolean isMemberLeaving(ID mbr);
 
   /**
+   * returns the key shared by the members of the cluster, or null if this member has none
+   */
+  byte[] getMemberKey();
+
+  /**
    * test hook
    */
   void disableDisconnectOnQuorumLossForTesting();

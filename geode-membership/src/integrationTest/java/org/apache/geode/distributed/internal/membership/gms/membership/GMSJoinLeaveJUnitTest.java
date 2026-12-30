@@ -845,6 +845,31 @@ public class GMSJoinLeaveJUnitTest {
     assertTrue("Expected it to stop being coordinator", !gmsJoinLeave.isCoordinator());
   }
 
+  @Test
+  public void coordinatorHasMemberKey() throws Exception {
+    initMocks();
+    assertThat(gmsJoinLeave.getMemberKey()).isNull();
+
+    becomeCoordinatorForTest(gmsJoinLeave);
+
+    assertThat(gmsJoinLeave.getMemberKey()).hasSize(32);
+  }
+
+  @Test
+  public void memberKeyIsTakenFromViewMessage() throws Exception {
+    initMocks();
+    byte[] memberKey = new byte[] {1, 2, 3, 4};
+    GMSMembershipView view = new GMSMembershipView(mockMembers[0], 1,
+        createMemberList(mockMembers[0], gmsJoinLeaveMemberId));
+    InstallViewMessage message = new InstallViewMessage(view, null, true);
+    message.setSender(mockMembers[0]);
+    message.setMemberKey(memberKey);
+
+    gmsJoinLeave.processInstallViewMessage(message);
+
+    assertThat(gmsJoinLeave.getMemberKey()).isEqualTo(memberKey);
+  }
+
   private InstallViewMessage getInstallViewMessage(GMSMembershipView view, Object credentials,
       boolean preparing) {
     InstallViewMessage installViewMessage = new InstallViewMessage(view, credentials, preparing);
