@@ -108,7 +108,7 @@ Apache Geode includes the following features:
 * Cluster-wide configurations that can be persisted and exported to other
   clusters.
 * Remote cluster management through HTTP.
-* [REST](https://apache.github.io/geode/docs/guide/18/rest_apps/chapter_overview.html) APIs for REST-enabled application development.
+* REST APIs for REST-enabled application development.
 * Rolling upgrades may be possible, but they will be subject to any
   limitations imposed by new features.
 
