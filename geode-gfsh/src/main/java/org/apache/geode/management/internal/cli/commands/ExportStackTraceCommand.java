@@ -22,6 +22,12 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintWriter;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -81,7 +87,10 @@ public class ExportStackTraceCommand extends GfshCommand {
       StringBuilder filePrefix = new StringBuilder("stacktrace");
       fileName = filePrefix.append("_").append(System.currentTimeMillis()).toString();
     }
-    final File outFile = new File(fileName);
+    final File outFile = resolveOutputFile(fileName);
+    if (outFile == null) {
+      return ResultModel.createError(CliStrings.EXPORT_STACKTRACE__ERROR__INVALID__FILE);
+    }
 
     if (outFile.exists() && failIfFilePresent) {
       return ResultModel.createError(CliStrings
@@ -107,12 +116,49 @@ public class ExportStackTraceCommand extends GfshCommand {
     }
 
     InternalDistributedSystem ads = ((InternalCache) getCache()).getInternalDistributedSystem();
-    String filePath = writeStacksToFile(dumps, fileName);
+    String filePath = writeStacksToFile(dumps, outFile.getPath());
     resultData.addLine(CliStrings.format(CliStrings.EXPORT_STACKTRACE__SUCCESS, filePath));
     resultData.addLine(CliStrings.EXPORT_STACKTRACE__HOST + ads.getDistributedMember().getHost());
 
     return result;
 
+  }
+
+  /**
+   * Resolves the requested file against this member's working directory. Symbolic links in the
+   * existing part of the path are followed so that absolute paths, ".." segments and links cannot
+   * escape it.
+   *
+   * @return the real file to write to, or null if it is not within the working directory
+   */
+  static File resolveOutputFile(String fileName) throws IOException {
+    final Path baseDir = Paths.get(System.getProperty("user.dir")).toRealPath();
+    final Path requested;
+    try {
+      requested = baseDir.resolve(fileName).normalize();
+    } catch (InvalidPathException e) {
+      return null;
+    }
+
+    Path existing = requested;
+    while (existing != null && !Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
+      existing = existing.getParent();
+    }
+    if (existing == null) {
+      return null;
+    }
+
+    final Path resolved;
+    try {
+      resolved = existing.toRealPath().resolve(existing.relativize(requested)).normalize();
+    } catch (NoSuchFileException e) {
+      // a dangling symbolic link, whose target could be anywhere
+      return null;
+    }
+    if (!resolved.startsWith(baseDir) || resolved.equals(baseDir)) {
+      return null;
+    }
+    return resolved.toFile();
   }
 
   String getHeaderMessage(StackTracesPerMember stackTracesPerMember) {

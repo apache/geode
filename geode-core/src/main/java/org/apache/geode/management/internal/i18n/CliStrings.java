@@ -1525,7 +1525,7 @@ public class CliStrings {
       "When set to true exports all the stacktraces.";
   public static final String EXPORT_STACKTRACE__FILE = "file";
   public static final String EXPORT_STACKTRACE__FILE__HELP =
-      "Name of the file to which the stack traces will be written.";
+      "Name of the file to which the stack traces will be written. The file must be within the working directory of the locator or JMX manager.";
   public static final String EXPORT_STACKTRACE__FAIL__IF__FILE__PRESENT = "abort-if-file-exists";
   public static final String EXPORT_STACKTRACE__FAIL__IF__FILE__PRESENT__HELP =
       "Abort the command if already exists at locator directory";
@@ -1534,6 +1534,8 @@ public class CliStrings {
   public static final String EXPORT_STACKTRACE__ERROR = "Error occurred while showing stack-traces";
   public static final String EXPORT_STACKTRACE__ERROR__FILE__PRESENT =
       "Error occurred while exporting stack-traces, file {0} already present";
+  public static final String EXPORT_STACKTRACE__ERROR__INVALID__FILE =
+      "Invalid file path: the file must be within the working directory of the locator or JMX manager.";
   public static final String EXPORT_STACKTRACE__HOST = "On host : ";
   public static final String EXPORT_STACKTRACE_WARN_USER =
       "If file {0} already present at locator directory it will be overwritten, do you want to continue?";

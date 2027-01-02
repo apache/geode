@@ -66,15 +66,28 @@ public class ExportStackTraceCommandTest {
 
   @Test
   public void abortIfFileExists() throws IOException {
-    File file = temporaryFolder.newFile("stackTrace.txt");
-    gfsh.executeAndAssertThat(command,
-        "export stack-traces --abort-if-file-exists --file=" + file.getAbsolutePath())
-        .statusIsError().containsOutput("already present");
+    File file =
+        new File(System.getProperty("user.dir"), "stackTrace_" + System.nanoTime() + ".txt");
+    assertThat(file.createNewFile()).isTrue();
+    try {
+      gfsh.executeAndAssertThat(command,
+          "export stack-traces --abort-if-file-exists --file=" + file.getAbsolutePath())
+          .statusIsError().containsOutput("already present");
 
-    // try again without the flag, the command should continue after the check
-    doReturn(Collections.emptySet()).when(command).findMembersIncludingLocators(any(), any());
+      // try again without the flag, the command should continue after the check
+      doReturn(Collections.emptySet()).when(command).findMembersIncludingLocators(any(), any());
+      gfsh.executeAndAssertThat(command, "export stack-traces --file=" + file.getAbsolutePath())
+          .statusIsError().containsOutput("No Members Found");
+    } finally {
+      assertThat(file.delete()).isTrue();
+    }
+  }
+
+  @Test
+  public void fileOutsideWorkingDirectoryIsRejected() throws IOException {
+    File file = temporaryFolder.newFile("stackTrace.txt");
     gfsh.executeAndAssertThat(command, "export stack-traces --file=" + file.getAbsolutePath())
-        .statusIsError().containsOutput("No Members Found");
+        .statusIsError().containsOutput("Invalid file path");
   }
 
   @Test
