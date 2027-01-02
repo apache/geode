@@ -300,7 +300,7 @@ export stack-traces [--members=value(,value)*] [--groups=value(,value)*]
 |------------------------------------------------|-----------------------------------------------------------------|
 | <span class="keyword parmname">&#8209;&#8209;members</span> | Name or ID of the member(s) whose stack traces will be exported.      |
 | <span class="keyword parmname">&#8209;&#8209;groups</span>  | Group(s) of members whose stack traces will be exported.          |
-| <span class="keyword parmname">&#8209;&#8209;file</span>    | File name to which the stack traces will be written. When not specified, the file name will be the string "stacktrace_" followed by the current time in milliseconds. |
+| <span class="keyword parmname">&#8209;&#8209;file</span>    | File name to which the stack traces will be written. When not specified, the file name will be the string "stacktrace_" followed by the current time in milliseconds. The file must be within the working directory of the locator or JMX manager; paths outside it, including those reached through ".." or symbolic links, are rejected. |
 | <span class="keyword parmname">&#8209;&#8209;abort-if-file-exists</span>   | When true, abort the command if the file already exists in the locator's directory. If this option is not specified, the default value is false. |
 
 **Example Commands:**
